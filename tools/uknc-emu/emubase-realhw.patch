@@ -1,0 +1,935 @@
+--- a/Board.h
++++ b/Board.h
+@@ -146,6 +146,27 @@
+     virtual ~CBusDevice() { }
+ };
+ 
++struct RealHwConfig
++{
++    bool     strictRam0Rom        = false; ///< Real MS-0511: PPU direct reads >= 120000 always return ROM
++    bool     strictDoubleBto      = false; ///< Real VM2: adjacent non-NOP after absent-AY BTO -> HALT
++    bool     strictOddAccess      = false; ///< Track & warn on odd-address GetWord/SetWord
++    bool     strictCartContention = false; ///< Real MS-0511: flag 177054 RAM0+cartridge bits & drop HDD 110000..117777 accesses
++    bool     dirtyRam             = false; ///< Initialize RAM planes to 0xA5 on Reset()
++    uint32_t dropK1Every          = 0;     ///< Drop every N-th K1 CPU->PPU VIRQ (0 = off)
++    bool     dropK1Vp120          = false; ///< vp1_120.v: writing 177066 bit 1 re-arms K1 VIRQ
++    uint32_t jitterSeed           = 0;     ///< Async CPU/PPU EVNT phase & step jitter seed (0 = off)
++};
++
++struct RealHwStats
++{
++    uint32_t ram0RomReads   = 0; ///< PPU direct RAM0 reads >= 120000 diverted to ROM
++    uint32_t doubleBtoHalts = 0; ///< Physical VM2 double-BTO HALT hazards caught
++    uint32_t oddAccesses    = 0; ///< Odd-address word reads/writes
++    uint32_t cartContention = 0; ///< 177054 RAM0+cartridge bit conflicts / 110000..117777 IDE window collisions
++    uint32_t k1Dropped      = 0; ///< Injected K1 VIRQ drops
++};
++
+ /// \brief UKNC computer
+ class CMotherboard
+ {
+@@ -196,20 +217,21 @@
+     void        SetTrace(uint32_t dwTrace);
+     chan_stc    GetChannelStruct(unsigned char cpu, unsigned char chan, unsigned char tx)
+     {
+-        //cpu==1 ,ppu==0; tx==1, rx==0
++        //cpu==1 ,ppu==0; tx==1, rx==0 (channel 2 is unidirectional CPU TX -> PPU RX)
++        chan_stc empty = { 0, 0, 0, 0 };
+         if (cpu)
+         {
+             if (tx)
+-                return m_chancputx[chan];
++                return (chan < 3) ? m_chancputx[chan] : empty;
+             else
+-                return m_chancpurx[chan];
++                return (chan < 2) ? m_chancpurx[chan] : empty;
+         }
+         else
+         {
+             if (tx)
+-                return m_chanpputx[chan];
++                return (chan < 2) ? m_chanpputx[chan] : empty;
+             else
+-                return m_chanppurx[chan];
++                return (chan < 3) ? m_chanppurx[chan] : empty;
+         }
+     }
+ 
+@@ -308,16 +330,31 @@
+     void        SetTerminalCallback(TERMINALOUTCALLBACK callback) { m_TerminalOutCallback = callback; }
+     /// \brief Assign callback for CPU/PPU instruction execution, nullptr to remove
+     void        SetInstructionCallback(INSTRUCTIONCALLBACK callback);
++    /// \brief Assign post-instruction callback for CPU/PPU (after execution), nullptr to remove
++    void        SetPostInstructionCallback(INSTRUCTIONCALLBACK callback);
+     /// \brief Assign callback for CPU/PPU interrupts, nullptr to remove
+     void        SetInterruptCallback(INTERRUPTCALLBACK callback);
++    /// \brief Request immediate early exit from SystemFrame() (e.g. watchpoint / trap break)
++    void        RequestBreak() { m_breakRequested = true; }
++    void        ClearBreakRequest() { m_breakRequested = false; }
++    bool        IsBreakRequested() const { return m_breakRequested; }
++    int         GetBpHitTarget() const { return m_bpHitTarget; } ///< 0=none, 1=CPU, 2=PPU
++    void        ClearBpHitTarget() { m_bpHitTarget = 0; }
+ public:  // Saving/loading emulator status
+     void        SaveToImage(uint8_t* pImage);
+     void        LoadFromImage(const uint8_t* pImage);
+ 
+     void        SetSound(uint16_t val);
+     void        SetSoundAY(bool onoff) { m_okSoundAY = onoff; }
++    bool        IsSoundAYEnabled() const { return m_okSoundAY; }
+     void        SetSoundCovox(bool onoff) { m_okSoundCovox = onoff; }
+     void        SetMouse(bool onoff);
++
++    void                SetRealHwConfig(const RealHwConfig& cfg);
++    const RealHwConfig& GetRealHwConfig() const { return m_realHwCfg; }
++    const RealHwStats&  GetRealHwStats() const { return m_realHwStats; }
++    RealHwStats&        MutableRealHwStats() { return m_realHwStats; }
++    void                ResetRealHwStats() { m_realHwStats = RealHwStats{}; }
+ private: // Timing
+     uint16_t    m_multiply;
+     uint16_t    freq_per[6];
+@@ -350,6 +387,14 @@
+     uint8_t     m_nSoundAYReg[3];  ///< AY current register
+     bool        m_okSoundCovox;
+ 
++    RealHwConfig m_realHwCfg;
++    RealHwStats  m_realHwStats;
++    uint32_t     m_k1WriteCount;
++    uint32_t     m_jitRng;
++    bool         m_breakRequested;
++    bool         m_hasDebugHooks;
++    int          m_bpHitTarget;
++
+ private:
+     TAPEREADCALLBACK    m_TapeReadCallback;
+     TAPEWRITECALLBACK   m_TapeWriteCallback;
+--- a/Board.cpp
++++ b/Board.cpp
+@@ -182,6 +182,13 @@
+     m_NetworkOutCallback = nullptr;
+     m_TerminalOutCallback = nullptr;
+     m_okSoundAY = m_okSoundCovox = false;
++    m_realHwCfg = RealHwConfig{};
++    m_realHwStats = RealHwStats{};
++    m_k1WriteCount = 0;
++    m_jitRng = 0;
++    m_breakRequested = false;
++    m_hasDebugHooks = false;
++    m_bpHitTarget = 0;
+ 
+     // Create devices
+     m_pCPU = new CProcessor(_T("CPU"));
+@@ -283,12 +290,33 @@
+ {
+     m_pCPU->SetInstructionCallback(callback);
+     m_pPPU->SetInstructionCallback(callback);
++    m_hasDebugHooks = m_pCPU->HasCallbacks() || m_pPPU->HasCallbacks();
++}
++
++void CMotherboard::SetPostInstructionCallback(INSTRUCTIONCALLBACK callback)
++{
++    m_pCPU->SetPostInstructionCallback(callback);
++    m_pPPU->SetPostInstructionCallback(callback);
++    m_hasDebugHooks = m_pCPU->HasCallbacks() || m_pPPU->HasCallbacks();
+ }
+ 
+ void CMotherboard::SetInterruptCallback(INTERRUPTCALLBACK callback)
+ {
+     m_pCPU->SetInterruptCallback(callback);
+     m_pPPU->SetInterruptCallback(callback);
++    m_hasDebugHooks = m_pCPU->HasCallbacks() || m_pPPU->HasCallbacks();
++}
++
++void CMotherboard::SetRealHwConfig(const RealHwConfig& cfg)
++{
++    m_realHwCfg = cfg;
++    m_jitRng = cfg.jitterSeed ? (cfg.jitterSeed * 2654435761u + 12345u) : 0u;
++    uint8_t mask = (cfg.strictOddAccess ? 1 : 0) |
++                   (cfg.strictRam0Rom ? 2 : 0) |
++                   (cfg.strictCartContention ? 4 : 0) |
++                   (cfg.strictDoubleBto ? 8 : 0);
++    if (m_pFirstMemCtl) m_pFirstMemCtl->SetRealHwMask(mask);
++    if (m_pSecondMemCtl) m_pSecondMemCtl->SetRealHwMask(mask);
+ }
+ 
+ void CMotherboard::Reset ()
+@@ -296,6 +324,16 @@
+     m_pPPU->SetDCLOPin(true);
+     m_pPPU->SetACLOPin(true);
+ 
++    if (m_realHwCfg.dirtyRam)
++    {
++        memset(m_pRAM[0], 0xA5, 65536);
++        memset(m_pRAM[1], 0xA5, 65536);
++        memset(m_pRAM[2], 0xA5, 65536);
++    }
++    m_k1WriteCount = 0;
++    if (m_realHwCfg.jitterSeed)
++        m_jitRng = m_realHwCfg.jitterSeed * 2654435761u + 12345u;
++
+     ResetFloppy();
+ 
+     if (m_pHardDrives[0] != nullptr)
+@@ -433,6 +471,7 @@
+ {
+     ASSERT(slot >= 1 && slot <= 2);
+ 
++    DetachHardImage(slot);
+     m_pHardDrives[slot - 1] = new CHardDrive();
+     bool success = m_pHardDrives[slot - 1]->AttachImage(sFileName);
+     if (success)
+@@ -440,6 +479,11 @@
+         m_pHardDrives[slot - 1]->Reset();
+         m_pSecondMemCtl->UpdateMemoryMap();
+     }
++    else
++    {
++        delete m_pHardDrives[slot - 1];
++        m_pHardDrives[slot - 1] = nullptr;
++    }
+ 
+     return success;
+ }
+@@ -447,8 +491,12 @@
+ {
+     ASSERT(slot >= 1 && slot <= 2);
+ 
+-    delete m_pHardDrives[slot - 1];
+-    m_pHardDrives[slot - 1] = nullptr;
++    if (m_pHardDrives[slot - 1] != nullptr)
++    {
++        delete m_pHardDrives[slot - 1];
++        m_pHardDrives[slot - 1] = nullptr;
++        m_pSecondMemCtl->UpdateMemoryMap();
++    }
+ }
+ 
+ uint16_t CMotherboard::GetHardPortWord(int slot, uint16_t port)
+@@ -489,7 +537,7 @@
+     ASSERT(cartno == 1 || cartno == 2);
+     ASSERT(offset < 24 * 1024 - 1);
+     int cartindex = cartno - 1;
+-    if (m_pROMCart[cartindex] == nullptr)
++    if (cartindex < 0 || cartindex > 1 || m_pROMCart[cartindex] == nullptr || (offset & 0xFFFE) >= 24 * 1024)
+         return 0177777;
+     uint16_t* p = reinterpret_cast<uint16_t*>(m_pROMCart[cartindex] + (offset & 0xFFFE));
+     return *p;
+@@ -499,7 +547,7 @@
+     ASSERT(cartno == 1 || cartno == 2);
+     ASSERT(offset < 24 * 1024);
+     int cartindex = cartno - 1;
+-    if (m_pROMCart[cartindex] == nullptr)
++    if (cartindex < 0 || cartindex > 1 || m_pROMCart[cartindex] == nullptr || offset >= 24 * 1024)
+         return 0377;
+     uint8_t* p = m_pROMCart[cartindex] + offset;
+     return *p;
+@@ -656,7 +704,7 @@
+ void CMotherboard::SetSoundAYReg(int chip, uint8_t reg)
+ {
+     if (chip >= 0 && chip < 3)
+-        m_nSoundAYReg[chip] = reg;
++        m_nSoundAYReg[chip] = reg & 0x0F;
+ }
+ 
+ void CMotherboard::SetSoundAYVal(int chip, uint8_t val)
+@@ -710,10 +758,10 @@
+ #define FRAMETICKS 10000  // Number of ticks in one frame
+ #define SYSTEMFRAME_EXECUTE_CPU     { m_pCPU->Execute(); }
+ #define SYSTEMFRAME_EXECUTE_PPU     { m_pPPU->Execute(); }
+-#define SYSTEMFRAME_EXECUTE_BP_CPU  { m_pCPU->Execute(); if (m_CPUbps != nullptr) \
+-    { const uint16_t* pbps = m_CPUbps; while(*pbps != 0177777) { if (m_pCPU->GetPC() == *pbps++) return false; } } }
+-#define SYSTEMFRAME_EXECUTE_BP_PPU  { m_pPPU->Execute(); if (m_PPUbps != nullptr) \
+-    { const uint16_t* pbps = m_PPUbps; while(*pbps != 0177777) { if (m_pPPU->GetPC() == *pbps++) return false; } } }
++#define SYSTEMFRAME_EXECUTE_BP_CPU  { m_pCPU->Execute(); if (m_breakRequested) return false; if (m_pCPU->DidStep() && m_CPUbps != nullptr) \
++    { const uint16_t* pbps = m_CPUbps; while(*pbps != 0177777) { if (m_pCPU->GetPC() == *pbps++) { m_bpHitTarget = 1; return false; } } } }
++#define SYSTEMFRAME_EXECUTE_BP_PPU  { m_pPPU->Execute(); if (m_breakRequested) return false; if (m_pPPU->DidStep() && m_PPUbps != nullptr) \
++    { const uint16_t* pbps = m_PPUbps; while(*pbps != 0177777) { if (m_pPPU->GetPC() == *pbps++) { m_bpHitTarget = 2; return false; } } } }
+ bool CMotherboard::SystemFrame()
+ {
+     int frameticks = 0;  // count 10000 ticks
+@@ -730,34 +778,73 @@
+     if (m_TapeReadCallback != nullptr || m_TapeWriteCallback != nullptr)
+         tapeSamplesPerFrame = m_nTapeSampleRate / FRAMERATE;
+ 
++    m_bpHitTarget = 0;
++    int cpuEvntTick = 0;
++    int ppuEvntTick = 0;
++    if (m_realHwCfg.jitterSeed != 0)
++    {
++        m_jitRng = m_jitRng * 1664525u + 1013904223u;
++        cpuEvntTick = (int)((m_jitRng >> 16) % 300u);
++        m_jitRng = m_jitRng * 1664525u + 1013904223u;
++        ppuEvntTick = (int)((m_jitRng >> 16) % 300u);
++    }
++
+     do
+     {
+         TimerTick();  // System timer tick
+ 
+-        if (frameticks == 0)
+-            Tick50();  // 1/50 timer event
++        if (m_realHwCfg.jitterSeed == 0)
++        {
++            if (frameticks == 0)
++                Tick50();  // 1/50 timer event
++        }
++        else
++        {
++            if (frameticks == ppuEvntTick && (m_pPPU->GetMemoryController()->GetPortView(0177054) & 0400) == 0)
++                m_pPPU->TickEVNT();
++            if (frameticks == cpuEvntTick && (m_pPPU->GetMemoryController()->GetPortView(0177054) & 01000) == 0)
++                m_pCPU->TickEVNT();
++        }
+ 
+         // CPU - 16 times, PPU - 12.5 times
+-        if (m_CPUbps == nullptr && m_PPUbps == nullptr)  // No breakpoints, no need to check
++        if (m_CPUbps == nullptr && m_PPUbps == nullptr && !m_hasDebugHooks)  // No breakpoints/hooks, fast path
+         {
+-            /*  0 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU
+-            /*  1 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU
+-            /*  2 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU  SYSTEMFRAME_EXECUTE_CPU
+-            /*  3 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU
+-            /*  4 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU
+-            /*  5 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU  SYSTEMFRAME_EXECUTE_CPU
+-            /*  6 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU
+-            /*  7 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU
+-            /*  8 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU  SYSTEMFRAME_EXECUTE_CPU
+-            /*  9 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU
+-            /* 10 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU
+-            /* 11 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU  SYSTEMFRAME_EXECUTE_CPU
+-            if ((frameticks & 1) == 0)  // (frameticks % 2 == 0) PPU extra ticks
++            const uint16_t ppuNeed = (uint16_t)(12 + ((frameticks & 1) == 0));
++            const bool cpuIdle = (m_pCPU->GetInternalTick() >= 16) || m_pCPU->IsWaitIdle();
++            const bool ppuIdle = (m_pPPU->GetInternalTick() >= ppuNeed) || m_pPPU->IsWaitIdle();
++            if (cpuIdle && ppuIdle)
++            {
++                if (!m_pCPU->IsStopped() && m_pCPU->GetInternalTick() >= 16) m_pCPU->SubInternalTick(16);
++                if (!m_pPPU->IsStopped() && m_pPPU->GetInternalTick() >= ppuNeed) m_pPPU->SubInternalTick(ppuNeed);
++            }
++            else
++            {
++                /*  0 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU
++                /*  1 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU
++                /*  2 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU  SYSTEMFRAME_EXECUTE_CPU
++                /*  3 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU
++                /*  4 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU
++                /*  5 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU  SYSTEMFRAME_EXECUTE_CPU
++                /*  6 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU
++                /*  7 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU
++                /*  8 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU  SYSTEMFRAME_EXECUTE_CPU
++                /*  9 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU
++                /* 10 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU
++                /* 11 */  SYSTEMFRAME_EXECUTE_CPU  SYSTEMFRAME_EXECUTE_PPU  SYSTEMFRAME_EXECUTE_CPU
++                if ((frameticks & 1) == 0)  // (frameticks % 2 == 0) PPU extra ticks
++                {
++                    SYSTEMFRAME_EXECUTE_PPU
++                }
++            }
++            if (m_realHwCfg.jitterSeed != 0 && (frameticks & 63) == 0)
+             {
+-                SYSTEMFRAME_EXECUTE_PPU
++                m_jitRng = m_jitRng * 1664525u + 1013904223u;
++                uint32_t r = (m_jitRng >> 16) & 7u;
++                if (r == 0) { SYSTEMFRAME_EXECUTE_CPU }
++                else if (r == 1) { SYSTEMFRAME_EXECUTE_PPU }
+             }
+         }
+-        else  // Have breakpoint, need to check
++        else  // Have breakpoint/hooks, need to check
+         {
+             /*  0 */  SYSTEMFRAME_EXECUTE_BP_CPU  SYSTEMFRAME_EXECUTE_BP_PPU
+             /*  1 */  SYSTEMFRAME_EXECUTE_BP_CPU  SYSTEMFRAME_EXECUTE_BP_PPU
+@@ -775,6 +862,13 @@
+             {
+                 SYSTEMFRAME_EXECUTE_BP_PPU
+             }
++            if (m_realHwCfg.jitterSeed != 0 && (frameticks & 63) == 0)
++            {
++                m_jitRng = m_jitRng * 1664525u + 1013904223u;
++                uint32_t r = (m_jitRng >> 16) & 7u;
++                if (r == 0) { SYSTEMFRAME_EXECUTE_BP_CPU }
++                else if (r == 1) { SYSTEMFRAME_EXECUTE_BP_PPU }
++            }
+         }
+ 
+         if ((frameticks & 31) == 0)  // (frameticks % 32 == 0)
+@@ -1110,7 +1204,14 @@
+     if ((m_chanppurx[chan].irq) && (oldp_ready == 0))
+     {
+         m_chanppurx[chan].rdwr = 0;
+-        m_pPPU->InterruptVIRQ(5 + chan * 2, 0320 + (010 * chan));
++        if (chan == 1 && m_realHwCfg.dropK1Every > 0 && (++m_k1WriteCount % m_realHwCfg.dropK1Every) == 0)
++        {
++            m_realHwStats.k1Dropped++;
++        }
++        else
++        {
++            m_pPPU->InterruptVIRQ(5 + chan * 2, 0320 + (010 * chan));
++        }
+     }
+ 
+     if (chan == 0 && m_TerminalOutCallback != nullptr)
+@@ -1300,7 +1401,12 @@
+         m_chanppurx[0].rdwr = 0;
+         m_pPPU->InterruptVIRQ(5, 0320);
+     }
+-    if ((m_chanppurx[1].irq) && (m_chanppurx[1].ready) && (oldp_irq1 == 0) && (m_chanppurx[1].rdwr))
++    if (m_realHwCfg.dropK1Vp120 && (m_chanppurx[1].irq) && (m_chanppurx[1].ready))
++    {
++        m_chanppurx[1].rdwr = 0;
++        m_pPPU->InterruptVIRQ(7, 0330);
++    }
++    else if ((m_chanppurx[1].irq) && (m_chanppurx[1].ready) && (oldp_irq1 == 0) && (m_chanppurx[1].rdwr))
+     {
+         m_chanppurx[1].rdwr = 0;
+         m_pPPU->InterruptVIRQ(7, 0330);
+@@ -1521,6 +1627,9 @@
+     if (m_SoundPrevValue == 0 && global != 0)
+         m_SoundChanges++;
+ 
++    if (m_SoundGenCallback == nullptr)
++        return;
++
+     uint16_t value = global ? 0x7fff : 0;
+     if (m_okSoundAY)
+     {
+--- a/Floppy.cpp
++++ b/Floppy.cpp
+@@ -180,7 +180,8 @@
+     {
+         FlushChanges();
+ 
+-        DebugLogFormat(_T("Floppy DRIVE %hu\r\n"), newdrive);
++        if (m_okTrace)
++            DebugLogFormat(_T("Floppy DRIVE %hu\r\n"), newdrive);
+ 
+         m_drive = newdrive;
+         m_pDrive = m_drivedata + m_drive;
+--- a/Memory.h
++++ b/Memory.h
+@@ -46,11 +46,13 @@
+     uint8_t*        m_pMapping;     ///< Memory mapping
+     CBusDevice**    m_pDevices;     ///< Attached bus devices
+     int             m_nDeviceCount;
++    uint8_t         m_realHwMask;   ///< Bitmask of active RealHwConfig strict checks
+ public:
+     CMemoryController();
+     virtual ~CMemoryController();
+     void        Attach(CMotherboard* board, CProcessor* processor)
+     { m_pBoard = board;  m_pProcessor = processor; }
++    void        SetRealHwMask(uint8_t mask) { m_realHwMask = mask; }
+     /// \brief Attach/reattach bus devices
+     void        AttachDevices(const CBusDevice** pDevices);
+     virtual void UpdateMemoryMap();
+--- a/Memory.cpp
++++ b/Memory.cpp
+@@ -26,6 +26,7 @@
+     memset(m_pMapping, ADDRTYPE_NONE, 65536);
+     m_pDevices = nullptr;
+     m_nDeviceCount = 0;
++    m_realHwMask = 0;
+ }
+ 
+ CMemoryController::~CMemoryController ()
+@@ -125,6 +126,45 @@
+ {
+     uint16_t offset;
+     int addrtype = TranslateAddress(address, okHaltMode, okExec, &offset);
++    if (__builtin_expect(m_realHwMask != 0, 0))
++    {
++        if ((m_realHwMask & 1) && (address & 1) && addrtype != ADDRTYPE_IO)
++        {
++            uint32_t n = ++m_pBoard->MutableRealHwStats().oddAccesses;
++            if (n <= 16)
++                fprintf(stderr, "[REALHW] %s ODD GetWord @%06o (PC=%06o op=%06o)\n",
++                        m_pProcessor->GetName(), address, m_pProcessor->GetPC(), m_pProcessor->GetInstruction());
++        }
++        if (addrtype == ADDRTYPE_RAM0 && m_pProcessor == m_pBoard->GetPPU())
++        {
++            if ((m_realHwMask & 2) &&
++                ((offset >= 0120000 && offset < 0177000) ||
++                 (offset >= 0100000 && offset < 0120000 && (GetPortView(0177054) & 1) != 0)))
++            {
++                if (!okExec)
++                {
++                    uint32_t n = ++m_pBoard->MutableRealHwStats().ram0RomReads;
++                    if (n <= 16)
++                        fprintf(stderr, "[REALHW] PPU direct GetWord RAM0@%06o (177054=%06o PC=%06o op=%06o) -> ROM\n",
++                                offset, GetPortView(0177054), m_pProcessor->GetPC(), m_pProcessor->GetInstruction());
++                }
++                return m_pBoard->GetROMWord(offset - 0100000);
++            }
++            if ((m_realHwMask & 4) && offset >= 0110000 && offset < 0120000)
++            {
++                uint16_t p54 = GetPortView(0177054);
++                if ((p54 & 1) == 0 && (p54 & 020) != 0 && (p54 & 6) != 0)
++                {
++                    uint32_t n = ++m_pBoard->MutableRealHwStats().cartContention;
++                    if (n <= 16)
++                        fprintf(stderr, "[REALHW] PPU RAM0/cart contention GetWord @%06o (177054=%06o PC=%06o)\n",
++                                offset, p54, m_pProcessor->GetPC());
++                    if (m_pBoard->IsHardImageAttached(((p54 & 8) == 0) ? 1 : 2))
++                        return 0177777;
++                }
++            }
++        }
++    }
+ 
+     switch (addrtype)
+     {
+@@ -161,6 +201,35 @@
+ {
+     uint16_t offset;
+     int addrtype = TranslateAddress(address, okHaltMode, false, &offset);
++    if (__builtin_expect(m_realHwMask != 0, 0) && addrtype == ADDRTYPE_RAM0 && m_pProcessor == m_pBoard->GetPPU())
++    {
++        if ((m_realHwMask & 2) &&
++            ((offset >= 0120000 && offset < 0177000) ||
++             (offset >= 0100000 && offset < 0120000 && (GetPortView(0177054) & 1) != 0)))
++        {
++            if (!m_pProcessor->IsDummyDstRead())
++            {
++                uint32_t n = ++m_pBoard->MutableRealHwStats().ram0RomReads;
++                if (n <= 16)
++                    fprintf(stderr, "[REALHW] PPU direct GetByte RAM0@%06o (177054=%06o PC=%06o op=%06o) -> ROM\n",
++                            offset, GetPortView(0177054), m_pProcessor->GetPC(), m_pProcessor->GetInstruction());
++            }
++            return m_pBoard->GetROMByte(offset - 0100000);
++        }
++        if ((m_realHwMask & 4) && offset >= 0110000 && offset < 0120000)
++        {
++            uint16_t p54 = GetPortView(0177054);
++            if ((p54 & 1) == 0 && (p54 & 020) != 0 && (p54 & 6) != 0)
++            {
++                uint32_t n = ++m_pBoard->MutableRealHwStats().cartContention;
++                if (n <= 16)
++                    fprintf(stderr, "[REALHW] PPU RAM0/cart contention GetByte @%06o (177054=%06o PC=%06o)\n",
++                            offset, p54, m_pProcessor->GetPC());
++                if (m_pBoard->IsHardImageAttached(((p54 & 8) == 0) ? 1 : 2))
++                    return 0377;
++            }
++        }
++    }
+ 
+     switch (addrtype)
+     {
+@@ -198,6 +267,30 @@
+ {
+     uint16_t offset;
+     int addrtype = TranslateAddress(address, okHaltMode, false, &offset);
++    if (__builtin_expect(m_realHwMask != 0, 0))
++    {
++        if ((m_realHwMask & 1) && (address & 1) && addrtype != ADDRTYPE_IO)
++        {
++            uint32_t n = ++m_pBoard->MutableRealHwStats().oddAccesses;
++            if (n <= 16)
++                fprintf(stderr, "[REALHW] %s ODD SetWord @%06o (PC=%06o op=%06o)\n",
++                        m_pProcessor->GetName(), address, m_pProcessor->GetPC(), m_pProcessor->GetInstruction());
++        }
++        if ((m_realHwMask & 4) && addrtype == ADDRTYPE_RAM0 && m_pProcessor == m_pBoard->GetPPU()
++            && offset >= 0110000 && offset < 0120000)
++        {
++            uint16_t p54 = GetPortView(0177054);
++            if ((p54 & 1) == 0 && (p54 & 020) != 0 && (p54 & 6) != 0)
++            {
++                uint32_t n = ++m_pBoard->MutableRealHwStats().cartContention;
++                if (n <= 16)
++                    fprintf(stderr, "[REALHW] PPU RAM0/cart contention SetWord @%06o (177054=%06o PC=%06o)\n",
++                            offset, p54, m_pProcessor->GetPC());
++                if (m_pBoard->IsHardImageAttached(((p54 & 8) == 0) ? 1 : 2))
++                    return;
++            }
++        }
++    }
+ 
+     switch (addrtype)
+     {
+@@ -235,6 +328,20 @@
+ {
+     uint16_t offset;
+     int addrtype = TranslateAddress(address, okHaltMode, false, &offset);
++    if (__builtin_expect((m_realHwMask & 4) != 0, 0) && addrtype == ADDRTYPE_RAM0
++        && m_pProcessor == m_pBoard->GetPPU() && offset >= 0110000 && offset < 0120000)
++    {
++        uint16_t p54 = GetPortView(0177054);
++        if ((p54 & 1) == 0 && (p54 & 020) != 0 && (p54 & 6) != 0)
++        {
++            uint32_t n = ++m_pBoard->MutableRealHwStats().cartContention;
++            if (n <= 16)
++                fprintf(stderr, "[REALHW] PPU RAM0/cart contention SetByte @%06o (177054=%06o PC=%06o)\n",
++                        offset, p54, m_pProcessor->GetPC());
++            if (m_pBoard->IsHardImageAttached(((p54 & 8) == 0) ? 1 : 2))
++                return;
++        }
++    }
+ 
+     switch (addrtype)
+     {
+@@ -834,7 +941,7 @@
+         memset(m_pMapping + 0100000, ADDRTYPE_RAM0, 020000);
+     else if ((m_Port177054 & 1) != 0)  // ROM selected
+         memset(m_pMapping + 0100000, ADDRTYPE_ROM, 020000);
+-    else if ((m_Port177054 & 14) != 0)  // ROM cartridge selected
++    else if ((m_Port177054 & 6) != 0)  // ROM cartridge selected (bank bits 2:1 non-zero)
+     {
+         int slot = ((m_Port177054 & 8) == 0) ? 1 : 2;
+         filler = (slot == 1) ? ADDRTYPE_ROMCART1 : ADDRTYPE_ROMCART2;
+@@ -882,7 +989,7 @@
+                 *pOffset = address - 0100000;
+                 return ADDRTYPE_ROM;
+             }
+-            if ((m_Port177054 & 14) != 0)  // ROM cartridge selected
++            if ((m_Port177054 & 6) != 0)  // ROM cartridge selected (bank bits 2:1 non-zero)
+             {
+                 int slot = ((m_Port177054 & 8) == 0) ? 1 : 2;
+                 if (m_pBoard->IsHardImageAttached(slot) && address >= 0110000)
+@@ -1061,8 +1168,35 @@
+         return 0;
+ 
+     case 0177360:  // Sound AY
++    case 0177361:
+     case 0177362:
++    case 0177363:
+     case 0177364:
++    case 0177365:
++        if (!m_pBoard->IsSoundAYEnabled())
++        {
++            if (m_pBoard->GetRealHwConfig().strictDoubleBto)
++            {
++                int dummyType = 0;
++                uint16_t nextpc = m_pProcessor->GetNextInstructionPC();
++                uint16_t nextop = ((m_realHwMask & 2) &&
++                    ((nextpc >= 0120000 && nextpc < 0177000) ||
++                     (nextpc >= 0100000 && nextpc < 0120000 && (GetPortView(0177054) & 1) != 0)))
++                    ? m_pBoard->GetROMWord(nextpc - 0100000)
++                    : GetWordView(nextpc, m_pProcessor->IsHaltMode(), true, &dummyType);
++                if (nextop != 000240)
++                {
++                    uint32_t n = ++m_pBoard->MutableRealHwStats().doubleBtoHalts;
++                    if (n <= 8)
++                        fprintf(stderr, "[REALHW] PPU double-BTO hazard on absent AY @%06o (next=%06o op=%06o != NOP) -> HALT\n",
++                                address, nextpc, nextop);
++                    m_pProcessor->ForceDoubleBusError();
++                    break;
++                }
++            }
++            m_pProcessor->MemoryError();
++            break;
++        }
+         return 0; //m_pBoard->GetSoundAYVal((address >> 1) & 3);
+ 
+     case 0177400:  // Mouse
+@@ -1261,8 +1395,35 @@
+         break;
+ 
+     case 0177360:  // Sound AY
++    case 0177361:
+     case 0177362:
++    case 0177363:
+     case 0177364:
++    case 0177365:
++        if (!m_pBoard->IsSoundAYEnabled())
++        {
++            if (m_pBoard->GetRealHwConfig().strictDoubleBto)
++            {
++                int dummyType = 0;
++                uint16_t nextpc = m_pProcessor->GetNextInstructionPC();
++                uint16_t nextop = ((m_realHwMask & 2) &&
++                    ((nextpc >= 0120000 && nextpc < 0177000) ||
++                     (nextpc >= 0100000 && nextpc < 0120000 && (GetPortView(0177054) & 1) != 0)))
++                    ? m_pBoard->GetROMWord(nextpc - 0100000)
++                    : GetWordView(nextpc, m_pProcessor->IsHaltMode(), true, &dummyType);
++                if (nextop != 000240)
++                {
++                    uint32_t n = ++m_pBoard->MutableRealHwStats().doubleBtoHalts;
++                    if (n <= 8)
++                        fprintf(stderr, "[REALHW] PPU double-BTO hazard on absent AY @%06o (next=%06o op=%06o != NOP) -> HALT\n",
++                                address, nextpc, nextop);
++                    m_pProcessor->ForceDoubleBusError();
++                    break;
++                }
++            }
++            m_pProcessor->MemoryError();
++            break;
++        }
+         m_pBoard->SetSoundAYVal((address >> 1) & 3, byte);
+         break;
+ 
+@@ -1430,6 +1591,14 @@
+         {
+             uint16_t oldvalue = m_Port177054;
+             m_Port177054 = word & 01777;
++            if ((m_realHwMask & 4) && (m_Port177054 & 1) == 0
++                && (m_Port177054 & 020) != 0 && (m_Port177054 & 6) != 0)
++            {
++                uint32_t n = ++m_pBoard->MutableRealHwStats().cartContention;
++                if (n <= 16)
++                    fprintf(stderr, "[REALHW] PPU 177054=%06o combines RAM0 block 0 (bit 4) with cartridge bank bits 2:1 (PC=%06o)\n",
++                            m_Port177054, m_pProcessor->GetPC());
++            }
+             if (oldvalue != m_Port177054)
+                 UpdateMemoryMap();
+         }
+@@ -1489,8 +1658,35 @@
+         break;
+ 
+     case 0177360:  // Sound AY
++    case 0177361:
+     case 0177362:
++    case 0177363:
+     case 0177364:
++    case 0177365:
++        if (!m_pBoard->IsSoundAYEnabled())
++        {
++            if (m_pBoard->GetRealHwConfig().strictDoubleBto)
++            {
++                int dummyType = 0;
++                uint16_t nextpc = m_pProcessor->GetNextInstructionPC();
++                uint16_t nextop = ((m_realHwMask & 2) &&
++                    ((nextpc >= 0120000 && nextpc < 0177000) ||
++                     (nextpc >= 0100000 && nextpc < 0120000 && (GetPortView(0177054) & 1) != 0)))
++                    ? m_pBoard->GetROMWord(nextpc - 0100000)
++                    : GetWordView(nextpc, m_pProcessor->IsHaltMode(), true, &dummyType);
++                if (nextop != 000240)
++                {
++                    uint32_t n = ++m_pBoard->MutableRealHwStats().doubleBtoHalts;
++                    if (n <= 8)
++                        fprintf(stderr, "[REALHW] PPU double-BTO hazard on absent AY @%06o (next=%06o op=%06o != NOP) -> HALT\n",
++                                address, nextpc, nextop);
++                    m_pProcessor->ForceDoubleBusError();
++                    break;
++                }
++            }
++            m_pProcessor->MemoryError();
++            break;
++        }
+         m_pBoard->SetSoundAYReg((address >> 1) & 3, word & 0xFF);
+         break;
+ 
+--- a/Processor.h
++++ b/Processor.h
+@@ -80,13 +80,17 @@
+     bool        m_EMT_rq;           ///< EMT command interrupt pending
+     bool        m_TRAPrq;           ///< TRAP command interrupt pending
+     uint16_t    m_virq[16];         ///< VIRQ vector
++    uint16_t    m_virqMask;         ///< Bitmask of non-zero m_virq[1..15]
+     bool        m_ACLOreset;        ///< Power fail interrupt request reset
+     bool        m_EVNTreset;        ///< EVNT interrupt request reset;
+     uint8_t     m_VIRQreset;        ///< VIRQ request reset for given device
+ protected:
+     CMemoryController* m_pMemoryController;
+     INSTRUCTIONCALLBACK m_pInstructionCallback;  ///< Called before each instruction execution, nullptr = off
++    INSTRUCTIONCALLBACK m_pPostInstructionCallback; ///< Called after each instruction execution, nullptr = off
+     INTERRUPTCALLBACK m_pInterruptCallback;      ///< Called when an interrupt is taken, nullptr = off
++    bool        m_inDummyDstRead;                ///< True during MOVB/CLRB/MFPS dummy destination byte read
++    bool        m_didStep;                       ///< True if last Execute() fetched an instruction or took an interrupt
+ 
+ public:
+     CMemoryController* GetMemoryController() { return m_pMemoryController; }
+@@ -106,6 +110,24 @@
+     uint16_t    GetSP() const { return m_R[6]; }
+     void        SetSP(uint16_t word) { m_R[6] = word; }
+     uint16_t    GetPC() const { return m_R[7]; }
++    uint16_t    GetInstruction() const { return m_instruction; }
++    uint16_t    GetNextInstructionPC() const;
++    bool        IsDummyDstRead() const { return m_inDummyDstRead; }
++    bool        IsWaitMode() const { return m_waitmode; }
++    void        ClearWaitMode() { m_waitmode = false; }
++    bool        IsWaitIdle() const {
++        if (m_okStopped) return true;
++        if (!m_waitmode || m_internalTick != 0) return false;
++        if (m_stepmode || m_STRTrq || m_HALTrq || m_BPT_rq || m_IOT_rq || m_EMT_rq ||
++            m_TRAPrq || m_FIS_rq || m_RPLYrq || m_ILLGrq || m_RSVDrq) return false;
++        if (m_ACLOrq && (m_psw & 0600) != 0600) return false;
++        if (m_haltpin && (m_psw & 0400) != 0400) return false;
++        if ((m_psw & 0200) == 0 && (m_EVNTrq || m_virqMask != 0)) return false;
++        return true;
++    }
++    bool        DidStep() const { return m_didStep; }
++    void        SubInternalTick(uint16_t n) { m_internalTick -= n; }
++    void        ForceDoubleBusError() { m_buserror = true; m_RPLYrq = true; }
+     uint16_t    GetCPC() const { return m_savepc; }
+     void        SetPC(uint16_t word);
+     void        SetCPC(uint16_t word) { m_savepc = word; }
+@@ -142,8 +164,11 @@
+     void        ClearInternalTick() { m_internalTick = 0; }
+     /// \brief Assign callback for instruction execution, nullptr to remove
+     void        SetInstructionCallback(INSTRUCTIONCALLBACK callback) { m_pInstructionCallback = callback; }
++    /// \brief Assign callback after instruction execution, nullptr to remove
++    void        SetPostInstructionCallback(INSTRUCTIONCALLBACK callback) { m_pPostInstructionCallback = callback; }
+     /// \brief Assign callback for interrupts, nullptr to remove
+     void        SetInterruptCallback(INTERRUPTCALLBACK callback) { m_pInterruptCallback = callback; }
++    bool        HasCallbacks() const { return m_pInstructionCallback != nullptr || m_pPostInstructionCallback != nullptr || m_pInterruptCallback != nullptr; }
+ 
+ public:  // Saving/loading emulator status (pImage addresses up to 32 bytes)
+     void        SaveToImage(uint8_t* pImage) const;
+@@ -339,6 +364,8 @@
+ {
+     if (m_okStopped) return;  // Processor is stopped - nothing to do
+     m_virq[que] = interrupt;
++    if (interrupt != 0) m_virqMask |= (uint16_t)(1u << que);
++    else                m_virqMask &= (uint16_t)~(1u << que);
+ }
+ 
+ // PSW bits calculations - implementation
+--- a/Processor.cpp
++++ b/Processor.cpp
+@@ -268,7 +268,10 @@
+     m_internalTick = 0;
+     m_pMemoryController = nullptr;
+     m_pInstructionCallback = nullptr;
++    m_pPostInstructionCallback = nullptr;
+     m_pInterruptCallback = nullptr;
++    m_inDummyDstRead = false;
++    m_didStep = false;
+     m_waitmode = false;
+     m_stepmode = false;
+     m_buserror = false;
+@@ -283,10 +286,12 @@
+     m_regdest = m_methdest = 0;
+     m_addrsrc = m_addrdest = 0;
+     memset(m_virq, 0, sizeof(m_virq));
++    m_virqMask = 0;
+ }
+ 
+ void CProcessor::Execute()
+ {
++    m_didStep = false;
+     if (m_okStopped) return;  // Processor is stopped - nothing to do
+ 
+     if (m_internalTick > 0)
+@@ -295,8 +300,40 @@
+         return;
+     }
+ 
+-    if (!InterruptProcessing())
++    if (InterruptProcessing())
++    {
++        m_didStep = true;
++    }
++    else
++    {
++        if (!m_waitmode) m_didStep = true;
+         CommandExecution();
++    }
++}
++
++uint16_t CProcessor::GetNextInstructionPC() const
++{
++    uint16_t op = m_instruction;
++    uint16_t len = 2;
++    auto hasExt = [](uint8_t meth, uint8_t reg) {
++        return (meth >= 6) || (reg == 7 && (meth == 2 || meth == 3));
++    };
++    uint16_t hi = op & 070000;
++    if (hi >= 010000 && hi <= 060000)
++    {
++        if (hasExt((uint8_t)((op >> 9) & 7), (uint8_t)((op >> 6) & 7))) len += 2;
++        if (hasExt((uint8_t)((op >> 3) & 7), (uint8_t)(op & 7))) len += 2;
++    }
++    else if ((op & 0177700) == 0000100 || (op & 0177700) == 0000300 ||
++             (op & 0177000) == 0004000 || (op & 0174000) == 0070000 ||
++             (op & 0177000) == 0074000 || (op & 0177000) == 0005000 ||
++             (op & 0177000) == 0105000 || (op & 0177400) == 0006000 ||
++             (op & 0177700) == 0006700 || (op & 0177400) == 0106000 ||
++             (op & 0177700) == 0106400 || (op & 0177700) == 0106700)
++    {
++        if (hasExt((uint8_t)((op >> 3) & 7), (uint8_t)(op & 7))) len += 2;
++    }
++    return (uint16_t)(m_instructionpc + len);
+ }
+ 
+ bool CProcessor::InterruptProcessing ()
+@@ -394,7 +431,7 @@
+             intrVector = 0000100;  intrMode = false;
+             m_EVNTreset = true;
+         }
+-        else if ((m_psw & 0200) != 0200)  // VIRQ, priority 7
++        else if ((m_psw & 0200) != 0200 && m_virqMask != 0)  // VIRQ, priority 7
+         {
+             intrMode = false;
+             for (uint8_t irq = 1; irq <= 15; irq++)
+@@ -447,7 +484,7 @@
+                     {
+                         if (m_ACLOreset) m_ACLOrq = false;
+                         if (m_EVNTreset) m_EVNTrq = false;
+-                        if (m_VIRQreset) m_virq[m_VIRQreset] = 0;
++                        if (m_VIRQreset) { m_virq[m_VIRQreset] = 0; m_virqMask &= (uint16_t)~(1u << m_VIRQreset); }
+                         new_pc = GetWord(intrVector);
+                         new_psw = GetWord(intrVector + 2);
+                         if (!m_RPLYrq)
+@@ -506,6 +543,7 @@
+         m_RPLYrq = m_RSVDrq = m_TBITrq = m_ACLOrq = m_HALTrq = m_EVNTrq = false;
+         m_ILLGrq = m_FIS_rq = m_BPT_rq = m_IOT_rq = m_EMT_rq = m_TRAPrq = false;
+         memset(m_virq, 0, sizeof(m_virq));
++        m_virqMask = 0;
+         m_ACLOreset = m_EVNTreset = false; m_VIRQreset = 0;
+         m_pMemoryController->DCLO_Signal();
+         m_pMemoryController->ResetDevices();
+@@ -525,6 +563,7 @@
+         m_RPLYrq = m_RSVDrq = m_TBITrq = m_ACLOrq = m_HALTrq = m_EVNTrq = false;
+         m_ILLGrq = m_FIS_rq = m_BPT_rq = m_IOT_rq = m_EMT_rq = m_TRAPrq = false;
+         memset(m_virq, 0, sizeof(m_virq));
++        m_virqMask = 0;
+         m_ACLOreset = m_EVNTreset = false; m_VIRQreset = 0;
+ 
+         // "Turn On" interrupt processing
+@@ -569,6 +608,9 @@
+     // Find command implementation using the command map
+     ExecuteMethodRef methodref = m_pExecuteMethodMap[m_instruction];
+     (this->*methodref)();  // Call command implementation method
++
++    if (m_pPostInstructionCallback != nullptr)
++        m_pPostInstructionCallback(this, m_instructionpc, m_instruction);
+ }
+ 
+ void CProcessor::ExecuteUNKNOWN ()  // No such instruction -- just call TRAP 10
+@@ -898,7 +940,9 @@
+     {
+         dst_addr = GetByteAddr(m_methdest, m_regdest);
+         if (m_RPLYrq) return;
++        m_inDummyDstRead = true;
+         GetByte(dst_addr);
++        m_inDummyDstRead = false;
+         if (m_RPLYrq) return;
+         SetByte(dst_addr, 0);
+         if (m_RPLYrq) return;
+@@ -1629,7 +1673,9 @@
+     {
+         uint16_t ea = GetByteAddr(m_methdest, m_regdest);
+         if (m_RPLYrq) return;
++        m_inDummyDstRead = true;
+         GetByte(ea);
++        m_inDummyDstRead = false;
+         if (m_RPLYrq) return;
+         SetByte(ea, psw);
+         if (m_RPLYrq) return;
+@@ -2060,7 +2106,9 @@
+     {
+         dst_addr = GetByteAddr(m_methdest, m_regdest);
+         if (m_RPLYrq) return;
++        m_inDummyDstRead = true;
+         GetByte(dst_addr);
++        m_inDummyDstRead = false;
+         if (m_RPLYrq) return;
+         SetByte(dst_addr, dst);
+         if (m_RPLYrq) return;
+@@ -2618,6 +2666,9 @@
+     m_VIRQreset = *pbImage++;                       //   29     1   VIRQ reset request
+     //                                              //   30     2   Reserved
+     memcpy(m_virq, pImage + 32, 2 * 16);            //   32    32   VIRQ vectors
++    m_virqMask = 0;
++    for (int i = 1; i <= 15; i++)
++        if (m_virq[i] != 0) m_virqMask |= (uint16_t)(1u << i);
+ }
+ 
+ uint16_t CProcessor::GetWordAddr (uint8_t meth, uint8_t reg)
+--- a/SoundAY.cpp
++++ b/SoundAY.cpp
+@@ -73,6 +73,7 @@
+ 
+ void CSoundAY::SetReg(int r, int v)
+ {
++    if ((unsigned)r >= 16) return;
+     int old;
+ 
+     this->Regs[r] = v;

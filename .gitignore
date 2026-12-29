@@ -1,0 +1,8 @@
+/build/
+/tmp/
+/samples/
+__pycache__/
+*.pyc
+opencode.json
+wdinit.dsk
+/bin/linter/
