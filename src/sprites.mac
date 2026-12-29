@@ -1,0 +1,994 @@
+; =========================================================================
+; sprites.mac - object sprites over the terrain (battle slice).
+;
+; Units are variable-size masked sprites from the cartridge catalog
+; (tools/sprite_gen.py): SPR_IDX maps (type, house slot, facing) to a
+; SPR_POOL entry giving the CPU mask/data offsets, the PPU bank offset,
+; the size and the anchor (DX, DY); aliases share one entry.  Structures are ground icons stamped into MAP_ICON at spawn
+; (mission.mac) - the tile renderer draws them, no structure sprites.
+;
+; Change-only drawing: a unit blits when its redraw flag (O_FLAGS bit 2)
+; is set - by movement, by spawn, or by FLAG_OVERLAPS when a terrain
+; repair intersects its footprint.  SPRITES_DRAW runs after the terrain
+; flush and the terrain plane-0 batch; its own plane-0 entries are sent
+; by the TQ_END that follows it in VIEW_UPDATE.
+; =========================================================================
+
+; SPRITES_DRAW - two-pass layer order matching the cartridge:
+;   Pass 1: ground units (layer $08) + Harvester dust overlay (layer $09)
+;   Pass 2: Carryalls (type 0, layer $10) & bullets (type 23) on top
+;   Pass 3: cursor on top of everything.
+; Inline pre-filter skips unflagged slots without FOR_UNITS 5-reg push/pop!
+SPRITES_DRAW:
+	MOV	POOL_BASE,R0
+	MOV	#U_CAP,R5		; slots 32..35 are projectiles (Pass 2 only)
+1$:	BIT	#1,O_FLAGS(R0)
+	BEQ	11$
+	BIT	#24,O_FLAGS(R0)		; bit 2 (full) or bit 4 (dust-only)?
+	BEQ	11$
+	MOV	R0,-(SP)
+	MOV	R5,-(SP)
+	CALL	SD_P1
+	MOV	(SP)+,R5
+	MOV	(SP)+,R0
+11$:	ADD	#U_STRIDE,R0
+	SOB	R5,1$
+	MOV	POOL_BASE,R0
+	MOV	#MAX_UNIT,R5
+2$:	MOV	O_FLAGS(R0),R1
+	BIC	#177772,R1		; active (bit 0) and dirty (bit 2)
+	CMP	R1,#5
+	BNE	21$
+	MOV	R0,-(SP)
+	MOV	R5,-(SP)
+	CALL	SD_P2
+	MOV	(SP)+,R5
+	MOV	(SP)+,R0
+21$:	ADD	#U_STRIDE,R0
+	SOB	R5,2$
+	BIT	#4,CUR_FLAG
+	BEQ	3$
+	CALL	DRAW_CURSOR_SPR
+	TST	R0
+	BEQ	3$
+	BIC	#4,CUR_FLAG
+3$:	RETURN
+SD_P1:	BIT	#10,O_FLAGS(R0)		; docked/carried?
+	BEQ	15$
+	TST	U_REFINE(R0)		; docked in Refinery or Repair bay?
+	BEQ	9$			; carried by Carryall: stay hidden
+15$:	MOVB	O_TYPE(R0),R1
+	CMPB	R1,#1			; pass 2: Carryall (0) & Thopter (1)
+	BLE	9$
+	CMPB	R1,#18.
+	BLT	17$
+	CMPB	R1,#24.
+	BLE	9$			; pass 2: projectiles (18..24 incl. Death Hand)
+17$:	BIT	#4,O_FLAGS(R0)		; full unit redraw?
+	BNE	18$
+	TSTB	U_HF(R0)		; dust-only redraw: skip Harvester body!
+	BNE	19$
+	BIC	#20,O_FLAGS(R0)		; no dust: consume stale flag
+	RETURN
+19$:	JMP	HARV_DUST_DRAW
+18$:	JMP	DRAW_UNIT_SPR
+9$:	RETURN
+SD_P2:	MOVB	O_TYPE(R0),R1
+	CMPB	R1,#1			; Carryall (0) & Thopter (1) on layer $10
+	BLE	45$
+	CMPB	R1,#18.
+	BLT	9$
+	CMPB	R1,#24.
+	BGT	9$
+45$:	JMP	DRAW_UNIT_SPR
+9$:	RETURN
+
+; KNOBS_DRAW - change-only owner orb of every qualifying structure: the
+; cartridge's static 14x14 round house marker (frame 319, house_marker.f0;
+; KNOB_DESC entry 0 Atreides line 1 / entry 1 Ordos line 3, picked through
+; HOUSE_SLOT), placed in the bottom-left 16x16 quarter of the structure's
+; bottom-left layout square (dx=1, dy=1 -> pixel +1/+17 of that square,
+; matching struct_draw_house_marker $00B3E0 / icons_marker.png).  Slabs
+; (0, 1), Wall (14) and Turrets (15, 16) carry no marker, per the cartridge.
+; Draws only when O_FLAGS bit 2 is set (spawn, placement, scroll-in, full
+; repaint, or FLAG_OVERLAPS when its bottom-left cell was dirtied) and
+; consumes bit 2 only when on-screen.  Runs before SPRITES_DRAW; if the
+; active cursor overlaps a newly drawn orb, CUR_FLAG bit 2 is raised so
+; SPRITES_DRAW keeps the cursor on top.
+; Clobbers all.
+KNOBS_DRAW:
+	MOV	#STRUCTS,R0
+	MOV	#MAX_STRUCT,R5
+1$:	MOV	O_FLAGS(R0),R1
+	BIC	#177772,R1		; active (bit 0) and dirty (bit 2)
+	CMP	R1,#5
+	BNE	2$
+	MOV	R0,-(SP)
+	MOV	R5,-(SP)
+	CALL	KN_ONE
+	MOV	(SP)+,R5
+	MOV	(SP)+,R0
+2$:	ADD	#S_STRIDE,R0
+	SOB	R5,1$
+	RETURN
+KN_ONE:	MOVB	O_TYPE(R0),R1
+	CMP	R1,#2.			; skip Slab (0), Slab4 (1)
+	BLT	KN_CL
+	CMP	R1,#14.			; skip Wall (14), Turret (15), RTurret (16)
+	BLT	KN_OK
+	CMP	R1,#17.
+	BGE	KN_OK
+KN_CL:	BIC	#4,O_FLAGS(R0)		; non-marked type: consume flag
+KN_OFF:	RETURN
+KN_OK:	CALL	ST_ONSCR		; skip off-screen structures before MUL/VIS_CHECK
+	BCS	KN_OFF
+	CALL	STRUCT_DIM_R		; R1=w, R2=h (preserves R0)
+	MOV	R2,K_H
+	MOVB	O_HOUSE(R0),R1
+	MOV	#KNOB_DESC,R3
+	TSTB	HOUSE_SLOT(R1)		; slot 0 or 1 (avoids hardware MUL #10!)
+	BEQ	1$
+	ADD	#10.,R3
+1$:	MOV	R3,K_DESC
+	MOV	O_POSX(R0),R1
+	ASH	#-3,R1			; left edge px = ax * 32
+	MOVB	8.(R3),R4		; + signed DX (R3 already = K_DESC)
+	ADD	R4,R1
+	MOV	R1,K_PX
+	MOV	O_POSY(R0),R2
+	ASH	#-3,R2			; top edge px = ay * 32
+	MOV	K_H,R4
+	ASH	#5,R4			; h * 32 px
+	ADD	R4,R2
+	SUB	#16.,R2			; bottom-left 16x16 quarter top
+	MOVB	9.(R3),R4		; + signed DY
+	ADD	R4,R2
+	MOV	R2,K_PY
+	MOV	R0,-(SP)		; keep record to consume bit 2 on blit
+	; Enemy structure knobs stay hidden while their marker square is fogged
+	CALL	OBJ_IS_PL
+	BEQ	KN_VF
+	MOV	K_PX,R0
+	ASH	#-5,R0
+	MOV	K_PY,R1
+	ASH	#-5,R1
+	CALL	FOG_TEST
+	BNE	KN_VF
+	MOV	(SP)+,R4
+	BIC	#4,O_FLAGS(R4)		; re-flagged by FLAG_OVERLAPS on reveal
+	RETURN
+KN_VF:	CLR	K_H			; K_H counts blitted parts (0 = off-screen)
+	MOV	K_PX,R1
+	MOV	K_PY,R2
+	MOV	K_DESC,R3
+	CALL	VIS_CHECK		; R0 = video address or 0 (preserves R3)
+	TST	R0
+	BEQ	KN_RDY
+	MOV	R0,R1			; SPR_BLIT takes the address in R1
+	CALL	SPR_BLIT
+	TST	R0
+	BEQ	KN_RDY
+	INC	K_H
+KN_RDY:	MOV	(SP),R4			; peek structure record (keep on stack across SPR_BLIT!)
+	; Player ConYard with READY building (S_STATE == 2): stamp READY badge
+	CMPB	O_TYPE(R4),#CONYARD_TYPE
+	BNE	KN_FIN
+	CMP	S_STATE(R4),#2
+	BNE	KN_FIN
+	MOV	R4,R0
+	CALL	OBJ_OWN_PL
+	BNE	KN_FIN
+	MOV	O_POSX(R4),R1
+	ASH	#-3,R1
+	ADD	#8.,R1			; +8 px (centred 48x11 on 64x64 ConYard)
+	MOV	O_POSY(R4),R2
+	ASH	#-3,R2
+	ADD	#6.,R2
+	MOV	#READY_DESC,R3
+	CALL	VIS_CHECK
+	TST	R0
+	BEQ	KN_FIN
+	MOV	R0,R1
+	CALL	SPR_BLIT
+	TST	R0
+	BEQ	KN_FIN
+	INC	K_H
+	BIS	#4,CUR_FLAG		; keep cursor cleanly above READY badge
+KN_FIN:	MOV	(SP)+,R4		; restore structure record (SPR_BLIT clobbered R4!)
+	TST	K_H
+	BEQ	KN_RT2			; neither part visible -> keep bit 2 for scroll-in & skip cursor check!
+	BIC	#4,O_FLAGS(R4)		; consumed once any part blitted (avoids stationary re-blit!)
+KN_CUR:	; If the active cursor overlaps this orb, re-flag it so SPRITES_DRAW
+	; keeps the cursor cleanly on top.
+	CMP	CUR_KIND,#2
+	BEQ	KN_PL
+	MOV	CUR_X,R1
+	ADD	#15.,R1
+	CMP	R1,K_PX			; CUR_X + 15 < K_PX?
+	BLT	KN_RT2
+	MOV	K_PX,R1
+	ADD	#31.,R1
+	CMP	CUR_X,R1		; CUR_X > K_PX + 31?
+	BGT	KN_RT2
+	MOV	CUR_Y,R1
+	ADD	#12.,R1
+	CMP	R1,K_PY			; CUR_Y + 12 < K_PY?
+	BLT	KN_RT2
+	MOV	K_PY,R1
+	ADD	#26.,R1
+	CMP	CUR_Y,R1		; CUR_Y > K_PY + 26?
+	BGT	KN_RT2
+	BIS	#4,CUR_FLAG
+	RETURN
+KN_PL:	MOV	K_PX,R1
+	ASH	#-5,R1			; knob cell x
+	CMP	R1,PL_DX		; kcx < PL_DX?
+	BLT	KN_RT2
+	MOV	PL_DX,R2
+	ADD	PL_DW,R2
+	CMP	R1,R2			; kcx >= PL_DX + PL_DW?
+	BGE	KN_RT2
+	MOV	K_PY,R1
+	ASH	#-5,R1			; knob cell y
+	CMP	R1,PL_DY		; kcy < PL_DY?
+	BLT	KN_RT2
+	MOV	PL_DY,R2
+	ADD	PL_DH,R2
+	CMP	R1,R2			; kcy >= PL_DY + PL_DH?
+	BGE	KN_RT2
+	BIS	#4,CUR_FLAG
+KN_RT2:	RETURN
+K_DESC  = SPR_MSCRATCH+120.
+K_H     = SPR_MSCRATCH+122.
+K_PX    = SPR_MSCRATCH+124.
+K_PY    = SPR_MSCRATCH+126.
+
+; SPR_DESC_OF - R0 = unit record -> R3 = descriptor pointer (0 = no
+; sprite for this type).  5-dir H-symmetry (dirs 5..7 mirror dirs 3..1,
+; skipped for fixed O_TYPE >= 23: Bullet/Sonic/Sandworm) + V-symmetry
+; (SPR_IDX bit 7 toggles V-flip & reflects dy -> -(dy + rows) into
+; SPR_MIR_DESC, slashing worst-case SPR_POOL from 117 -> 81 descriptors!).
+; Clobbers R0-R2.
+SPR_DESC_OF:
+	MOVB	O_TYPE(R0),R1
+	MOV	R1,-(SP)		; save cartridge O_TYPE
+	MOVB	TYPE_IDX(R1),R1
+	CMPB	R1,#377
+	BEQ	9$
+	MOV	(SP),R2			; cartridge unit type (sets Z)
+	BNE	1$
+	CLR	R2
+	TST	U_REFINE(R0)
+	BEQ	2$
+	INC	R2
+	BR	2$
+1$:	MOVB	O_HOUSE(R0),R2
+	MOVB	HOUSE_SLOT(R2),R2
+2$:	MOV	R1,R3
+	ASL	R3			; type * 2 house slots
+	ADD	R2,R3
+	MOV	R3,R1
+	ASL	R3
+	ASL	R3
+	ADD	R1,R3			; * 5 dirs (0..4 stored)
+	CLR	R1			; flip mask: 0o100 = H-flip, 0o200 = V-flip
+	CLR	R2
+	CMP	(SP)+,#23.		; fixed non-directional (Bullet/Sonic/Worm)?
+	BGE	3$			; yes: octant 0, never H-mirror
+	BISB	U_FACE(R0),R2
+	ADD	#16.,R2
+	ASH	#-5,R2			; facing -> octant 0..7 (catalog rule)
+	BIC	#177770,R2		; & 7
+	CMP	R2,#5
+	BLT	3$
+	SUB	#8.,R2			; 5->-3, 6->-2, 7->-1
+	NEG	R2			; -> 3, 2, 1
+	MOV	#100,R1			; H-mirror bit (0x40)
+3$:	ADD	R2,R3
+	MOVB	SPR_IDX(R3),R3		; bit 7 = V-flip relative to pool entry
+	BPL	4$
+	BIS	#200,R1			; V-flip bit (0x80)
+	BIC	#177600,R3		; 0..127 pool index
+4$:	ASL	R3			; * 10 bytes per entry (shift-add, avoids MUL!)
+	MOV	R3,R0
+	ASL	R3
+	ASL	R3
+	ADD	R0,R3
+	ADD	#SPR_POOL,R3
+	TST	R1
+	BEQ	8$			; no H/V flip: direct pool pointer!
+	; Synthesize H/V-flipped 10-byte descriptor in SPR_MIR_DESC
+	MOV	R1,-(SP)		; save flip mask (100=H, 200=V, 300=HV)
+	MOV	#SPR_MIR_DESC,R1
+	MOV	(R3)+,(R1)+		; +0: mask_off
+	MOV	(R3)+,(R1)+		; +2: data_off
+	MOV	(R3)+,(R1)+		; +4: p0_off
+	MOV	(R3)+,R2		; +6: cols|flags (lo), rows (hi)
+	MOV	(SP),R0			; flip mask
+	XOR	R0,R2			; toggle H (0x40) and/or V (0x80)
+	MOV	R2,(R1)+
+	MOVB	(R3)+,R0		; +8: sign-extended dx
+	BIT	#100,(SP)		; H-flip?
+	BEQ	5$
+	MOV	R2,-(SP)		; keep rows in high byte
+	BIC	#177700,R2		; cols (1..6)
+	ASH	#3,R2			; cols * 8
+	ADD	R0,R2			; dx + cols * 8
+	NEG	R2			; dx_mir = -(dx + cols * 8)
+	MOV	R2,R0
+	MOV	(SP)+,R2
+5$:	MOVB	R0,(R1)+		; +8: final dx
+	MOVB	(R3),R0			; +9: sign-extended dy
+	BIT	#200,(SP)+		; V-flip? (pops flip mask!)
+	BEQ	6$
+	SWAB	R2
+	BIC	#177400,R2		; rows (1..32)
+	ADD	R2,R0			; dy + rows
+	NEG	R0			; dy_v = -(dy + rows)
+6$:	MOVB	R0,(R1)			; +9: final dy
+	MOV	#SPR_MIR_DESC,R3
+8$:	RETURN
+9$:	TST	(SP)+
+	CLR	R3
+	RETURN
+
+; DRAW_UNIT_SPR - R0 = unit record: blit planes 1+2, queue plane 0.
+DRAW_UNIT_SPR:
+	CALL	U_ONSCR			; skip off-screen units before SPR_DESC_OF/VIS_CHECK
+	BCS	6$
+	MOV	R0,-(SP)		; record
+	; Enemy units stay hidden while their cell is under fog (re-flagged
+	; by FLAG_OVERLAPS when UNFOG_RADIUS reveals the cell).
+	CALL	OBJ_IS_PL		; allied Fremen (3) also visible through fog
+	BEQ	10$
+	CALL	FOG_TEST_OBJ		; preserves R0!
+	BEQ	7$			; fogged: consume flag and skip
+10$:	CALL	SPR_DESC_OF
+	TST	R3
+	BEQ	7$
+	MOV	(SP),R0
+	MOV	O_POSX(R0),R1
+	ASH	#-3,R1
+	MOVB	8.(R3),R4
+	ADD	R4,R1			; draw x = px + DX
+	MOV	O_POSY(R0),R2
+	ASH	#-3,R2
+	MOVB	9.(R3),R4
+	ADD	R4,R2			; draw y = py + DY
+	CALL	VIS_CHECK		; preserves R3
+	TST	R0
+	BEQ	8$			; off-screen: KEEP the flag for re-entry
+	MOV	R0,R1
+	CALL	SPR_BLIT
+	TST	R0
+	BEQ	8$			; right-edge skip: KEEP flags for retry
+	MOV	(SP)+,R0		; Harvester harvesting dust overlay (layer $09)
+	CMPB	O_TYPE(R0),#HARV_TYPE
+	BNE	5$
+	MOVB	U_HF(R0),R1
+	BEQ	5$
+	BIC	#4,O_FLAGS(R0)		; keep bit 4 for HARV_DUST_DRAW clip retry!
+	BR	HARV_DUST_DRAW
+5$:	BIC	#24,O_FLAGS(R0)		; consume full + dust-only redraw flags
+6$:	RETURN
+7$:	MOV	(SP),R0			; sprite-less type: consume the flag
+	BIC	#4,O_FLAGS(R0)
+8$:	TST	(SP)+
+	RETURN
+
+; HARV_DUST_DRAW - R0 = Harvester with U_HF in 1..3: draw harvesting dust
+; frame (HARV_DESC[U_HF-1], cartridge frames 282..284) at the cartridge's
+; per-direction offset HD_DX/HD_DY[octant] relative to Harvester center.
+; Clobbers R0-R5.
+HARV_DUST_DRAW:
+	CALL	U_ONSCR			; skip off-screen Harvesters before MUL/VIS_CHECK
+	BCS	3$
+	MOV	R0,-(SP)
+	CALL	HARV_DUST_POS		; R1 = draw x, R2 = draw y, R3 = desc
+	TST	R1
+	BMI	2$			; dust outside map bounds: consume bit 4
+	TST	R2
+	BMI	2$
+	MOV	MIS_MAX_PX,R0
+	SUB	#16.,R0
+	CMP	R1,R0
+	BGT	2$
+	CMP	R2,R0
+	BGT	2$
+	CALL	VIS_CHECK		; R0 = video addr or 0 (preserves R3)
+	TST	R0
+	BEQ	1$
+	MOV	R0,R1
+	CALL	SPR_BLIT
+	TST	R0
+	BEQ	1$
+	BIS	#4,CUR_FLAG		; keep cursor cleanly above dust overlay
+2$:	MOV	(SP),R0
+	BIC	#20,O_FLAGS(R0)		; consume dust-only redraw flag
+1$:	TST	(SP)+
+3$:	RETURN
+
+; HARV_DUST_POS - R0 = Harvester (U_HF in 1..3) -> R1 = draw_x, R2 = draw_y,
+; R3 = HARV_DESC entry.  Clobbers R1-R4.
+HARV_DUST_POS:
+	MOVB	U_HF(R0),R3
+	DEC	R3			; 0..2
+	MUL	#10.,R3			; odd dest: low product in R3
+	ADD	#HARV_DESC,R3
+	CLR	R4
+	BISB	U_FACE(R0),R4
+	ADD	#16.,R4
+	ASH	#-5,R4
+	BIC	#177770,R4		; octant 0..7
+	MOV	O_POSX(R0),R1
+	ASH	#-3,R1
+	MOVB	HD_DX(R4),R2
+	ADD	R2,R1
+	MOVB	8.(R3),R2
+	ADD	R2,R1			; + DX
+	MOV	O_POSY(R0),R2
+	ASH	#-3,R2
+	MOVB	HD_DY(R4),R4
+	ADD	R4,R2
+	MOVB	9.(R3),R4
+	ADD	R4,R2			; + DY
+	RETURN
+
+; Cartridge unit_set_harvest_overlay ($009678) per-direction offsets (N..NW)
+HD_DX:	.BYTE	-8.,-20.,-24.,-20.,-8.,4.,8.,4.
+HD_DY:	.BYTE	8.,4.,-8.,-20.,-24.,-20.,-8.,4.
+	.EVEN
+
+; DRAW_CURSOR_SPR - placement area cursor when GHOST_ON != 0, else square
+; cursor (or crosshair when a unit is selected or Death Hand target-pick active).
+DRAW_CURSOR_SPR:
+	TST	GHOST_ON
+	BNE	DRAW_PLACE_CUR
+	MOV	#CUR_DESC,R3
+	TST	PAL_TGT
+	BNE	0$
+	TST	SELECTED
+	BMI	1$
+0$:	ADD	#10.,R3
+1$:	MOV	CUR_X,R1		; CLAMP_PX guarantees 16 <= CUR_X/Y <= MIS_MAX_PX-15
+	MOVB	8.(R3),R4		; (DX=-16, DY=-13 -> always inside map bounds)
+	ADD	R4,R1
+	MOV	CUR_Y,R2
+	MOVB	9.(R3),R4
+	ADD	R4,R2
+	CALL	VIS_CHECK		; preserves R3
+	TST	R0
+	BEQ	9$
+	MOV	R3,-(SP)
+	MOV	R0,R1
+	CALL	SPR_BLIT
+	MOV	(SP)+,R3
+	TST	R0
+	BEQ	9$
+	MOV	CUR_X,CUR_DX		; record only after actual blit
+	MOV	CUR_Y,CUR_DY
+	CLR	CUR_KIND
+	CMP	R3,#CUR_DESC
+	BEQ	6$
+	INC	CUR_KIND
+6$:	MOV	#1,R0
+9$:	RETURN
+
+; DRAW_PLACE_CUR - draw the w x h per-cell valid/invalid area cursor over
+; the cursor's cell (CUR_X>>5, CUR_Y>>5).  PLACE_DESC[0] = valid cell
+; (yellow/olive frame), PLACE_DESC[1] = invalid cell (red frame + X).
+; Records CUR_KIND=2, PL_DX/Y/W/H/DMASK for change-only CURSOR_SYNC repair.
+DRAW_PLACE_CUR:
+	MOV	PL_CX,PL_DX		; use PL_CX/Y/W/H/MASK prepared by CURSOR_SYNC
+	MOV	PL_CY,PL_DY
+	MOV	#2,CUR_KIND
+	MOV	PL_W,PL_DW
+	MOV	PL_H,PL_DH
+	MOV	PL_MASK,PL_DMASK
+	MOV	#1,DPC_BIT
+	CLR	DPC_OY
+DPC_YL:	CMP	DPC_OY,PL_H
+	BGE	DPC_END
+	CLR	DPC_OX
+DPC_XL:	CMP	DPC_OX,PL_W
+	BGE	DPC_YN
+	MOV	PL_CX,R1
+	ADD	DPC_OX,R1		; sx
+	CMP	R1,MIS_MAP_W
+	BGE	DPC_NX
+	MOV	PL_CY,R2
+	ADD	DPC_OY,R2		; sy
+	CMP	R2,MIS_MAP_W
+	BGE	DPC_NX
+	ASH	#5,R1			; px = sx * 32
+	ASH	#5,R2			; py = sy * 32
+	MOV	#PLACE_DESC,R3		; valid frame (entry 0)
+	BIT	DPC_BIT,PL_MASK
+	BNE	DPC_VC
+	ADD	#10.,R3			; invalid frame (entry 1)
+DPC_VC:	CALL	VIS_CHECK		; R0 = video address or 0 (preserves R3)
+	TST	R0
+	BEQ	DPC_NX
+DPC_DR:	MOV	R0,R1
+	CALL	SPR_BLIT
+DPC_NX:	ASL	DPC_BIT
+	INC	DPC_OX
+	BR	DPC_XL
+DPC_YN:	INC	DPC_OY
+	BR	DPC_YL
+DPC_END:	INC	R0			; R0 was 0/1/valid VRAM addr (< -1): make Z=0
+	RETURN
+; Alias DPC_*/BLIT_* onto DIRTY_L+0..15 (dead once DIRTY_FLUSH clears DIRTY_N=0).
+DPC_OX  = DIRTY_L+10.
+DPC_OY  = DIRTY_L+12.
+DPC_BIT = DIRTY_L+14.
+
+; SPR_BLIT - R1 = video row address (x already word-snapped by SCR_ADDR),
+; R3 = descriptor.  Queue the PPU plane-0 half, blit planes 1+2 with 1-byte
+; mask and optional V-flip (bit 15 of cols) / H-flip (bit 14), ring-wrap
+; aware.  Clobbers R0-R5.
+SPR_BLIT:
+	MOV	SCR_COL,R5		; guard against PF_STRIDE wrap into next line / BAR_BASE
+	BMI	SB_SKIP
+	MOVB	6(R3),R0		; cols_fl
+	BIC	#177700,R0		; cols (1..4)
+	ADD	R0,R5
+	CMP	R5,#PF_STRIDE
+	BLE	SB_GO
+SB_SKIP:
+	CLR	R0			; R0 = 0: skipped (caller keeps flags)
+	RETURN
+SB_GO:	MOV	R3,-(SP)		; descriptor
+	MOV	R1,-(SP)		; video address
+	MOVB	6(R3),R5		; cols_fl (sign bit 7 = V-flip, bit 6 = H-flip)
+	MOV	R5,BLIT_FL		; MOVB sign-extends bit 7 -> bit 15 (BMI = Vflip!)
+	BIC	#177700,R5
+	MOV	R5,BLIT_W		; cols (1..4)
+	MOVB	7(R3),R0
+	MOV	R0,BLIT_N		; rows (1..32)
+	; Copy sprite data (cols*rows words) & mask ((cols*rows+1)/2 words)
+	; from Planes 1+2 gap2 (WIN_SPR_BASE) into TILE_SCRATCH / SPR_MSCRATCH.
+	MUL	BLIT_N,R5		; odd dest: R5 = cols * rows (<= 128)
+	MOV	R5,-(SP)		; save cols*rows on stack across SB_LD
+	MOV	#-1,TCACHE		; invalidate tile cache in TILE_SCRATCH
+	MOV	#176640,R4
+	MOV	#176642,R1
+	MOV	2(R3),R0		; data_off (even byte offset)
+	CLC
+	ROR	R0			; unsigned / 2 -> gap2 window word
+	ADD	#WIN_SPR_BASE,R0
+	MOV	R0,@R4
+	MOV	#TILE_SCRATCH,R0
+SB_LD:	MOV	@R1,(R0)+
+	INC	@R4
+	SOB	R5,SB_LD
+	MOV	(SP)+,R5
+	INC	R5
+	ASR	R5			; (cols*rows + 1) >> 1 mask words
+	MOV	(R3),R0			; mask_off (even byte offset)
+	CLC
+	ROR	R0
+	ADD	#WIN_SPR_BASE,R0
+	MOV	R0,@R4
+	MOV	#SPR_MSCRATCH,R2
+SB_LM:	MOV	@R1,(R2)+
+	INC	@R4
+	SOB	R5,SB_LM
+	MOV	@SP,R1			; restore destination video address
+	MOV	#SPR_MSCRATCH,R2	; mask pointer (1 byte/col)
+	MOV	#TILE_SCRATCH,R0	; data pointer (word-aligned)
+	TST	BLIT_FL			; V-flip (bit 15)? start at bottom row
+	BPL	SB_ROW
+	MOV	BLIT_N,R5
+	DEC	R5
+	MUL	#PF_STRIDE,R5		; odd dest: low product in R5
+	ADD	R5,R1
+	CMP	R1,#PF_BASE+PF_SIZE
+	BLO	SB_ROW
+	SUB	#PF_SIZE,R1
+
+SB_ROW:	MOV	R1,-(SP)		; save row address on stack across SB_NL/SB_HL
+	BIT	#100,BLIT_FL		; H-flip (bit 6 of cols_fl)?
+	BNE	SB_HFL
+	MOV	R1,@R4			; latch the row start ONCE
+	MOV	BLIT_W,R3		; column counter in R3 -> SOB R3
+SB_NL:	MOVB	(R2)+,R5		; 1-byte mask (Z=1 -> transparent)
+	BEQ	SB_NTR
+	CMPB	R5,#-1			; 0xFF -> fully opaque fast path
+	BEQ	SB_NOP
+	BIC	#177400,R5		; duplicate mask byte into both planes in register
+	MOV	R5,R1
+	SWAB	R5
+	BIS	R1,R5
+	MOV	@#176642,R1
+	BIC	R5,R1
+	BIS	(R0)+,R1
+	MOV	R1,@#176642
+	INC	@R4
+	SOB	R3,SB_NL
+	BR	SB_STEP
+SB_NTR:	TST	(R0)+			; skip transparent col (0 VRAM I/O)
+	INC	@R4
+	SOB	R3,SB_NL
+	BR	SB_STEP
+SB_NOP:	MOV	(R0)+,@#176642		; opaque fast path
+	INC	@R4
+	SOB	R3,SB_NL
+	BR	SB_STEP
+
+SB_HFL:	ADD	BLIT_W,R1
+	DEC	R1
+	MOV	R1,@R4			; latch rightmost column of row
+	MOV	BLIT_W,R3
+SB_HL:	MOVB	(R2)+,R5
+	BEQ	SB_HTR
+	CALL	REV_BYTE		; R5 = rev(mask) in 0..255 (fast-paths 0xFF internally)
+	MOV	R5,BLIT_M
+	MOV	(R0)+,BLIT_D
+	BEQ	41$			; both planes 0 -> skip 2x REV_BYTE!
+	CMP	BLIT_D,#-1		; both planes 0xFF -> rev(0xFFFF) == 0xFFFF!
+	BEQ	41$
+	MOVB	BLIT_D,R5		; plane 1
+	BEQ	3$			; rev(0) == 0
+	CALL	REV_BYTE
+3$:	MOV	R5,-(SP)		; save reversed plane 1 byte
+	MOVB	BLIT_D+1,R5		; plane 2
+	BEQ	4$			; rev(0) == 0
+	CALL	REV_BYTE
+	SWAB	R5
+4$:	BIS	(SP)+,R5
+	MOV	R5,BLIT_D		; reversed data word
+41$:	MOV	BLIT_M,R5
+	CMP	R5,#377			; fully opaque?
+	BEQ	SB_HOP
+	SWAB	R5
+	BIS	BLIT_M,R5
+	MOV	@#176642,R1
+	BIC	R5,R1
+	BIS	BLIT_D,R1
+	MOV	R1,@#176642
+SB_HNX:	DEC	@R4
+	SOB	R3,SB_HL
+	BR	SB_STEP
+SB_HTR:	TST	(R0)+
+	BR	SB_HNX
+SB_HOP:	MOV	BLIT_D,@#176642
+	BR	SB_HNX
+
+SB_STEP:
+	MOV	(SP)+,R1		; restore row address from stack
+	TST	BLIT_FL			; V-flip steps upward, normal downward
+	BMI	SB_UP
+	ADD	#PF_STRIDE,R1
+	CMP	R1,#PF_BASE+PF_SIZE
+	BLO	SB_NXT
+	SUB	#PF_SIZE,R1
+	BR	SB_NXT
+SB_UP:	SUB	#PF_STRIDE,R1
+	CMP	R1,#PF_BASE
+	BHIS	SB_NXT
+	ADD	#PF_SIZE,R1
+SB_NXT:	DEC	BLIT_N
+	BNE	SB_ROW
+SB_DONE:
+	CALL	TQ_BEGIN		; wait previous tile/sprite P0 (overlapped!)
+	MOV	TQ_PTR,R4
+	MOV	(SP)+,(R4)+		; where (video address)
+	MOV	(SP)+,R3		; descriptor
+	MOV	4(R3),R0		; what: P0 bank byte offset
+	BIS	#100000,R0
+	MOV	R0,(R4)+
+	MOV	6(R3),(R4)+		; size: cols|(V<<7)|(H<<6) | rows<<8
+	MOV	R4,TQ_PTR
+	INC	TQ_N
+	CALL	TQ_SEND			; fire sprite Plane 0 immediately!
+	MOV	#1,R0			; R0 = 1: blit succeeded
+	RETURN
+
+; REV_BYTE - bit-reverse low byte of R5 -> R5 (0..255).  Clobbers R1.
+REV_BYTE:
+	CMPB	R5,#-1			; 0xFF -> rev(0xFF) == 0xFF fast exit
+	BNE	1$
+	BIC	#177400,R5
+	RETURN
+1$:	MOV	R5,R1
+	BIC	#177760,R1		; low nibble -> pre-shifted high nibble
+	MOVB	REV4_HI(R1),R1
+	BIC	#177400,R1
+	BIC	#177417,R5		; keep high nibble (bits 7..4)
+	ASH	#-4,R5
+	MOVB	REV4(R5),R5		; entries 0..15 never sign-extend
+	BIS	R1,R5
+	RETURN
+; REV4 / REV4_HI (nibble reversal) live in the mission blob (build_dune.py).
+; BLIT_* aliased onto DIRTY_L+0..9 (dead during KNOBS_DRAW/SPRITES_DRAW/FX_DRAW).
+BLIT_N  = DIRTY_L+0.
+BLIT_W  = DIRTY_L+2.
+BLIT_FL = DIRTY_L+4.
+BLIT_M  = DIRTY_L+6.
+BLIT_D  = DIRTY_L+8.
+; (SPR_MSCRATCH lives in render.mac so render/sprites/production/hud share it)
+
+; SPR_FOOT - R0 = unit record -> FX0/FY0/FX1/FY1 = the sprite's pixel
+; footprint (draw position + size).  Empty bounds for sprite-less types.
+; Clobbers R1-R3.
+SPR_FOOT:
+	MOV	R0,-(SP)
+	CALL	SPR_DESC_OF
+	TST	R3
+	BEQ	8$
+	MOV	(SP),R0
+	MOV	O_POSX(R0),R1
+	ASH	#-3,R1
+	MOVB	8.(R3),R2
+	ADD	R2,R1
+	MOV	R1,FX0
+	MOVB	6(R3),R2
+	BIC	#177700,R2		; cols (strip V/H-flip flags)
+	ASH	#3,R2			; cols * 8 = width
+	ADD	R2,R1
+	DEC	R1
+	MOV	R1,FX1
+	MOV	O_POSY(R0),R1
+	ASH	#-3,R1
+	MOVB	9.(R3),R2
+	ADD	R2,R1
+	MOV	R1,FY0
+	MOVB	7(R3),R2
+	ADD	R2,R1			; rows
+	DEC	R1
+	MOV	R1,FY1
+	; If Harvester has active harvest dust (U_HF != 0), union its box
+	; so dirty repairs & FLAG_OVERLAPS cover both hull and dust overlay.
+	MOV	(SP),R0
+	CMPB	O_TYPE(R0),#HARV_TYPE
+	BNE	7$
+	TSTB	U_HF(R0)
+	BEQ	7$
+	MOV	R4,-(SP)
+	CALL	HARV_DUST_POS		; R1 = dx0, R2 = dy0, R3 = desc
+	CMP	R1,FX0
+	BGE	1$
+	MOV	R1,FX0
+1$:	MOVB	6(R3),R4
+	BIC	#177700,R4
+	ASH	#3,R4
+	ADD	R4,R1
+	DEC	R1			; dx1
+	CMP	R1,FX1
+	BLE	2$
+	MOV	R1,FX1
+2$:	CMP	R2,FY0
+	BGE	3$
+	MOV	R2,FY0
+3$:	MOVB	7(R3),R4
+	ADD	R4,R2
+	DEC	R2			; dy1
+	CMP	R2,FY1
+	BLE	4$
+	MOV	R2,FY1
+4$:	MOV	(SP)+,R4
+7$:	TST	(SP)+
+	RETURN
+8$:	CLR	FX0
+	CLR	FY0
+	MOV	#-1,FX1
+	MOV	#-1,FY1
+	TST	(SP)+
+	RETURN
+
+DX0 = SPR_MSCRATCH+116.
+DY0 = SPR_MSCRATCH+118.
+DX1 = SPR_MSCRATCH+120.
+DY1 = SPR_MSCRATCH+122.
+; DIRTY_HIT_PX - test pixel box FX0..FY1 against DIRTY_L.  Preserves R0.  Z=0 hit.
+DIRTY_HIT_PX:
+	MOV	FX0,R1
+	ASH	#-5,R1
+	MOV	R1,DX0
+	MOV	FY0,R1
+	ASH	#-5,R1
+	MOV	R1,DY0
+	MOV	FX1,R1
+	ASH	#-5,R1
+	MOV	R1,DX1
+	MOV	FY1,R1
+	ASH	#-5,R1
+	MOV	R1,DY1
+; DIRTY_HIT_SQ - test cell box DX0..DY1 against DIRTY_L.  Preserves R0.  Z=0 hit.
+DIRTY_HIT_SQ:
+	MOV	#DIRTY_L,R4
+	MOV	DIRTY_N,R5
+1$:	CMP	4(R4),DX0		; rx1 < DX0?
+	BLT	2$
+	CMP	6(R4),DY0		; ry1 < DY0?
+	BLT	2$
+	CMP	DX1,(R4)		; DX1 < rx0?
+	BLT	2$
+	CMP	DY1,2(R4)		; DY1 < ry0?
+	BGE	3$			; hit (R5 >= 1)
+2$:	ADD	#8.,R4
+	SOB	R5,1$
+3$:	TST	R5			; Z=0 hit, Z=1 miss
+	RETURN
+
+; FLAG_OVERLAPS - before DIRTY_FLUSH: set the redraw flag on every unit,
+; cursor, and structure knob whose footprint intersects a dirty cell rect.
+FLAG_OVERLAPS:
+	TST	DIRTY_N
+	BEQ	9$
+	JSR	R5,FOR_UNITS
+	.WORD	FO_U
+	; cursor: placement area box when CUR_KIND==2, else 32x26
+	CMP	CUR_KIND,#2
+	BEQ	20$
+	MOV	CUR_X,R1
+	SUB	#16.,R1
+	MOV	R1,FX0
+	ADD	#31.,R1
+	MOV	R1,FX1
+	MOV	CUR_Y,R1
+	SUB	#13.,R1
+	MOV	R1,FY0
+	ADD	#25.,R1
+	MOV	R1,FY1
+	CALL	DIRTY_HIT_PX
+	BR	25$
+20$:	MOV	PL_DX,R1
+	MOV	R1,DX0
+	ADD	PL_DW,R1
+	DEC	R1
+	MOV	R1,DX1
+	MOV	PL_DY,R1
+	MOV	R1,DY0
+	ADD	PL_DH,R1
+	DEC	R1
+	MOV	R1,DY1
+	CALL	DIRTY_HIT_SQ
+25$:	BEQ	30$
+	BIS	#4,CUR_FLAG
+30$:	; structure owner knobs: re-flag when dirty rect covers bottom-left cell
+	JSR	R5,FOR_STRUCTS
+	.WORD	FO_S
+	JMP	FLAG_FX			; keep active explosions above dirtied terrain
+9$:	RETURN
+
+; U_ONSCR - R0 = unit ptr -> C=0 inside [DL-1..DR+1]x[DT-1..DB+1], C=1 off-screen.
+; Preserves R0,R2-R5.  Clobbers R1.
+U_ONSCR:
+	MOVB	O_POSX+1(R0),R1
+	INC	R1
+	CMP	R1,DL
+	BLT	1$
+	SUB	#2,R1
+	CMP	R1,DR
+	BGT	1$
+	MOVB	O_POSY+1(R0),R1
+	INC	R1
+	CMP	R1,DT
+	BLT	1$
+	SUB	#2,R1
+	CMP	R1,DB
+	BGT	1$
+	CLC
+	RETURN
+1$:	SEC
+	RETURN
+
+FO_U:	BIT	#4,O_FLAGS(R0)		; already flagged for redraw? skip!
+	BNE	1$
+	BIT	#10,O_FLAGS(R0)		; carried by Carryall (hidden)? skip!
+	BEQ	2$
+	TST	U_REFINE(R0)
+	BEQ	1$
+2$:	CALL	U_ONSCR			; coarse viewport pre-check before SPR_FOOT
+	BCS	1$
+	MOV	R0,-(SP)
+	CALL	SPR_FOOT
+	MOV	(SP)+,R0
+	CMP	FX1,#-1
+	BEQ	1$			; no sprite
+	CALL	DIRTY_HIT_PX
+	BEQ	1$
+	BIS	#4,O_FLAGS(R0)
+1$:	RETURN
+
+; ST_ONSCR - R0 = struct ptr -> C=0 inside [DL-3..DR]x[DT-3..DB], C=1 off-screen.
+; Preserves R0,R1,R3-R5.  Clobbers R2.
+ST_ONSCR:
+	MOVB	O_POSX+1(R0),R2
+	CMP	R2,DR
+	BGT	1$
+	ADD	#3,R2
+	CMP	R2,DL
+	BLT	1$
+	MOVB	O_POSY+1(R0),R2
+	CMP	R2,DB
+	BGT	1$
+	ADD	#3,R2
+	CMP	R2,DT
+	BLT	1$
+	CLC
+	RETURN
+1$:	SEC
+	RETURN
+
+FO_S:	BIT	#4,O_FLAGS(R0)		; already flagged? skip!
+	BNE	1$
+	MOVB	O_TYPE(R0),R1
+	CMP	R1,#2			; skip knob-less Slab(0), Slab4(1)
+	BLT	1$
+	CMP	R1,#14.			; skip Wall(14), Turret(15), RTurret(16)
+	BLT	2$
+	CMP	R1,#16.
+	BLE	1$
+2$:	CALL	ST_ONSCR		; coarse viewport pre-check before STRUCT_DIM_R
+	BCS	1$
+	CALL	STRUCT_DIM_R		; R1=w, R2=h (preserves R0)
+	MOV	R2,R3
+	DEC	R3			; h - 1
+	CALL	OBJ_XY			; R1=ax, R2=ay
+	MOV	R1,DX0
+	MOV	R1,DX1
+	MOV	R2,DY0
+	ADD	R3,R2			; ky = ay + h - 1
+	MOV	R2,DY1
+	CMPB	O_TYPE(R0),#CONYARD_TYPE
+	BNE	3$
+	CMP	S_STATE(R0),#2		; READY badge covers full 2x2 ConYard!
+	BNE	3$
+	INC	DX1
+	BR	4$
+3$:	MOV	R2,DY0
+4$:	CALL	DIRTY_HIT_SQ
+	BEQ	1$
+	BIS	#4,O_FLAGS(R0)
+1$:	RETURN
+
+; FLAG_STRUCTS - set redraw bit 2 on every active structure.
+FLAG_STRUCTS:
+	JSR	R5,FOR_STRUCTS
+	.WORD	FS_ONE
+	RETURN
+FS_ONE:	BIS	#4,O_FLAGS(R0)
+	RETURN
+
+; VIS_CHECK - R1 = pixel x, R2 = pixel y, R3 = descriptor.  If sprite
+; intersects viewport and fits inside the painted canvas -> R0 = video
+; address (SCR_ADDR); else R0 = 0.  Preserves R3; clobbers R1,R2,R4.
+VIS_CHECK:
+	MOV	CANV_C0,R4
+	ASH	#5,R4
+	CMP	R1,R4			; draw_x < CANV_C0*32? (SCR_COL < 0)
+	BLT	8$
+	MOV	CAM_X,R4
+	ADD	#320.,R4
+	CMP	R1,R4			; draw_x >= CAM_X + 320?
+	BGE	8$
+	MOVB	6(R3),R4
+	BIC	#177700,R4		; cols (1..6)
+	ASH	#3,R4			; width px
+	ADD	R1,R4
+	CMP	R4,CAM_X		; draw_x + w <= CAM_X?
+	BLE	8$
+	MOV	DT,R4
+	ASH	#5,R4
+	CMP	R2,R4			; draw_y < DT*32? (above painted top row)
+	BLT	8$
+	MOV	CAM_Y,R0
+	ADD	#VIEW_PH,R0
+	CMP	R2,R0			; draw_y >= CAM_Y + 224?
+	BGE	8$
+	MOVB	7(R3),R0		; rows (1..32 < 128)
+	ADD	R2,R0			; draw_y + rows
+	CMP	R0,CAM_Y		; draw_y + rows <= CAM_Y?
+	BLE	8$
+	ADD	#256.,R4		; (DT + 8)*32: never wrap ring into DT!
+	CMP	R0,R4
+	BGT	8$
+	MOV	R1,R0
+	MOV	R2,R1
+	JMP	SCR_ADDR		; preserves R3!
+8$:	CLR	R0
+	RETURN
+

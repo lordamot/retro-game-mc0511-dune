@@ -1,0 +1,768 @@
+; =========================================================================
+; hud.mac - the status bar (credits + multi-builder progress readouts) and
+; the playfield text-modal build menu (S6 / S10).
+;
+; Status bar (BAR_BASE, 40 cols x 64 lines, cols 32..39 = 64x64 radar):
+;   * Row 2,  col 1  : hovered unit/structure name, HP/MAX & status (cols 1..30)
+;   * Row 12, col 1  : credits counter (6 white digits, S10 ui_draw_credits)
+;   * Row 12, col 9  : power readout ("P:PPP/UUU" or "LOW PWR")
+;   * Row 22, col 1  : builder slot 0 progress ("NAME: NN%" or "NAME: READY")
+;   * Row 34, col 1  : builder slot 1 progress (simultaneous multi-build)
+;   * Row 46, col 1  : builder slot 2 progress (simultaneous multi-build)
+;
+; Playfield build modal (MENU_OPEN, production.mac):
+;   * Centered 24 cols x 96 lines (192x96 px) popup over the battlefield,
+;     leaving the bottom status bar untouched.
+;   * Opening clears plane 0 under the modal box via TQUEUE (18 fog-tile
+;     blocks, bank offset 0 = all zeros) + planes 1+2 via TEXT_ERASE, draws
+;     a crisp yellow frame, header ("BUILD"), item list, and footer hint.
+;   * Closing calls VIEW_RESET so the next VIEW_UPDATE cleanly repaints the
+;     battlefield underneath with zero ghosts.
+; =========================================================================
+
+MD_W   = 24.			; modal width in byte columns (192 px = 6 tiles)
+MD_H   = 96.			; modal height in lines (96 px = 3 tiles)
+MD_Y0  = 64.			; modal top screen line (centered on 224 px)
+HP_MAX = 3.			; simultaneous build-progress slots on status bar
+
+; (HUD_INIT lives in disk-streamed src/ov_mis.mac for M6-0 RAM headroom.)
+
+HUD_UPDATE:				; once per pass; clobbers R0-R5
+	; ---- mission end modal (S9: victory / defeat) ----
+	MOV	LEVEL_OVER,R0
+	CMP	R0,END_WAS
+	BEQ	HU_ESAME
+	MOV	R0,END_WAS
+	JMP	END_MODAL_DRAW		; 0 -> 1/2: draw victory/defeat box
+HU_ESAME:
+	TST	LEVEL_OVER
+	BEQ	HU_PAUSE
+	RETURN				; modal stays static while battle paused
+	; ---- battle pause modal (KEY_ENTER, leaves status bar intact) ----
+HU_PAUSE:
+	MOV	PAUSE_OPEN,R0
+	CMP	R0,PAUSE_WAS
+	BEQ	HU_PSAME
+	MOV	R0,PAUSE_WAS
+	BEQ	HU_PCLS
+	MOV	#OVE_DAT_BLK,R2		; 0 -> 1: stream 2-blk Pause overlay -> BATTLE_ARENA
+	CALL	LOAD_OV_2
+	CALL	MUSIC_RESUME
+	CALL	SFX_CLK			; play after LOAD_OV_2 so MUSIC_PAUSE doesn't wipe it
+	JMP	BATTLE_ARENA+4		; OVE_PAUSE_OPEN
+HU_PCLS:
+	CALL	RESTORE_ARENA_2		; 1 -> 0: restore 2-blk OVL_SLOT & resume music
+	CALL	SFX_SEL			; play resume SFX after RESTORE_ARENA_2
+	CALL	MD_DIRTY_BOX		; repaint only modal footprint (2.8x faster!)
+	BR	HU_MENU
+HU_PSAME:
+	TST	PAUSE_OPEN
+	BEQ	HU_MENU
+	JMP	BATTLE_ARENA+8.		; OVE_PAUSE_DRAW while paused
+	; ---- structure/build/CHOAM modal (RAM0-cached ov_menu.bin @ BATTLE_ARENA)
+HU_MENU:
+	MOV	MENU_OPEN,R0
+	CMP	R0,MENU_WAS
+	BEQ	HU_SAME
+	MOV	R0,MENU_WAS
+	BEQ	HU_MCLS
+	CALL	SWAP_OVU		; 0 -> 1: instant RAM0 swap (0 disk, 0 audio pause!)
+	CALL	BATTLE_ARENA		; OVMN_OPEN
+	BR	HU_CRED
+HU_MCLS:
+	CALL	SWAP_OVU		; 1 -> 0: restore SPR_POOL & park ov_menu in RAM0
+	CALL	MENU_EXEC_ACT		; run deferred Place/Cancel/Launch/Eject/Repair
+	CALL	MD_DIRTY_BOX		; repaint only modal footprint (2.8x faster!)
+	BR	HU_CRED
+HU_SAME:
+	TST	MENU_OPEN
+	BEQ	HU_CRED
+	JMP	BATTLE_ARENA+4		; OVMN_DRAW while open
+	; ---- the player's credits (house base = h*24, H_STRIDE) ----
+HU_CRED:	MOVB	MIS_HEADER+10.,R1	; player house (0..2)
+	CALL	HOUSE_OF		; R4 = player house ptr (reused by HU_PWR)
+	MOV	R4,PL_HPTR
+	MOV	H_CREDITS(R4),R3	; credits (the low word)
+	; ---- the roll (mode 0: one step per pass) ----
+HU_ROLL:
+	MOV	R3,R0
+	SUB	HUD_VAL,R0		; d3 = credits - value
+	BNE	3$
+	CLR	HUD_STEP		; d3 == 0: the step resets
+	BR	HU_DR
+3$:	ASR	R0			; a quarter of the gap
+	ASR	R0
+	BNE	4$
+	INC	R0		; at least 1 (R0 is 0 on this path)
+4$:	ADD	R0,HUD_STEP
+	BPL	5$
+	TST	HUD_VAL		; a negative step with nothing
+	BNE	5$			; left goes to zero
+	CLR	HUD_STEP
+5$:	MOV	HUD_STEP,R0
+	ASH	#-3,R0		; an eighth of the step
+	BPL	6$
+	INC	R0			; negative: round towards zero
+6$:	ADD	R0,HUD_VAL
+	MOV	HUD_STEP,R0		; the step keeps its remainder
+	BMI	8$
+	BIC	#177770,R0		; & 7 (a zero step stays zero)
+	BR	7$
+8$:	BIS	#177770,R0		; | 0xFFF8
+7$:	MOV	R0,HUD_STEP
+	; ---- repaint the credits field: 6 cols x 8 lines at bar row 12 col 1
+HU_DR:	MOV	HUD_VAL,R0
+	CMP	R0,HUD_DVAL		; skip repaint when credits unchanged
+	BEQ	HU_DR_SK
+	MOV	R0,HUD_DVAL
+	MOV	#<BAR_BASE+<12.*BAR_STRIDE>+1>,R5
+	MOV	#6.,R1
+	CALL	BAR_ERASE		; preserves R5
+	MOV	HUD_VAL,R0
+	CALL	NUM_STR			; R3 -> digits, no leading zeros (preserves R5)
+	MOV	#TXT_WHITE,R4
+	CALL	TEXT_AT
+	; ---- low-credits warning blink, power readout, multi-builder bar ----
+HU_DR_SK:
+	CALL	HU_WARN
+	CALL	HU_PWR
+	CALL	HU_PROG
+	JMP	HU_HOVER
+; BAR_ERASE - erase R1 x 8 chars at status-bar address R5.  Preserves R4, R5.
+BAR_ERASE:
+	MOV	R5,-(SP)
+	CALL	TEXT_ON_BAR
+	MOV	#8.,R2
+	CALL	TEXT_ERASE
+	MOV	(SP)+,R5
+	RETURN
+
+; HU_WARN - S10 low-credits warning blink (armed once HUD_VAL >= 50; when
+; HUD_VAL < 50 blinks red '!' at bar row 12 col 7: 90 on, 90 off, 60 on).
+HU_WARN:
+	MOV	HUD_VAL,R0
+	CMP	R0,#50.
+	BLT	1$
+	MOV	#1,HUD_WARMED
+	CLR	HUD_W1ST
+	CLR	HUD_WCNT
+	CLR	HUD_WON
+	BR	4$
+1$:	TST	HUD_WARMED
+	BEQ	4$
+	TST	HUD_WCNT
+	BEQ	2$
+	DEC	HUD_WCNT
+	BNE	4$
+2$:	TST	HUD_WON
+	BNE	3$
+	MOV	#1,HUD_WON
+	MOV	#60.,HUD_WCNT
+	TST	HUD_W1ST
+	BNE	4$
+	MOV	#1,HUD_W1ST
+	MOV	#90.,HUD_WCNT
+	BR	4$
+3$:	CLR	HUD_WON
+	MOV	#90.,HUD_WCNT
+4$:	MOV	HUD_WON,R0
+	CMP	R0,HUD_WLAST
+	BEQ	9$
+	MOV	R0,HUD_WLAST
+	MOV	#<BAR_BASE+<12.*BAR_STRIDE>+7>,R5
+	TST	HUD_WON
+	BEQ	5$
+	CALL	TEXT_ON_BAR
+	MOV	#S_BANG,R3
+	MOV	#TXT_RED,R4
+	JMP	TEXT_AT
+5$:	MOV	#1,R1
+	BR	BAR_ERASE
+9$:	RETURN
+
+; HU_PWR - S5 status bar power readout at row 12 col 9..19:
+;   * 0/0: blank (mission start before Windtrap/Refinery)
+;   * prod < use: "LOW PWR" in TXT_RED
+;   * prod >= use: "P:PPP/UUU" in TXT_SAND
+HU_PWR:	MOV	PL_HPTR,R4		; cached by HU_CRED above (0 MULs)
+	MOV	H_POWERPROD(R4),R2
+	MOV	H_POWERUSE(R4),R3
+	CMP	R2,PWR_LP
+	BNE	1$
+	CMP	R3,PWR_LU
+	BEQ	9$
+1$:	MOV	R2,PWR_LP
+	MOV	R3,PWR_LU
+	MOV	#<BAR_BASE+<12.*BAR_STRIDE>+9.>,R5
+	MOV	#11.,R1
+	CALL	BAR_ERASE		; preserves R5
+	MOV	PWR_LP,R0
+	BIS	PWR_LU,R0
+	BEQ	9$			; both 0 -> stay blank
+	MOV	PWR_LP,R0
+	CMP	R0,PWR_LU
+	BGE	2$
+	MOV	#S_LOWPWR,R3
+	MOV	#TXT_RED,R4
+	JMP	TEXT_AT
+2$:	MOV	R5,-(SP)
+	MOV	#PROGBUF,R1
+	MOVB	#120,(R1)+		; 'P'
+	MOVB	#72,(R1)+		; ':'
+	MOV	R1,HP_DST
+	MOV	PWR_LU,R1
+	CALL	HP_APP_RATIO		; R0=PWR_LP, R1=PWR_LU -> "PPP/UUU\0"
+	MOV	(SP)+,R5
+	MOV	#PROGBUF,R3
+	MOV	#TXT_SAND,R4
+	JMP	TEXT_AT
+9$:	RETURN
+
+; HP_APP_RATIO - append "R0/R1\0" at HP_DST.  HP_APP_NUM - append decimal R0.
+HP_APP_RATIO:
+	MOV	R1,-(SP)
+	CALL	HP_APP_NUM
+	MOV	HP_DST,R1
+	MOVB	#57,(R1)+		; '/'
+	MOV	R1,HP_DST
+	MOV	(SP)+,R0
+	CALL	HP_APP_NUM
+	MOV	HP_DST,R1
+	CLRB	(R1)
+	RETURN
+HP_APP_NUM:
+	CALL	NUM_STR
+HP_APP:	MOV	HP_DST,R1
+1$:	MOVB	(R3)+,R2
+	BEQ	2$
+	MOVB	R2,(R1)+
+	BR	1$
+2$:	MOV	R1,HP_DST
+	RETURN
+
+; HU_PROG - scan ALL active player builders (S_STATE 1 or 2 with valid
+; S_OBJTYPE >= 0, skipping docked Refineries where S_OBJTYPE == -1) and
+; display up to HP_MAX=3 simultaneous readouts on the status bar:
+;   slot 0: row 22 col 1,  slot 1: row 34 col 1,  slot 2: row 46 col 1.
+; State 1: "NAME: NN%" (TXT_SAND); state 2: "NAME: READY" (TXT_WHITE).
+; Dirty-gated via PROG_DIRTY (skips 29/30 ticks when nothing changed!).
+; Clobbers R0-R5.
+HU_PROG:
+	TST	PROG_DIRTY
+	BNE	HP_GO
+	BIT	#7,FRAME_CNT		; fallback refresh every 8 ticks (catches poked state)
+	BNE	HP_DONE
+HP_GO:	CLR	PROG_DIRTY
+	CLR	HP_SLOT			; next bar slot (0..HP_MAX-1)
+	MOV	#STRUCTS,R0
+	MOV	#MAX_STRUCT,R5
+HP_LP:	BIT	#1,O_FLAGS(R0)
+	BEQ	HP_NX
+	TST	S_OBJTYPE(R0)		; fast skip ~90% idle structs inline!
+	BMI	HP_NX
+	CMP	HP_SLOT,#HP_MAX
+	BGE	HP_CL
+	MOV	R0,-(SP)
+	MOV	R5,-(SP)
+	CALL	HP_ONE
+	MOV	(SP)+,R5
+	MOV	(SP)+,R0
+HP_NX:	ADD	#S_STRIDE,R0
+	SOB	R5,HP_LP
+	; erase any remaining unused bar slots once on transition to idle
+HP_CL:	CMP	HP_SLOT,#HP_MAX
+	BGE	HP_DONE
+	MOV	HP_SLOT,R1
+	ASL	R1
+	TST	HP_LAST_ST(R1)
+	BEQ	HP_CN
+	CLR	HP_LAST_ST(R1)
+	MOV	#-1,HP_LAST_PC(R1)
+	MOV	HP_ADDR(R1),R5
+	MOV	#18.,R1
+	CALL	BAR_ERASE
+HP_CN:	INC	HP_SLOT
+	BR	HP_CL
+HP_DONE:
+	RETURN
+HP_ONE:	CALL	OBJ_IS_PL
+	BNE	1$
+	MOV	S_STATE(R0),R1
+	DEC	R1
+	CMP	R1,#2
+	BHIS	1$
+	CALL	HP_DRAW_ONE
+	INC	HP_SLOT
+1$:	RETURN
+
+; HP_DRAW_ONE - R0 = builder structure (S_STATE 1 or 2), HP_SLOT = 0..2.
+; Clobbers R0-R5.
+HP_DRAW_ONE:
+	MOV	R0,HP_YD
+	MOV	S_STATE(R0),HP_STV
+	MOV	S_OBJTYPE(R0),HP_TYPE
+	CLR	HP_UFLG
+	BIT	#SF_UPG,S_FLAGS2(R0)	; M7-3 S6: structure upgrade progress
+	BEQ	HP_NUP
+	MOV	#2,HP_UFLG
+	BR	HP_OK
+HP_NUP:	BIT	#SF_UNIT,S_FLAGS2(R0)
+	BEQ	HP_BS
+	MOV	#1,HP_UFLG
+	MOV	HP_TYPE,R1
+	CMP	R1,#18.			; UNAME_TAB has 18 entries (0..17)
+	BLT	HP_OK
+	RETURN
+HP_BS:	MOV	HP_TYPE,R1
+	CMP	R1,#19.			; NAME_TAB has 19 entries
+	BLT	HP_OK
+	RETURN
+HP_OK:	MOV	HP_TYPE,R2
+	CMP	HP_UFLG,#2
+	BNE	175$
+	BIS	#1000,R2		; distinguish upgrade cache key
+	BR	18$
+175$:	TST	HP_UFLG
+	BEQ	18$
+	BIS	#400,R2			; distinguish unit vs struct cache key
+18$:	MOV	HP_SLOT,R1
+	ASL	R1
+	MOV	HP_YD,R0
+	MOV	S_COUNTDN(R0),R3	; fast-path cache check BEFORE MUL/DIV!
+	CMP	HP_STV,#2
+	BNE	181$
+	MOV	#-2,R3			; ready state sentinel
+181$:	CMP	HP_STV,HP_LAST_ST(R1)
+	BNE	182$
+	CMP	R2,HP_LAST_TY(R1)
+	BNE	182$
+	CMP	R3,HP_LAST_PC(R1)
+	BNE	182$
+	RETURN
+182$:	MOV	HP_STV,HP_LAST_ST(R1)
+	MOV	R2,HP_LAST_TY(R1)
+	MOV	R3,HP_LAST_PC(R1)
+	CMP	HP_STV,#2
+	BEQ	HP_RDY
+	; --- state 1: pct = (buildTime - remaining) * 100 / buildTime ---
+	MOV	HP_YD,R0
+	CMPB	O_TYPE(R0),#STARPORT_TYPE
+	BNE	14$
+	MOV	#10.,HP_BT
+	MOV	S_COUNTDN(R0),R2	; Starport countdown is unshifted 0..10
+	BR	165$
+14$:	CMP	HP_UFLG,#2		; M7-3 S6: upgrade = 10 build ticks
+	BNE	145$
+	MOV	#10.,HP_BT
+	BR	16$
+145$:	MOV	HP_TYPE,R1
+	TST	HP_UFLG
+	BNE	15$
+	CALL	CMB_ST_TY
+	MOV	10.(R1),HP_BT		; structure buildTime (DECIMAL dot!)
+	BR	16$
+15$:	CALL	CMB_OF
+	MOVB	11.(R1),R2		; unit buildTime in CMB_UNIT+11 (0..26 < 128)
+	MOV	R2,HP_BT
+16$:	MOV	HP_YD,R0
+	MOVB	S_COUNTDN+1(R0),R2
+165$:	MOV	HP_BT,R3
+	SUB	R2,R3			; k = buildTime - remaining
+	BPL	17$
+	CLR	R3
+17$:	MOV	R3,R1
+	MUL	#100.,R1
+	CLR	R0
+	DIV	HP_BT,R0		; R0 = pct
+	MOV	R0,HP_PCT
+	BR	HP_DRW
+HP_RDY:	MOV	#100.,HP_PCT
+HP_DRW:	MOV	HP_TYPE,R1
+	ASL	R1
+	CMP	HP_UFLG,#2
+	BNE	185$
+	MOV	#S_UPGRADE,R3
+	BR	20$
+185$:	TST	HP_UFLG
+	BNE	19$
+	MOV	NAME_TAB(R1),R3
+	BR	20$
+19$:	MOV	UNAME_TAB(R1),R3
+20$:	; --- compose "NAME: NN%" or "NAME: READY" into PROGBUF ---
+	MOV	#PROGBUF,HP_DST
+	CALL	HP_APP
+	MOV	HP_DST,R1
+	MOVB	#72,(R1)+		; ':'
+	MOVB	#40,(R1)+		; ' '
+	MOV	R1,HP_DST
+	CMP	HP_STV,#2
+	BEQ	HP_CRD
+	MOV	HP_PCT,R0
+	CALL	HP_APP_NUM
+	MOV	HP_DST,R1
+	MOVB	#45,(R1)+		; '%'
+	CLRB	(R1)
+	MOV	#TXT_SAND,R4		; R4 preserved across BAR_ERASE!
+	BR	HP_PUT
+HP_CRD:	MOV	#S_READY,R3
+	CALL	HP_APP
+	MOV	HP_DST,R1
+	CLRB	(R1)
+	MOV	#TXT_WHITE,R4
+HP_PUT:	MOV	HP_SLOT,R1
+	ASL	R1
+	MOV	HP_ADDR(R1),R5
+	MOV	#18.,R1
+	CALL	BAR_ERASE		; preserves R4, R5
+	MOV	#PROGBUF,R3
+	JMP	TEXT_AT
+
+; END_MODAL_DRAW - stream 2-blk ov_end.bin into BATTLE_ARENA & draw modal.
+END_MODAL_DRAW:
+	MOV	#OVE_DAT_BLK,R2
+	CALL	LOAD_OV_2
+	JMP	BATTLE_ARENA
+
+; MD_DIRTY_BOX - dirty only the map tiles covered by the playfield modal
+; [MD_COL0..MD_COL0+MD_W-1] x [MD_Y0..MD_Y0+MD_H-1] (replaces full VIEW_RESET!).
+MD_DIRTY_BOX:
+	MOV	CAM_X,R0
+	ASH	#-3,R0			; viewport left map byte col
+	ADD	MD_COL0,R0		; modal left map byte col
+	MOV	R0,R2
+	ADD	#MD_W-1,R2		; modal right map byte col
+	ASR	R0			; x0 = byte_col >> 2
+	ASR	R0
+	ASR	R2			; x1
+	ASR	R2
+	MOV	CAM_Y,R1
+	ADD	#MD_Y0,R1
+	MOV	R1,R3
+	ADD	#MD_H-1,R3
+	ASH	#-5,R1			; y0
+	ASH	#-5,R3			; y1
+	JMP	DIRTY_RECT
+
+; MD_BOX_DRAW / MD_HLINE / MD_OPEN_HDR - shared framed modal box (used by
+; ov_end and ov_menu; resident so both overlays fit inside 3 blocks = 1536 B).
+MD_BOX_DRAW:
+	MOV	#8.,R0
+	BIT	#1,SCROLL_XB_V
+	BEQ	1$
+	DEC	R0			; keep video address even
+1$:	MOV	R0,MD_COL0
+	CALL	TQ_BEGIN
+	MOV	#MD_Y0,R2		; 3 tile bands (3 SCR_XY calls instead of 18!)
+MO_YL:	MOV	MD_COL0,R0
+	MOV	R2,R1
+	CALL	SCR_XY			; R0 = band start video addr (even; preserves R2!)
+	MOV	TQ_PTR,R4
+	MOV	#6.,R3			; 6 tile columns across (+4 bytes each)
+MO_XL:	MOV	R0,(R4)+
+	CLR	(R4)+
+	MOV	#<32.*256.>,(R4)+
+	ADD	#4.,R0
+	SOB	R3,MO_XL
+	MOV	R4,TQ_PTR
+	ADD	#6.,TQ_N
+	ADD	#32.,R2
+	CMP	R2,#MD_Y0+MD_H
+	BLT	MO_YL
+	CALL	TQ_END
+	CALL	TEXT_ON_MAP
+	MOV	MD_COL0,R0
+	MOV	#MD_Y0,R1
+	CALL	SCR_XY
+	MOV	R0,-(SP)
+	MOV	R0,R5
+	MOV	#MD_W,R1
+	MOV	#MD_H,R2
+	CALL	TEXT_ERASE
+	MOV	(SP)+,R5
+	MOV	#MD_H,R2
+	MOV	#176640,R3
+MO_VL:	MOV	R5,@R3
+	MOV	#1,@#176642
+	MOV	R5,R4
+	ADD	#MD_W-1,R4
+	MOV	R4,@R3
+	MOV	#200,@#176642
+	ADD	#PF_STRIDE,R5
+	CMP	R5,#PF_BASE+PF_SIZE
+	BLO	2$
+	SUB	#PF_SIZE,R5
+2$:	SOB	R2,MO_VL
+	MOV	#MD_Y0,R1
+	CALL	MD_HLINE
+	MOV	#MD_Y0+18.,R1
+	CALL	MD_HLINE
+	MOV	#MD_Y0+MD_H-1,R1
+MD_HLINE:
+	MOV	MD_COL0,R0
+	CALL	SCR_XY
+	MOV	#176640,R3
+	MOV	R0,@R3
+	MOV	#MD_W,R2
+1$:	MOV	#377,@#176642
+	INC	@R3
+	SOB	R2,1$
+	RETURN
+MD_OPEN_HDR:
+	MOV	R3,-(SP)
+	MOV	R4,-(SP)
+	CALL	MD_BOX_DRAW
+	MOV	#MD_Y0+6.,R1
+	CALL	MD_SCR_C2
+	MOV	2(SP),R3
+	MOV	#TXT_WHITE,R4
+	CALL	TEXT_AT
+	MOV	#MD_Y0+82.,R1
+	CALL	MD_SCR_C2
+	MOV	(SP)+,R3
+	TST	(SP)+
+	MOV	#TXT_SAND,R4
+	JMP	TEXT_AT
+; MD_SCR_C2 - R1 = y -> R5 = SCR_XY(MD_COL0+2, R1).  Clobbers R0-R2.
+MD_SCR_C2:
+	MOV	MD_COL0,R0
+	ADD	#2,R0
+	CALL	SCR_XY
+	MOV	R0,R5
+	RETURN
+
+; HU_HOVER - show hovered unit or structure name + HP/MAX on status bar
+; row 2 col 1..24 (white/red name by ownership; sand/red HP by >=50% health).
+; Scans immediately when cursor cell moves, else every 8th pass (~5 Hz).
+; Fogged cells always stay blank.  Cached on (HOV_OBJ, HOV_HP, HOV_NM).
+HU_HOVER:
+	MOV	CUR_X,R0
+	MOV	CUR_Y,R1
+	CMP	R0,HOV_CX
+	BNE	HH_GO
+	CMP	R1,HOV_CY
+	BNE	HH_GO
+	BIT	#7,FRAME_CNT		; same pos: refresh HP/load every 8th pass
+	BEQ	HH_GO
+	RETURN
+HH_GO:	MOV	R0,HOV_CX
+	MOV	R1,HOV_CY
+	; 1) visible ground/air unit centered under cursor (+/-15 px, skip docked/bullets)
+	MOV	POOL_BASE,R0
+	MOV	#U_CAP,R5		; R5 survives CUR_HIT_U, OBJ_IS_PL, FOG_TEST_OBJ, MOV_OF_U
+HH_UL:	MOV	O_FLAGS(R0),R1
+	BIC	#177766,R1		; active & not docked/carried
+	DEC	R1
+	BNE	HH_UN
+	CALL	CUR_HIT_U
+	BEQ	HH_UN
+	CALL	OBJ_IS_PL		; player/allied units always visible
+	BEQ	HH_UV
+	CALL	FOG_TEST_OBJ		; enemy unit must be unveiled
+	BEQ	HH_UN
+HH_UV:	MOVB	O_TYPE(R0),R1		; 0..17 normal/flyers, 25 Sandworm; skip 18..24
+	CMP	R1,#18.
+	BLT	HH_UN0
+	CMP	R1,#25.
+	BNE	HH_UN
+	MOV	#S_SANDWORM,R3
+	MOV	#1000.,R4		; Sandworm max HP
+	CLR	R2
+	BR	HH_FND
+HH_UN0:	CALL	MOV_OF_U
+	MOV	4(R3),R4		; MOV_UNIT[type].hitpoints
+	MOVB	O_TYPE(R0),R1
+	CLR	R2
+	CMP	R1,#HARV_TYPE		; Harvester: encode spice load 0..100% in HOV_FL
+	BNE	HH_UN1
+	BISB	U_AMOUNT(R0),R2
+	BIS	#1000,R2
+HH_UN1:	ASL	R1
+	MOV	UNAME_TAB(R1),R3
+	BNE	HH_FND
+HH_UN:	ADD	#U_STRIDE,R0
+	SOB	R5,HH_UL
+	; 2) active structure whose w x h footprint covers cursor cell (unfogged)
+	CALL	CUR_CELL
+	CALL	FOG_TEST		; Z=1 fogged (preserves R0,R1)
+	BEQ	HH_NONE
+	MOV	R0,R4
+	MOV	R1,R5
+	CALL	STRUCT_AT_SQ
+	TST	R0
+	BEQ	HH_NONE
+	MOVB	O_TYPE(R0),R1
+	CMP	R1,#19.
+	BGE	HH_NONE
+	MOV	R1,R4
+	CALL	CMB_ST_TY
+	MOV	(R1),R5			; CMB_STRUCT[type].hitpoints
+	ASL	R4
+	MOV	NAME_TAB(R4),R3
+	BEQ	HH_NONE
+	MOV	R5,R4			; R4 = max HP
+	CLR	R2			; R2: 1=REPAIR, 2=Palace READY
+	BIT	#SF_REPAIR,S_FLAGS2(R0)
+	BNE	HH_RF
+	CMPB	O_TYPE(R0),#REPAIR_TYPE
+	BNE	HH_PAL
+	CMP	S_STATE(R0),#2
+	BNE	HH_FND
+HH_RF:	MOV	#1,R2
+	BR	HH_FND
+HH_PAL:	CMPB	O_TYPE(R0),#CONYARD_TYPE
+	BNE	HH_PAL1
+	CMP	S_STATE(R0),#2
+	BNE	HH_FND
+	BR	HH_PLRD
+HH_PAL1: CMPB	O_TYPE(R0),#PALACE_TYPE
+	BNE	HH_FND
+	CMP	S_STATE(R0),#1
+	BNE	HH_FND
+HH_PLRD: MOV	#2,R2
+	BR	HH_FND
+HH_NONE:
+	TST	HOV_OBJ
+	BEQ	HH_RET
+	CLR	HOV_OBJ
+HH_CLR:	MOV	#<BAR_BASE+<2.*BAR_STRIDE>+1>,R5
+	MOV	#30.,R1
+	JMP	BAR_ERASE
+HH_FND:	CALL	OBJ_IS_PL		; hide enemy REPAIR / Harvester % / READY
+	BEQ	1$
+	CLR	R2
+1$:	MOV	O_HP(R0),R1
+	MOVB	O_HOUSE(R0),R5		; catch Deviator house-color flips
+	CMP	R0,HOV_OBJ
+	BNE	HH_DR
+	CMP	R1,HOV_HP
+	BNE	HH_DR
+	CMP	R2,HOV_FL
+	BNE	HH_DR
+	CMP	R3,HOV_NM
+	BNE	HH_DR
+	CMP	R5,HOV_OWN
+	BEQ	HH_RET
+HH_DR:	MOV	R0,HOV_OBJ
+	MOV	R1,HOV_HP
+	MOV	R2,HOV_FL
+	MOV	R3,HOV_NM
+	MOV	R4,HOV_MAX
+	MOV	R5,HOV_OWN
+	CALL	HH_CLR			; returns R5 = BAR_BASE+<2.*BAR_STRIDE>+1
+	MOV	HOV_OBJ,R0
+	MOV	#TXT_WHITE,R4
+	CALL	OBJ_IS_PL		; Fremen (3) allied with Atreides (1); preserves R5
+	BEQ	HH_NC
+	MOV	#TXT_RED,R4
+HH_NC:	MOV	HOV_NM,R3
+	CALL	TEXT_AT
+	INC	R5
+	MOV	R5,-(SP)
+	MOV	#PROGBUF,HP_DST
+	MOV	HOV_HP,R0
+	MOV	HOV_MAX,R1
+	CALL	HP_APP_RATIO
+	MOV	HOV_HP,R0
+	ASL	R0
+	MOV	#TXT_SAND,R4
+	CMP	R0,HOV_MAX
+	BGE	HH_HC
+	SWAB	R4			; TXT_SAND (1) -> TXT_RED (400)
+HH_HC:	MOV	(SP)+,R5
+	MOV	#PROGBUF,R3
+	CALL	TEXT_AT
+	TST	HOV_FL
+	BEQ	HH_RET
+	INC	R5
+	MOV	HOV_FL,R0
+	BIT	#1000,R0		; Harvester harvest load (0..100%)?
+	BEQ	HH_FNS
+	BIC	#177400,R0
+	MOV	#PROGBUF,HP_DST
+	CALL	HP_APP_NUM		; preserves R5
+	MOV	HP_DST,R1
+	MOVB	#45,(R1)+		; '%'
+	CLRB	(R1)
+	MOV	#PROGBUF,R3
+	BR	HH_FPR
+HH_FNS:	MOV	#S_REPAIR,R3
+	CMP	R0,#1
+	BEQ	HH_FPR
+	MOV	#S_READY,R3
+HH_FPR:	MOV	#TXT_WHITE,R4
+	JMP	TEXT_AT
+HOV_INV:
+	MOV	#-1,HOV_OBJ
+	MOV	#-1,HOV_CX		; force immediate refresh even if cursor stationary
+HH_RET:	RETURN
+
+	.EVEN
+; NAME_TAB - structure type (0..18) -> name string (build/strings.mac).
+NAME_TAB:	.WORD	S_SLAB,S_SLAB4,S_PALACE,S_LFACT,S_HFACT,S_HITECH,S_IX,S_WOR,S_CONYARD
+		.WORD	S_WINDTRAP,S_BARRACKS,S_STARPORT,S_REFINERY
+		.WORD	S_REPAIR,S_WALL,S_TURRET,S_RTURRET
+		.WORD	S_SILO,S_OUTPOST
+
+; UNAME_TAB - unit type (0..17) -> name string (build/strings.mac).
+UNAME_TAB:	.WORD	S_CARRYALL,S_THOPTER,S_INFANTRY,S_TROOPERS,S_SOLDIER,S_TROOPER
+		.WORD	S_SABOTEUR,S_LAUNCHER,S_DEVIATOR,S_TANK,S_SIEGE,S_DEVAST,S_SONIC
+		.WORD	S_TRIKE,S_RAIDER,S_QUAD,S_HARV,S_MCV
+
+; HP_ADDR - status bar video addresses for up to 3 simultaneous builders
+; (cols 1..18, leaving cols 32..39 strictly for the fixed 64x64 radar).
+HP_ADDR:	.WORD	BAR_BASE+<22.*BAR_STRIDE>+1
+		.WORD	BAR_BASE+<34.*BAR_STRIDE>+1
+		.WORD	BAR_BASE+<46.*BAR_STRIDE>+1
+
+	.EVEN
+S_BANG:		.BYTE	33.,0		; '!' low-credits warning
+HUD_VAL:	.WORD	0
+HUD_STEP:	.WORD	0
+HUD_DVAL:	.WORD	-1
+END_WAS:	.WORD	0
+PAUSE_WAS:	.WORD	0
+HUD_WARMED:	.WORD	0
+HUD_W1ST:	.WORD	0
+HUD_WCNT:	.WORD	0
+HUD_WON:	.WORD	0
+HUD_WLAST:	.WORD	0
+PWR_LP:		.WORD	-1
+PWR_LU:		.WORD	-1
+HP_LAST_ST:	.WORD	-1,-1,-1
+HP_LAST_TY:	.WORD	-1,-1,-1
+HP_LAST_PC:	.WORD	-1,-1,-1
+PROG_DIRTY:	.WORD	1
+MD_LAST_SEL:	.WORD	-1
+MD_TOP:		.WORD	0		; scroll window top index (>6 items)
+MD_COL0:	.WORD	8.		; modal top-left screen byte col (7 or 8)
+HOV_CX:		.WORD	0
+HOV_CY:		.WORD	0
+HOV_OBJ:	.WORD	-1
+HOV_HP:		.WORD	0
+HOV_NM:		.WORD	0
+HOV_MAX:	.WORD	0
+HOV_FL:		.WORD	0
+HOV_OWN:	.WORD	-1
+; PROGBUF (20 B) aliases TILE_SCRATCH+80..99 (phase-disjoint: HUD/modals only,
+; strictly after BS_LP; VIEW_UPDATE invalidates TCACHE before any DRAW_TILE).
+PROGBUF  = TILE_SCRATCH+80.
+; Intra-modal-draw scratch aliases TILE_SCRATCH+2..19 (clock paused while open)
+MD_END   = TILE_SCRATCH+2.
+MD_SY    = TILE_SCRATCH+6.
+MD_I     = TILE_SCRATCH+8.
+MD_ROW   = TILE_SCRATCH+10.
+MD_PITCH = TILE_SCRATCH+12.
+MD_COSTV = TILE_SCRATCH+14.
+MD_COL   = TILE_SCRATCH+16.
+MD_MARKB = TILE_SCRATCH+18.
+HP_UFLG = SPR_MSCRATCH+0.
+HP_SLOT = SPR_MSCRATCH+2.
+HP_YD   = SPR_MSCRATCH+8.
+HP_STV  = SPR_MSCRATCH+10.
+HP_TYPE = SPR_MSCRATCH+12.
+HP_BT   = SPR_MSCRATCH+14.
+HP_PCT  = SPR_MSCRATCH+16.
+HP_DST  = SPR_MSCRATCH+20.
+MD_FTY  = SPR_MSCRATCH+32.
+MD_FREM = SPR_MSCRATCH+34.
+PL_HPTR = SPR_MSCRATCH+38.

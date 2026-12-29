@@ -1,0 +1,180 @@
+; =========================================================================
+; minimap.mac - Fixed-HUD bottom-right 64x64 tactical radar wrapper for PPU
+; COMMAND_15 (K1 cmd 7).
+;
+; The radar lives in the non-scrolling 64-line bottom HUD at MM_VRAM
+; (BAR_BASE + 32, cols 32..39, stride BAR_STRIDE = 40), so scrolling never
+; moves, clips, or repairs the radar.  Terrain cache (WIN_MM_BASE) updates
+; are strictly dirty-row driven via the 64-bit MM_RMASK bitmask (updated
+; by MM_DIRTY_TILE / MM_DIRTY_RECT on fog/spice/bloom/structure/rubble
+; changes), and radar redraws run asynchronously in parallel with CPU sim.
+;
+; MM_ARG modes (CPU word mailbox read by PPU COMMAND_15):
+;   0          : clear 64x64 radar box at MM_VRAM (all 3 planes)
+;   1          : scan all rows (0..MIS_MAP_W-1) into WIN_MM_BASE
+;   2          : full 64x64 radar draw at MM_VRAM (online or offline)
+;   100000 | y : scan single dirty map row y (0..63) into WIN_MM_BASE
+; =========================================================================
+
+; MM_SEND - wait for prior PPU command, write MM_ARG = R0, dispatch cmd 7
+; asynchronously (returns immediately so CPU sim runs in parallel).
+MM_SEND:
+	CALL	PP_WAIT
+	MOV	R0,MM_ARG
+	MOV	#7,R0
+	JMP	SEND_PP_R0
+
+; MM_EXEC - synchronous COMMAND_15 dispatch (used for initial full scan).
+MM_EXEC:
+	CALL	MM_SEND
+	JMP	PP_WAIT
+
+; MM_DIRTY_TILE - mark map row R1 dirty in MM_RMASK, then DIRTY_TILE(R0,R1).
+MM_DIRTY_TILE:
+	MOV	R1,R4
+	CALL	MM_MARK_Y
+	JMP	DIRTY_TILE
+
+; MM_DIRTY_RECT - mark map rows R1..R3 dirty in MM_RMASK, then DIRTY_RECT.
+; Preserves R0-R3 for DIRTY_RECT; clobbers R4,R5.
+MM_DIRTY_RECT:
+	MOV	R1,R4
+1$:	CMP	R4,R3
+	BGT	2$
+	CALL	MM_MARK_Y
+	INC	R4
+	BR	1$
+2$:	JMP	DIRTY_RECT
+
+; MM_MARK_Y - set bit R4 (unsigned 0..63) in 8-byte MM_RMASK.
+; Preserves R0-R4; clobbers R5.
+MM_MARK_Y:
+	CMP	R4,#64.
+	BHIS	9$
+	MOV	R4,R5
+	ASH	#-3,R5			; byte offset 0..7
+	MOV	R4,-(SP)
+	BIC	#177770,R4		; bit index 0..7
+	BISB	FOG_BIT(R4),MM_RMASK(R5)
+	MOV	(SP)+,R4
+9$:	RETURN
+
+; MM_CHECK_STATE - sync MM_ACTIVE / MM_ONLINE from MM_OPT, Outpost
+; (H_BUILTH bit 2 = type 18), and player power balance.  Clears radar box
+; on 1->0 and runs one full WIN_MM_BASE scan on online 0->1.  Clobbers R0-R5.
+MM_CHECK_STATE:
+	TST	MM_OPT
+	BNE	1$
+	TST	MM_ACTIVE
+	BEQ	MCS_RT			; Radar OFF & already off: skip all work
+	BR	MCS_OFF			; 1 -> 0: clear HUD radar box once
+1$:	MOVB	MIS_HEADER+10.,R1
+	CALL	HOUSE_OF		; R4 = player house record (clobbers R2,R3!)
+	CLR	R2			; R2 = wanted MM_ACTIVE
+	CLR	R3			; R3 = wanted MM_ONLINE
+	BIT	#4,H_BUILTH(R4)		; bit 18 (Outpost) built?
+	BEQ	MCS_CMP
+	MOV	#1,R2			; Outpost present -> show minimap
+	MOV	H_POWERPROD(R4),R0
+	CMP	R0,H_POWERUSE(R4)
+	BLT	MCS_CMP			; low power -> offline (red border)
+	MOV	#1,R3			; powered -> online (full tactical map)
+MCS_CMP:
+	CMP	R2,MM_ACTIVE
+	BEQ	MCS_SA
+	TST	R2
+	BNE	MCS_ON
+MCS_OFF:
+	CLR	MM_ACTIVE
+	CLR	MM_ONLINE
+	CLR	R0			; mode 0: clear 64x64 HUD radar box
+	BR	MM_SEND
+MCS_ON:
+	MOV	#1,MM_ACTIVE
+	BR	MCS_SET
+MCS_SA:	TST	R2
+	BEQ	MCS_RT
+	CMP	R3,MM_ONLINE
+	BEQ	MCS_RT
+MCS_SET:
+	MOV	R3,MM_ONLINE
+	MOV	#1,MM_FORCE
+	TST	R3
+	BEQ	MCS_RT
+MM_SCAN_ALL:
+	MOV	#MM_RMASK,R1
+	MOV	#4,R2
+1$:	CLR	(R1)+
+	SOB	R2,1$
+	MOV	#1,R0			; mode 1: full terrain scan into WIN_MM_BASE
+	BR	MM_EXEC
+MCS_RT:	RETURN
+
+; MM_FRAME - called at end of VIEW_UPDATE (after SCROLL_SET).
+; Updates radar state, triggers an async full radar redraw every 32 ticks
+; (or every 8 ticks online when camera moved / dirty rows were scanned),
+; and scans at most 1 dirty row per non-draw tick so heavy fog exploration
+; can never starve radar redraws.  Zero PPU work on clean idle ticks!
+MM_FRAME:
+	CALL	MM_CHECK_STATE
+	TST	MM_ACTIVE
+	BEQ	MF_RT
+	TST	MM_FORCE
+	BNE	MF_DRW
+	BIT	#37,FRAME_CNT		; periodic sweep every 32 ticks (~1 Hz)
+	BEQ	MF_DRW
+	TST	MM_ONLINE
+	BEQ	MF_RT			; offline: skip scroll & dirty-row work
+	BIT	#7,FRAME_CNT		; responsive 8-tick check on scroll/dirty
+	BNE	MF_SCAN
+	TST	MM_NEED_DRW
+	BNE	MF_DRW
+	MOV	CAM_X,R0		; only redraw radar when camera crosses a 32-px tile
+	MOV	MM_CAM_X,R1
+	XOR	R1,R0
+	MOV	CAM_Y,R1
+	MOV	MM_CAM_Y,R2
+	XOR	R2,R1
+	BIS	R1,R0
+	BIT	#177740,R0
+	BNE	MF_DRW
+MF_SCAN:
+	; Pop lowest set dirty-row bit from MM_RMASK (0..63), if any
+	CLR	R1
+1$:	MOVB	MM_RMASK(R1),R2
+	BNE	2$
+	INC	R1
+	CMP	R1,#8.
+	BLT	1$
+	RETURN				; all rows clean -> zero PPU work
+2$:	CLR	R3
+3$:	BITB	FOG_BIT(R3),R2
+	BNE	4$
+	INC	R3
+	BR	3$
+4$:	BICB	FOG_BIT(R3),MM_RMASK(R1)
+	ASH	#3,R1
+	ADD	R3,R1
+	MOV	#1,MM_NEED_DRW
+	MOV	R1,R0
+	BIS	#100000,R0		; mode 100000|y: scan single dirty row
+	JMP	MM_SEND
+MF_DRW:	CLR	MM_FORCE
+	CLR	MM_NEED_DRW
+	MOV	CAM_X,MM_CAM_X
+	MOV	CAM_Y,MM_CAM_Y
+	MOV	#2,R0			; mode 2: full 64x64 HUD radar draw
+	JMP	MM_SEND
+MF_RT:	RETURN
+
+		.EVEN
+MM_OPT:		.WORD	1		; 1 = Radar ON (toggled in Battle Pause)
+MM_ACTIVE:	.WORD	0		; 1 = minimap currently displayed
+MM_ONLINE:	.WORD	0		; 1 = powered Outpost (0 = low-power offline)
+MM_FORCE:	.WORD	1		; 1 = force full radar redraw next VIEW_UPDATE
+MM_NEED_DRW:	.WORD	0		; 1 = dirty terrain rows scanned since last draw
+MM_CAM_X:	.WORD	-1		; last drawn camera X (-1 = none)
+MM_CAM_Y:	.WORD	0		; last drawn camera Y
+MM_ARG:		.WORD	0		; PPU COMMAND_15 mode mailbox
+MM_RMASK:	.BLKW	4		; 64-bit dirty row mask (rows 0..63)
+		.EVEN

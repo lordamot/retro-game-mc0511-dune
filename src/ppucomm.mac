@@ -1,0 +1,144 @@
+; =========================================================================
+; ppucomm.mac - CPU side of the PPU link: load and start the PPU program
+; over channel K2, send commands over channel K1, wait for completion.
+; Inherited from the OpenIT MC0511 port.
+;
+; Command set (see src/ppu.mac PP_COMMANDS):
+;   0 clear screen + set mode (COMMAND_0)   4 scroll/band-adjust (COMMAND_12)
+;   1 restore firmware screen (COMMAND_1)   5 paint tile/spr queue (COMMAND_13)
+;   2 set palette (COMMAND_4)               6 S3 obstacle pathfind (COMMAND_14)
+;   3 upload overlay bank (COMMAND_7)       7 HUD tactical radar (COMMAND_15)
+;                                           8 RAM0 ov_menu swap (COMMAND_16)
+; =========================================================================
+
+OV_BANK_W = 6638.		; overlay bank words (13.0 KB; Phase 2 PPU direct minimap):
+				; 4720w sprite P0 + 178w static sound (288 B + 36 B PP_AY_SH
+				; + 30 B PP_SFX_CH + 2 B pad) + 558w active song (1,116 B, max 1,092 B)
+				; + 112w COMMAND_14/15 scratch (PPF_BLK = 224 B)
+				; + 1024w 16-entry tile P0 cache + 16w tags + 30w PP_VOICES.
+				; Tile P0 atlas lives in RAM0 gap2 (0133040..0176777, 18,400 B),
+				; fetched via hardware port 177010/177012 on cache miss;
+				; M7-1 minimap paints Planes 0+1+2 directly in COMMAND_15.
+PF_SCR_DST = 5456.		; word offset of 224 B COMMAND_14/15 scratch in bank
+TC_DST = 5568.			; word offset of 16-entry tile P0 cache in bank
+
+; K2_ALLOC - allocate R0 words of PPU RAM via firmware K2 request 1.
+; Returns C=0 (R0 = PPU block address) or C=1 on allocation failure.
+K2_ALLOC:	MOVB	#1,L2377$	; request 1: allocate PPU RAM
+		MOV	R0,L2404$
+		CALL	K2WAIT
+		BCS	9$
+		MOV	L2402$,R0	; K2WAIT returned C=0; MOV preserves C
+9$:		RETURN
+
+; PP_MAIN_LOAD - allocate, copy, and start the PPU program via K2.
+; Waits for K2 completion (K2WAIT) on request 1 (allocate) so real-UKNC
+; async CPU/PPU timing cannot read stale L2402$ or miss an allocation
+; error.  Request 20 (copy) does not write L2376$ on UKNC ROM — K2SEND's
+; channel-ready handshake on request 30 serializes the transfer.
+; Returns C=1 on allocation error.
+PP_MAIN_LOAD:	MOV	#<PP_END-PP_START>/2,R0
+		CALL	K2_ALLOC
+		BCS	9$
+		MOV	R0,PP_PROG_ADDR ; save block address in PPU RAM
+		MOV	L2404$,L2406$	; number of words to transfer
+		MOVB	#20,L2377$	; request 20: transfer CPU RAM -> PPU RAM
+		MOV	#BATTLE_ARENA,L2404$ ; streamed into BATTLE_ARENA at boot (<=8192 B)
+		CALL	K2SEND		; copy the program into PPU RAM
+		MOVB	#30,L2377$	; request 30: start the program in PPU RAM
+		CLR	PP_BUSY
+		CALL	K2SEND		; start the program in PPU RAM
+		BR	PP_WAIT		; waits for PP_START flag (TST clears C)
+9$:		RETURN
+
+; K2WAIT - send a K2 request and wait for the PPU firmware to write the
+; status byte L2376$ (0 = OK, nonzero = error; ROM returns 0377 on alloc fail,
+; so pending sentinel must NOT be -1).  Returns C=0 OK / C=1 err.
+K2WAIT:		MOVB	#100,L2376$
+		CALL	K2SEND
+1$:		CMPB	L2376$,#100
+		BEQ	1$
+		TSTB	L2376$		; clears C
+		BEQ	2$
+		SEC
+2$:		RETURN
+
+; Routine sending a block address over channel K2
+K2SEND:		MOV	#L2410$,R1	; address of block with terminating bytes
+		MOV	#5,R3		; loop counter (sends 4 bytes)
+		BR	2$
+1$:		MOVB	(R1)+,@#176676	; send next byte
+2$:		TSTB	@#176674	; channel K2 ready to transmit?
+		BPL	2$		; no
+		SOB	R3,1$
+		RETURN
+
+PP_BUSY:	.WORD	0		; PPU program busy flag, 0 = PPU busy
+PP_PROG_ADDR:	.WORD	0		; allocated PPU program block (exit free)
+
+; PP_FREE - release both firmware-allocated PPU blocks (bank + program)
+; on exit or error recovery (skips any unallocated 0 address).
+PP_FREE:	MOV	PP_TILES_ADDR,R0
+		CALL	PP_FREE_BLOCK
+		CLR	PP_TILES_ADDR
+		MOV	PP_PROG_ADDR,R0
+		CALL	PP_FREE_BLOCK
+		CLR	PP_PROG_ADDR
+		RETURN
+PP_FREE_BLOCK:	TST	R0
+		BEQ	9$
+		MOVB	#2,L2377$	; request 2: free the PPU memory block
+		MOV	R0,L2402$
+		BR	K2WAIT
+9$:		RETURN
+					; block for sending a request over channel K2
+L2376$:		.BLKB	1		; error code
+L2377$:		.BLKB	1		; request code
+L2400$:		.WORD	32		; device - PPU memory
+L2402$:		.BLKW	1
+L2404$:		.BLKW	1
+L2406$:		.BLKW	1
+L2410$:		.WORD	L2376$,-1	; address of block + standard K2 terminator
+
+; ---- K1 command senders (command byte passed in R0; no self-modifying code)
+
+SEND_TILESET:	MOV	#3,R0		; 3 - upload words to the overlay bank
+		BR	SEND_PP_R0
+SEND_TILES:	MOV	#5,R0		; 5 - paint plane 0 for the tile queue
+
+SEND_PP_R0:	TST	PP_BUSY		; PPU program still busy?
+		BEQ	.-4		; yes
+		TSTB	@#176664	; channel K1 ready to transmit?
+		BPL	.-4		; no
+		CLR	PP_BUSY		; arm busy flag BEFORE K1 write (prevents
+		MOVB	R0,@#176666	; CPU 50Hz IRQ race on fast PPU commands!)
+		RETURN
+
+; PP_WAIT - block until the last PPU command has finished
+PP_WAIT:	TST	PP_BUSY
+		BEQ	PP_WAIT
+		RETURN
+
+; SCROLL_SET - ask the PPU to show canvas row R0 at the top of the
+; viewport with every playfield line starting at byte column R1.  The
+; line table rewrite happens in the PPU timer ISR at the frame
+; boundary, so this never tears and never blocks.  Clobbers R0.
+SCROLL_SET:	CALL	PP_WAIT		; avoid racing an in-flight COMMAND_12 (preserves R0)
+		MOV	R0,CLR_Y
+		MOV	R1,CLR_CNT
+		MOV	#4,R0
+		BR	SEND_PP_R0
+
+CLS_320:	CLR	R0		; 0 - clear screen (CLS_SCREEN_PP)
+		BR	SEND_WAIT_R0
+SEND_1:		MOV	#1,R0		; 1 - restore vectors and screen in PPU
+		BR	SEND_WAIT_R0
+SET_COLORS:	MOV	#2,R0		; 2 - set colors without clearing
+		BR	SEND_WAIT_R0
+
+; SWAP_OVU - synchronous in-place RAM0 swap (COMMAND_16) exchanging
+; BATTLE_ARENA[0..1535] (SPR_POOL..READY_DESC) with cached ov_menu.bin in
+; PPU RAM0 at P0_OVU_BASE.  Zero floppy I/O, zero audio pause (~4 ms).
+SWAP_OVU:	MOV	#8.,R0
+SEND_WAIT_R0:	CALL	SEND_PP_R0
+		BR	PP_WAIT

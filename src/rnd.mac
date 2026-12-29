@@ -1,0 +1,39 @@
+; =========================================================================
+; rnd.mac - pseudo-random numbers.
+;
+; RND: 16-bit xorshift (Marsaglia triple 7,9,8), period 65535.  Stepped
+; every vsync by INTERR_MAIN, so the stream is seeded by human timing.
+; RANDOM: uniform 0..R0-1 via the remainder (bias is negligible for the
+; small ranges the game uses; the original used Math.random the same way).
+; =========================================================================
+
+RND:		MOV	R1,-(SP)
+		MOV	(PC)+,R0
+RND_SEED:	.WORD	62463
+		MOV	R0,R1
+		ASH	#7,R1
+		XOR	R1,R0
+		MOV	R0,R1
+		ASH	#-9.,R1
+		BIC	#177600,R1	; ASH is arithmetic - keep the shift logical
+		XOR	R1,R0
+		MOV	R0,R1
+		SWAB	R1
+		CLRB	R1
+		XOR	R1,R0
+		MOV	R0,RND_SEED
+		MOV	(SP)+,R1
+		RETURN
+
+; RANDOM - R0 = bound (1..32767), returns R0 = uniform 0..bound-1.
+; Preserves R1-R5.
+RANDOM:		MOV	R1,-(SP)
+		MOV	R0,-(SP)
+		CALL	RND
+		BIC	#100000,R0	; make the raw word non-negative
+		MOV	R0,R1
+		CLR	R0
+		DIV	(SP)+,R0	; R0 = quotient, R1 = remainder
+		MOV	R1,R0
+		MOV	(SP)+,R1
+		RETURN

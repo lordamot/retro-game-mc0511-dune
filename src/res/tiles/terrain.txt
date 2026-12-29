@@ -1,0 +1,138 @@
+# terrain.txt - pixel directory for terrain.bmp.
+# Coordinates: top-left origin, pixels; they point at the 32x32
+# tile itself (each cell carries a 3 px black margin that is
+# never read).  'transparent' is the marker colour: pixels
+# painted with it bake to palette slot 0 (like the cartridge's
+# alpha-0).  Entry kinds:
+#   tile <name> <x> <y> <w> <h> usage=<opt>   a real tile (name =
+#                                  cartridge icon number, or
+#                                  'fog').  usage is the conversion
+#                                  mode; 'plain' =
+#                                  straight to UKNC plane data
+#                                  (more options to come)
+#   fake <name> <x> <y> <w> <h>   a reference swatch, never baked
+transparent = ff00ff
+
+tile 60 3 3 32 32 usage=plain   # terrain transition (partial rock), in the stored maps
+tile 61 41 3 32 32 usage=plain   # terrain transition (partial rock), in the stored maps
+tile 62 79 3 32 32 usage=plain   # terrain transition (partial rock), in the stored maps
+tile 63 117 3 32 32 usage=plain   # terrain transition (partial rock), in the stored maps
+tile 64 155 3 32 32 usage=plain   # terrain transition (spice), in the stored maps
+tile 65 193 3 32 32 usage=plain   # terrain transition (spice), in the stored maps
+tile 66 231 3 32 32 usage=plain   # terrain transition (spice), in the stored maps
+tile 67 269 3 32 32 usage=plain   # terrain transition (spice), in the stored maps
+tile 68 307 3 32 32 usage=plain   # terrain transition (thick spice), in the stored maps
+tile 69 345 3 32 32 usage=plain   # terrain transition (thick spice), in the stored maps
+tile 70 383 3 32 32 usage=plain   # terrain transition (thick spice), in the stored maps
+tile 71 421 3 32 32 usage=plain   # terrain transition (thick spice), in the stored maps
+tile 80 459 3 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 81 497 3 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 82 535 3 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 83 573 3 32 32 usage=plain   # terrain transition (entirely dune), in the stored maps
+tile 84 3 41 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 85 41 41 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 86 79 41 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 87 117 41 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 88 155 41 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 89 193 41 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 90 231 41 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 91 269 41 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 92 307 41 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 93 345 41 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 94 383 41 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 95 421 41 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 96 459 41 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 97 497 41 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 98 535 41 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 99 573 41 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 100 3 79 32 32 usage=plain   # terrain transition (entirely mountain), in the stored maps
+tile 101 41 79 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 102 79 79 32 32 usage=plain   # terrain transition (partial dune), in the stored maps
+tile 127 117 79 32 32 usage=plain   # sand (landscapeIcon $FFC22C)
+tile 128 155 79 32 32 usage=plain   # rock, same-kind neighbours 0 (mask bits N=1 E=2 S=4 W=8)
+tile 129 193 79 32 32 usage=plain   # rock, same-kind neighbours 1 (mask bits N=1 E=2 S=4 W=8)
+tile 130 231 79 32 32 usage=plain   # rock, same-kind neighbours 2 (mask bits N=1 E=2 S=4 W=8)
+tile 131 269 79 32 32 usage=plain   # rock, same-kind neighbours 3 (mask bits N=1 E=2 S=4 W=8)
+tile 132 307 79 32 32 usage=plain   # rock, same-kind neighbours 4 (mask bits N=1 E=2 S=4 W=8)
+tile 133 345 79 32 32 usage=plain   # rock, same-kind neighbours 5 (mask bits N=1 E=2 S=4 W=8)
+tile 134 383 79 32 32 usage=plain   # rock, same-kind neighbours 6 (mask bits N=1 E=2 S=4 W=8)
+tile 135 421 79 32 32 usage=plain   # rock, same-kind neighbours 7 (mask bits N=1 E=2 S=4 W=8)
+tile 136 459 79 32 32 usage=plain   # rock, same-kind neighbours 8 (mask bits N=1 E=2 S=4 W=8)
+tile 137 497 79 32 32 usage=plain   # rock, same-kind neighbours 9 (mask bits N=1 E=2 S=4 W=8)
+tile 138 535 79 32 32 usage=plain   # rock, same-kind neighbours 10 (mask bits N=1 E=2 S=4 W=8)
+tile 139 573 79 32 32 usage=plain   # rock, same-kind neighbours 11 (mask bits N=1 E=2 S=4 W=8)
+tile 140 3 117 32 32 usage=plain   # rock, same-kind neighbours 12 (mask bits N=1 E=2 S=4 W=8)
+tile 141 41 117 32 32 usage=plain   # rock, same-kind neighbours 13 (mask bits N=1 E=2 S=4 W=8)
+tile 142 79 117 32 32 usage=plain   # rock, same-kind neighbours 14 (mask bits N=1 E=2 S=4 W=8)
+tile 143 117 117 32 32 usage=plain   # rock, same-kind neighbours 15 (mask bits N=1 E=2 S=4 W=8)
+tile 144 155 117 32 32 usage=plain   # dunes, same-kind neighbours 0 (mask bits N=1 E=2 S=4 W=8)
+tile 145 193 117 32 32 usage=plain   # dunes, same-kind neighbours 1 (mask bits N=1 E=2 S=4 W=8)
+tile 146 231 117 32 32 usage=plain   # dunes, same-kind neighbours 2 (mask bits N=1 E=2 S=4 W=8)
+tile 147 269 117 32 32 usage=plain   # dunes, same-kind neighbours 3 (mask bits N=1 E=2 S=4 W=8)
+tile 148 307 117 32 32 usage=plain   # dunes, same-kind neighbours 4 (mask bits N=1 E=2 S=4 W=8)
+tile 149 345 117 32 32 usage=plain   # dunes, same-kind neighbours 5 (mask bits N=1 E=2 S=4 W=8)
+tile 150 383 117 32 32 usage=plain   # dunes, same-kind neighbours 6 (mask bits N=1 E=2 S=4 W=8)
+tile 151 421 117 32 32 usage=plain   # dunes, same-kind neighbours 7 (mask bits N=1 E=2 S=4 W=8)
+tile 152 459 117 32 32 usage=plain   # dunes, same-kind neighbours 8 (mask bits N=1 E=2 S=4 W=8)
+tile 153 497 117 32 32 usage=plain   # dunes, same-kind neighbours 9 (mask bits N=1 E=2 S=4 W=8)
+tile 154 535 117 32 32 usage=plain   # dunes, same-kind neighbours 10 (mask bits N=1 E=2 S=4 W=8)
+tile 155 573 117 32 32 usage=plain   # dunes, same-kind neighbours 11 (mask bits N=1 E=2 S=4 W=8)
+tile 156 3 155 32 32 usage=plain   # dunes, same-kind neighbours 12 (mask bits N=1 E=2 S=4 W=8)
+tile 157 41 155 32 32 usage=plain   # dunes, same-kind neighbours 13 (mask bits N=1 E=2 S=4 W=8)
+tile 158 79 155 32 32 usage=plain   # dunes, same-kind neighbours 14 (mask bits N=1 E=2 S=4 W=8)
+tile 159 117 155 32 32 usage=plain   # dunes, same-kind neighbours 15 (mask bits N=1 E=2 S=4 W=8)
+tile 160 155 155 32 32 usage=plain   # mountain, same-kind neighbours 0 (mask bits N=1 E=2 S=4 W=8)
+tile 161 193 155 32 32 usage=plain   # mountain, same-kind neighbours 1 (mask bits N=1 E=2 S=4 W=8)
+tile 162 231 155 32 32 usage=plain   # mountain, same-kind neighbours 2 (mask bits N=1 E=2 S=4 W=8)
+tile 163 269 155 32 32 usage=plain   # mountain, same-kind neighbours 3 (mask bits N=1 E=2 S=4 W=8)
+tile 164 307 155 32 32 usage=plain   # mountain, same-kind neighbours 4 (mask bits N=1 E=2 S=4 W=8)
+tile 165 345 155 32 32 usage=plain   # mountain, same-kind neighbours 5 (mask bits N=1 E=2 S=4 W=8)
+tile 166 383 155 32 32 usage=plain   # mountain, same-kind neighbours 6 (mask bits N=1 E=2 S=4 W=8)
+tile 167 421 155 32 32 usage=plain   # mountain, same-kind neighbours 7 (mask bits N=1 E=2 S=4 W=8)
+tile 168 459 155 32 32 usage=plain   # mountain, same-kind neighbours 8 (mask bits N=1 E=2 S=4 W=8)
+tile 169 497 155 32 32 usage=plain   # mountain, same-kind neighbours 9 (mask bits N=1 E=2 S=4 W=8)
+tile 170 535 155 32 32 usage=plain   # mountain, same-kind neighbours 10 (mask bits N=1 E=2 S=4 W=8)
+tile 171 573 155 32 32 usage=plain   # mountain, same-kind neighbours 11 (mask bits N=1 E=2 S=4 W=8)
+tile 172 3 193 32 32 usage=plain   # mountain, same-kind neighbours 12 (mask bits N=1 E=2 S=4 W=8)
+tile 173 41 193 32 32 usage=plain   # mountain, same-kind neighbours 13 (mask bits N=1 E=2 S=4 W=8)
+tile 174 79 193 32 32 usage=plain   # mountain, same-kind neighbours 14 (mask bits N=1 E=2 S=4 W=8)
+tile 175 117 193 32 32 usage=plain   # mountain, same-kind neighbours 15 (mask bits N=1 E=2 S=4 W=8)
+tile 176 155 193 32 32 usage=plain   # spice, same-kind neighbours 0 (mask bits N=1 E=2 S=4 W=8)
+tile 177 193 193 32 32 usage=plain   # spice, same-kind neighbours 1 (mask bits N=1 E=2 S=4 W=8)
+tile 178 231 193 32 32 usage=plain   # spice, same-kind neighbours 2 (mask bits N=1 E=2 S=4 W=8)
+tile 179 269 193 32 32 usage=plain   # spice, same-kind neighbours 3 (mask bits N=1 E=2 S=4 W=8)
+tile 180 307 193 32 32 usage=plain   # spice, same-kind neighbours 4 (mask bits N=1 E=2 S=4 W=8)
+tile 181 345 193 32 32 usage=plain   # spice, same-kind neighbours 5 (mask bits N=1 E=2 S=4 W=8)
+tile 182 383 193 32 32 usage=plain   # spice, same-kind neighbours 6 (mask bits N=1 E=2 S=4 W=8)
+tile 183 421 193 32 32 usage=plain   # spice, same-kind neighbours 7 (mask bits N=1 E=2 S=4 W=8)
+tile 184 459 193 32 32 usage=plain   # spice, same-kind neighbours 8 (mask bits N=1 E=2 S=4 W=8)
+tile 185 497 193 32 32 usage=plain   # spice, same-kind neighbours 9 (mask bits N=1 E=2 S=4 W=8)
+tile 186 535 193 32 32 usage=plain   # spice, same-kind neighbours 10 (mask bits N=1 E=2 S=4 W=8)
+tile 187 573 193 32 32 usage=plain   # spice, same-kind neighbours 11 (mask bits N=1 E=2 S=4 W=8)
+tile 188 3 231 32 32 usage=plain   # spice, same-kind neighbours 12 (mask bits N=1 E=2 S=4 W=8)
+tile 189 41 231 32 32 usage=plain   # spice, same-kind neighbours 13 (mask bits N=1 E=2 S=4 W=8)
+tile 190 79 231 32 32 usage=plain   # spice, same-kind neighbours 14 (mask bits N=1 E=2 S=4 W=8)
+tile 191 117 231 32 32 usage=plain   # spice, same-kind neighbours 15 (mask bits N=1 E=2 S=4 W=8)
+tile 192 155 231 32 32 usage=plain   # thick spice, same-kind neighbours 0 (mask bits N=1 E=2 S=4 W=8)
+tile 193 193 231 32 32 usage=plain   # thick spice, same-kind neighbours 1 (mask bits N=1 E=2 S=4 W=8)
+tile 194 231 231 32 32 usage=plain   # thick spice, same-kind neighbours 2 (mask bits N=1 E=2 S=4 W=8)
+tile 195 269 231 32 32 usage=plain   # thick spice, same-kind neighbours 3 (mask bits N=1 E=2 S=4 W=8)
+tile 196 307 231 32 32 usage=plain   # thick spice, same-kind neighbours 4 (mask bits N=1 E=2 S=4 W=8)
+tile 197 345 231 32 32 usage=plain   # thick spice, same-kind neighbours 5 (mask bits N=1 E=2 S=4 W=8)
+tile 198 383 231 32 32 usage=plain   # thick spice, same-kind neighbours 6 (mask bits N=1 E=2 S=4 W=8)
+tile 199 421 231 32 32 usage=plain   # thick spice, same-kind neighbours 7 (mask bits N=1 E=2 S=4 W=8)
+tile 200 459 231 32 32 usage=plain   # thick spice, same-kind neighbours 8 (mask bits N=1 E=2 S=4 W=8)
+tile 201 497 231 32 32 usage=plain   # thick spice, same-kind neighbours 9 (mask bits N=1 E=2 S=4 W=8)
+tile 202 535 231 32 32 usage=plain   # thick spice, same-kind neighbours 10 (mask bits N=1 E=2 S=4 W=8)
+tile 203 573 231 32 32 usage=plain   # thick spice, same-kind neighbours 11 (mask bits N=1 E=2 S=4 W=8)
+tile 204 3 269 32 32 usage=plain   # thick spice, same-kind neighbours 12 (mask bits N=1 E=2 S=4 W=8)
+tile 205 41 269 32 32 usage=plain   # thick spice, same-kind neighbours 13 (mask bits N=1 E=2 S=4 W=8)
+tile 206 79 269 32 32 usage=plain   # thick spice, same-kind neighbours 14 (mask bits N=1 E=2 S=4 W=8)
+tile 207 117 269 32 32 usage=plain   # thick spice, same-kind neighbours 15 (mask bits N=1 E=2 S=4 W=8)
+fake trans 155 269 32 32   # transparent-marker reference (ff00ff)
+fake pal_black 193 269 32 32   # palette slot 0 (000000)
+fake pal_olive 231 269 32 32   # palette slot 1 (808000)
+fake pal_yellow 269 269 32 32   # palette slot 2 (ffff00)
+fake pal_grey 307 269 32 32   # palette slot 5 (808080)
+fake pal_white 345 269 32 32   # palette slot 6 (ffffff)
+fake pal_maroon 383 269 32 32   # palette slot 7 (800000)

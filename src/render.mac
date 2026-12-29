@@ -1,0 +1,930 @@
+; =========================================================================
+; render.mac - the scrolling battlefield renderer (32 px cartridge tiles).
+;
+; The viewport (320x224, 10x7 tiles of 32 px) is a window onto a canvas
+; 11 tile columns wide and 8 tile rows tall (defs.mac "the scrolling
+; canvas").  Scrolling is free: the PPU retargets the 224 playfield
+; line-table entries at the frame boundary, 8 px horizontally and 1 line
+; vertically.  Only tiles that scroll INTO view cost work, so the renderer
+; keeps the painted map rectangle (DL..DR, DT..DB) and paints the diff.
+;
+; Vertically the canvas is a RING of VIEW_TR=8 rows (power of 2) - map row
+; R lands on canvas row R & 7 - so vertical scrolling never repaints.
+; Horizontally there is 1 tile of slack: crossing a 32-px boundary runs
+; TRY_HSHIFT via the off-screen 8th ring row (big jumps fall back to RECENTRE).
+;
+; Every tile is drawn by BOTH processors: DRAW_TILE writes planes 1+2
+; itself and appends the tile to TQUEUE, which one PPU command 13 paints
+; plane 0 for while the CPU carries on.
+;
+; M1: terrain only.  TILE_OF reads the cartridge icon grid (MAP_ICON);
+; sprites/cursor (SPRITES_DRAW) arrive in M2.
+; =========================================================================
+
+CANV_TW = PF_STRIDE/TILE_BY	; 24 tile columns fit the canvas stride
+TILE_P0_BYTES = 128.		; 32 rows x 4 plane-0 bytes per tile
+TILE_SHIFT = 2			; log2(TILE_BY): byte columns per tile
+PX_SHIFT = 5			; log2(TILE_PX): pixels per tile
+
+; ---- camera and painted-rectangle state ---------------------------------
+CAM_X:		.WORD	0		; viewport left edge, map pixels
+CAM_Y:		.WORD	0		; viewport top edge, map pixels
+CANV_C0:	.WORD	0		; map tile column at canvas byte 0
+RING_OFF:	.WORD	0		; 0..7 vertical ring-row phase
+RING_Y:		.WORD	0		; RING_OFF * 32 (0..224)
+DL:		.WORD	1		; painted map tile rectangle; DL > DR
+DR:		.WORD	0		;   means "nothing painted yet"
+DT:		.WORD	1
+DB:		.WORD	0
+
+; ---- tile queue handling ------------------------------------------------
+
+TQ_BEGIN:	CALL	PP_WAIT
+		CLR	TQ_N
+		MOV	#TQUEUE,TQ_PTR
+		RETURN
+
+TQ_END:		TST	TQ_N
+		BEQ	9$
+		CALL	SEND_TILES
+		BR	PP_WAIT
+9$:		RETURN
+
+TQ_SEND:	TST	TQ_N
+		BNE	SEND_TILES
+		RETURN
+
+; ---- tile drawing -------------------------------------------------------
+
+		.EVEN
+TILE_SCRATCH:.BLKB	256.	; RLE unpack target for DRAW_TILE's resident
+				; path (one tile's CPU half, window-word format)
+TCACHE:		.WORD	-1		; the tile index whose half TILE_SCRATCH
+				; holds (-1 = none; -1 never matches a tile)
+SPR_MSCRATCH:	.BLKB	128.		; 1 sprite mask buffer (<=128 B) + intra-phase scratch
+ATK_SEL  = SPR_MSCRATCH+0.		; FIRE_CLICK intra-call scratch (input phase)
+ATK_CX   = SPR_MSCRATCH+2.
+ATK_CY   = SPR_MSCRATCH+4.
+; Render intra-VIEW_UPDATE / intra-BANK_STREAM scratch (disjoint from TRY_HSHIFT +0..79!)
+HS_SVA   = SPR_MSCRATCH+80.
+HS_DVA   = SPR_MSCRATCH+82.
+HS_YOFF  = SPR_MSCRATCH+84.
+HS_HA    = SPR_MSCRATCH+86.
+HS_SY    = SPR_MSCRATCH+88.
+HSP_VA   = SPR_MSCRATCH+90.
+HSP_Y0   = SPR_MSCRATCH+92.
+HSP_NR   = SPR_MSCRATCH+94.
+WL       = SPR_MSCRATCH+96.		; the tile rectangle the camera wants
+WR       = SPR_MSCRATCH+98.
+WT       = SPR_MSCRATCH+100.
+WB       = SPR_MSCRATCH+102.
+SCR_NEW  = SPR_MSCRATCH+104.
+WIN_W    = SPR_MSCRATCH+106.
+WIN_HI   = SPR_MSCRATCH+108.
+FROWA    = SPR_MSCRATCH+110.		; video address of the current row
+FTY      = SPR_MSCRATCH+112.
+DF_I     = SPR_MSCRATCH+114.
+TB_BLK   = SPR_MSCRATCH+80.		; DUNE.DAT block of the next chunk (boot/load only)
+TB_UP    = SPR_MSCRATCH+82.		; words to upload from this chunk
+TB_OFF   = SPR_MSCRATCH+84.		; bank word offset uploaded so far
+TB_REM   = SPR_MSCRATCH+86.		; words left to stream
+
+; DRAW_TILE - paint tile R1 at video address R0.  Writes planes 1+2 now,
+; queues the plane-0 half for the PPU.  A 32 px tile is 4 byte columns
+; (4 window words) x 32 rows; CPU half 256 B, PPU half 128 B.
+; The resident tiles' CPU halves live RLE-compressed in TILES_RLE (the
+; RAM reclamation: 22528 B of halves cost 8860 B of streams), so the
+; resident path unpacks the tile into TILE_SCRATCH first (RLE_UNPACK -
+; skipped when TCACHE says the scratch already holds this tile) and
+; blits from there.  The queue entry carries the tile's plane-0 bank
+; offset (index * 128 - the bank holds the halves EXPANDED, so the PPU
+; blits them directly with no unpack step).  Tiles
+; >= TILE_SPLIT are window-resident (the
+; structicon family, in the gap2 region above the bar): their p1+p2 halves
+; stay expanded there and are read back through the @#176640 window - the
+; latch holds one address at a time, so each cell alternates
+; latch-source/read/latch-dest/write.
+; Clobbers R1,R2,R3,R4,R5.
+DRAW_TILE:	CLR	R2			; full 32-row tile (y_start = 0)
+		MOV	#TILE_PX,R3
+; DRAW_TILE_P - paint R3 rows (1..32) of tile R1 starting at tile row R2
+; (0..31) at video addr R0 (Planes 1+2 only; callers queue Plane 0 so CPU
+; Planes 1+2 overlap the previous tile's PPU Plane 0!).  Clobbers R0-R5.
+DRAW_TILE_P:	TST	R1			; tile 0 (Fog): direct 0-write (keeps TCACHE warm!)
+		BNE	40$
+		MOV	R3,R4			; rows (1..32)
+		MOV	#176640,R3
+		MOV	#176642,R5
+3$:		MOV	R0,@R3			; 4x unrolled Fog clear (matches 1$ below)
+		CLR	@R5
+		INC	@R3
+		CLR	@R5
+		INC	@R3
+		CLR	@R5
+		INC	@R3
+		CLR	@R5
+		ADD	#PF_STRIDE,R0		; tile bands are 32-row aligned (never wraps mid-tile)
+		SOB	R4,3$
+		RETURN
+40$:		MOV	R2,-(SP)		; save y_start
+		MOV	R3,-(SP)		; save rows
+		CMP	R1,TCACHE
+		BEQ	41$			; TILE_SCRATCH already holds it
+		MOV	R1,TCACHE		; (unpack eats R1)
+		CALL	LZ_UNPACK_WIN		; gap2 window LZ -> TILE_SCRATCH
+41$:		MOV	(SP)+,R4		; rows (1..32)
+		MOV	(SP)+,R2		; y_start (0..31)
+		ASH	#3,R2			; * 8 bytes/row in TILE_SCRATCH
+		ADD	#TILE_SCRATCH,R2
+		MOV	#176640,R3
+		MOV	#176642,R5
+1$:		MOV	R0,@R3
+		MOV	(R2)+,@R5	; byte column 0, planes 1+2
+		INC	@R3
+		MOV	(R2)+,@R5	; column 1
+		INC	@R3
+		MOV	(R2)+,@R5	; column 2
+		INC	@R3
+		MOV	(R2)+,@R5	; column 3
+		ADD	#PF_STRIDE,R0		; tile bands are 32-row aligned (never wraps mid-tile)
+		SOB	R4,1$
+		RETURN
+
+; LZ_UNPACK_WIN - expand any universal tile R1 (0..195) from gap2
+; WIN_TILE_BASE into TILE_SCRATCH (256 B).  Tokens (artlib.lz_compress):
+;   0..127   : literal of ctrl+1 bytes (1..128)
+;   128..191 : RLE run of (ctrl&63)+3 copies of next byte (3..66)
+;   192..255 : back-copy (ctrl&63)+3 bytes from dst - dist (dist 1..255)
+; Preserves R0; clobbers R1-R5.
+LZ_UNPACK_WIN:	MOV	R0,-(SP)		; preserve video addr; use R0=#176642
+		MOV	R1,R2
+		ASL	R2
+		MOV	RES_OFF(R2),R2		; word offset from WIN_TILE_BASE
+		ADD	#WIN_TILE_BASE,R2
+		MOV	R2,@#176640		; latch ONCE for whole LZ stream
+		CLR	WIN_HI
+		MOV	#176642,R0
+		MOV	#TILE_SCRATCH,R4
+		MOV	#256.,R3
+LZW_LP:		TST	R3
+		BLE	LZW_DN
+		CALL	WIN_GETB		; R1 = signed control byte (sets N)
+		BMI	LZW_OP
+		INC	R1			; literal count (1..128)
+		SUB	R1,R3
+		MOV	R1,R2
+LZW_LT:		TST	WIN_HI			; align to word boundary if needed
+		BEQ	2$
+		CLR	WIN_HI
+		MOVB	WIN_W+1,(R4)+
+		DEC	R2
+		BEQ	LZW_LP
+2$:		MOV	R2,R1
+		ASR	R1			; word-pair count (0..64)
+		BEQ	3$			; R2 == 1 -> odd trailing byte
+		MOV	#176640,R5
+		BIT	#1,R4			; even dst? direct 16-bit word copy (2x faster!)
+		BNE	25$
+21$:		MOV	@R0,(R4)+
+		INC	@R5
+		SOB	R1,21$
+		BR	28$
+25$:		MOV	@R0,WIN_W		; odd dst: byte-pair unpack (WIN_HI==0 -> free!)
+		INC	@R5
+		MOVB	WIN_W,(R4)+
+		MOVB	WIN_W+1,(R4)+
+		SOB	R1,25$
+28$:		BIT	#1,R2			; odd trailing byte left?
+		BEQ	LZW_LP
+3$:		MOV	@R0,WIN_W		; odd trailing byte
+		INC	@#176640
+		INC	WIN_HI
+		MOVB	WIN_W,(R4)+
+		BR	LZW_LP
+LZW_OP:		MOV	R1,R5
+		BIC	#177700,R1		; low 6 bits (0..63)
+		ADD	#3.,R1			; count (3..66)
+		SUB	R1,R3
+		MOV	R1,R2
+		BIT	#100,R5			; bit 6: 0=RLE, 1=back-copy
+		BNE	LZW_CP
+		CALL	WIN_GETB		; R1 = repeated byte
+LZW_RL:		MOVB	R1,(R4)+
+		SOB	R2,LZW_RL
+		BR	LZW_LP
+LZW_CP:		CALL	WIN_GETB		; R1 = dist (1..255)
+		BIC	#177400,R1
+		MOV	R4,R5
+		SUB	R1,R5
+LZW_CL:		MOVB	(R5)+,(R4)+
+		SOB	R2,LZW_CL
+		BR	LZW_LP
+LZW_DN:		MOV	(SP)+,R0
+		RETURN
+
+; WIN_GETB - read next LZ byte from latched @#176640/@R0 into R1
+; (sign-extended, flags reflect R1).  Preserves R0,R2-R5.
+WIN_GETB:	TST	WIN_HI
+		BNE	1$
+		MOV	@R0,WIN_W
+		INC	@#176640
+		INC	WIN_HI
+		MOVB	WIN_W,R1
+		RETURN
+1$:		CLR	WIN_HI
+		MOVB	WIN_W+1,R1
+		RETURN
+
+; SCR_ADDR - video address for map pixel position (R0 = x, R1 = y),
+; inside the painted canvas rectangle.  Returns R0; clobbers R1..R3.
+SCR_ADDR:	SUB	CAM_Y,R1	; viewport y (0..223) + CAM_TOP_ROW -> <=1 wrap
+		ASH	#-3,R0		; x -> byte column
+		MOV	CANV_C0,R2
+		ASL	R2			; * TILE_BY (4)
+		ASL	R2
+		SUB	R2,R0
+		MOV	R0,SCR_COL	; canvas byte col for SPR_BLIT right-edge clip
+		BR	SCR_TAIL
+SCR_COL  = SPR_MSCRATCH+0.		; transient VIS_CHECK -> SPR_BLIT entry only
+
+; SCR_XY - video address of screen byte column R0, screen line R1.
+; For overlays at fixed SCREEN places.  Returns R0; clobbers R1,R2,R3.
+SCR_XY:		ADD	SCROLL_XB_V,R0
+SCR_TAIL:	ADD	CAM_TOP_ROW,R1	; screen line (-24..255) + CAM_TOP_ROW mod 256
+		BIC	#177400,R1	; PF_ROWS=256: handles both <0 and >=256!
+		MUL	#PF_STRIDE,R1	; odd dest: low product = 44*y (preserves R2!)
+		ADD	#PF_BASE,R1
+		ADD	R1,R0
+		RETURN
+CAM_TOP_ROW:	.WORD	0
+
+; TILE_OF - the tile index for map cell (R0 = tx, R1 = ty).  Unexplored
+; cells are the solid black fog tile (0); otherwise the cartridge icon
+; grid gives the tile.  Returns R1 = tile index.  Clobbers R2,R3.
+TILE_OF:	CALL	FOG_TEST		; Z=1 fogged (preserves R0,R1)
+		BNE	1$
+		CLR	R1			; tile 0 = black fog
+		RETURN
+1$:		MOV	R1,R2
+		ASH	#6,R2		; ty * 64 (fixed 64-stride map)
+		ADD	R0,R2		; + tx = cell index
+		CLR	R1
+		BISB	MAP_ICON(R2),R1
+		RETURN
+
+; ---- painting rectangles of map -----------------------------------------
+
+FX0:		.WORD	0		; VIEW_FILL arguments
+FX1:		.WORD	0
+FY0:		.WORD	0
+FY1:		.WORD	0
+
+; VIEW_FILL - paint map tiles FX0..FX1 x FY0..FY1 (inclusive).
+; Coordinates already clamped to the map.  Clobbers all.
+VIEW_FILL:	CMP	FX0,FX1
+		BGT	9$
+		CMP	FY0,FY1
+		BGT	9$
+		MOV	FY0,FTY
+		MOV	FTY,R1		; row 0 canvas addr = ((FY0 + RING_OFF) & 7) * 1408
+		ADD	RING_OFF,R1
+		BIC	#177770,R1	; VIEW_TR = 8 (power of 2, avoids DIV!)
+		MUL	#TILE_PX*PF_STRIDE,R1	; odd register: low product
+		ADD	#PF_BASE,R1
+		MOV	FX0,R0
+		SUB	CANV_C0,R0
+		ASL	R0			; * TILE_BY (4)
+		ASL	R0
+		ADD	R0,R1
+		MOV	R1,FROWA
+2$:		MOV	FX0,R4		; tx
+		MOV	FROWA,-(SP)	; current tile VRAM addr (steps +TILE_BY)
+3$:		MOV	R4,R0
+		MOV	FTY,R1
+		CALL	TILE_OF
+		MOV	(SP),R0
+		ADD	#TILE_BY,(SP)
+		MOV	R4,-(SP)
+		MOV	R0,-(SP)		; save vram addr
+		MOV	R1,-(SP)		; save tile idx
+		CALL	DRAW_TILE		; P1+P2 overlaps prev tile's PPU P0!
+		CALL	TQ_BEGIN		; wait prev tile's P0 & reset TQUEUE
+		MOV	(SP)+,R1
+		MOV	(SP)+,R0
+		MOV	#<TILE_PX*256.>,R3
+		CALL	TQ_PUSH_P
+		CALL	TQ_SEND
+		MOV	(SP)+,R4
+		INC	R4
+		CMP	R4,FX1
+		BLE	3$
+		TST	(SP)+
+		ADD	#<TILE_PX*PF_STRIDE>,FROWA
+		CMP	FROWA,#PF_BASE+PF_SIZE
+		BLO	4$
+		SUB	#PF_SIZE,FROWA
+4$:		INC	FTY
+		CMP	FTY,FY1
+		BLE	2$
+9$:		RETURN
+
+; ---- the dirty list -----------------------------------------------------
+
+DIRTY_MAX = 7.
+DIRTY_N:	.WORD	0
+DIRTY_L:	.BLKW	4*DIRTY_MAX	; x0, y0, x1, y1 per entry
+
+DIRTY_RECT:	CMP	DL,DR		; full repaint pending -> ignore
+		BGT	9$
+		CMP	R2,DL		; off-screen cull: disjoint from [DL..DR]x[DT..DB]
+		BLT	9$
+		CMP	R0,DR
+		BGT	9$
+		CMP	R3,DT
+		BLT	9$
+		CMP	R1,DB
+		BGT	9$
+		MOV	DIRTY_N,R4
+		CMP	R4,#DIRTY_MAX
+		BLT	1$
+		; Queue full: union-merge into last slot so on-screen repairs never drop
+		MOV	#DIRTY_L+<<DIRTY_MAX-1>*8.>,R5
+		CMP	R0,(R5)
+		BGE	2$
+		MOV	R0,(R5)
+2$:		TST	(R5)+
+		CMP	R1,(R5)
+		BGE	3$
+		MOV	R1,(R5)
+3$:		TST	(R5)+
+		CMP	R2,(R5)
+		BLE	4$
+		MOV	R2,(R5)
+4$:		TST	(R5)+
+		CMP	R3,(R5)
+		BLE	9$
+		MOV	R3,(R5)
+		RETURN
+1$:		MOV	R4,R5
+		ASH	#3,R5		; * 4 words
+		ADD	#DIRTY_L,R5
+		MOV	R0,(R5)+
+		MOV	R1,(R5)+
+		MOV	R2,(R5)+
+		MOV	R3,(R5)+
+		INC	DIRTY_N
+9$:		RETURN
+
+DIRTY_TILE:	MOV	R0,R2
+		MOV	R1,R3
+		BR	DIRTY_RECT
+
+
+DIRTY_FLUSH:	TST	DIRTY_N
+		BEQ	9$
+		CLR	DF_I
+1$:		MOV	DF_I,R5
+		ASH	#3,R5
+		ADD	#DIRTY_L,R5
+		MOV	(R5)+,FX0
+		MOV	(R5)+,FY0
+		MOV	(R5)+,FX1
+		MOV	(R5)+,FY1
+		CALL	CLIP_FILL
+		CALL	VIEW_FILL
+		INC	DF_I
+		CMP	DF_I,DIRTY_N
+		BLT	1$
+9$:		CLR	DIRTY_N
+		RETURN
+
+; CLIP_FILL - clip FX0..FX1 x FY0..FY1 to the painted rectangle DL..DR x
+; DT..DB so a dirty mark never paints outside the canvas.  Clobbers R0.
+CLIP_FILL:	CMP	FX0,DL
+		BGE	1$
+		MOV	DL,FX0
+1$:		CMP	FX1,DR
+		BLE	2$
+		MOV	DR,FX1
+2$:		CMP	FY0,DT
+		BGE	3$
+		MOV	DT,FY0
+3$:		CMP	FY1,DB
+		BLE	4$
+		MOV	DB,FY1
+4$:		RETURN
+
+; ---- the camera ---------------------------------------------------------
+
+CAM_CLAMP:	MOV	CAM_X,R0
+		BGE	1$
+		CLR	R0
+1$:		CMP	R0,MIS_CAM_MX
+		BLE	2$
+		MOV	MIS_CAM_MX,R0
+2$:		BIC	#7,R0		; horizontal scroll steps are 8 px
+		MOV	R0,CAM_X
+		MOV	CAM_Y,R0
+		BGE	3$
+		CLR	R0
+3$:		CMP	R0,MIS_CAM_MY
+		BLE	4$
+		MOV	MIS_CAM_MY,R0
+4$:		BIC	#7,R0		; vertical scroll steps are 8 px too
+		MOV	R0,CAM_Y
+		ADD	RING_Y,R0	; cache (CAM_Y + RING_Y) & 255 (PF_ROWS=256)
+		BIC	#177400,R0
+		MOV	R0,CAM_TOP_ROW
+		RETURN
+
+RECENTRE:	MOV	CAM_X,R0
+		ASH	#-PX_SHIFT,R0		; camera tile column
+		BGE	1$
+		CLR	R0
+1$:		CMP	R0,MIS_CANV_MX
+		BLE	2$
+		MOV	MIS_CANV_MX,R0
+2$:		MOV	R0,CANV_C0
+		MOV	#1,DL			; DL > DR -> full repaint next VIEW_UPDATE
+		CLR	DR
+		RETURN
+
+; CAM_X_OFF -> R0 = (CAM_X >> 3) - (CANV_C0 << TILE_SHIFT).  Clobbers R0,R1.
+CAM_X_OFF:	MOV	CAM_X,R0
+		ASH	#-3,R0			; camera byte column
+		MOV	CANV_C0,R1
+		ASL	R1			; * TILE_BY (4)
+		ASL	R1
+		SUB	R1,R0
+		RETURN
+
+; VIEW_UPDATE - bring the canvas and line table in step with CAM_X/CAM_Y:
+; paint whatever scrolled into view, then ask the PPU for the new scroll.
+; Clobbers all.
+VIEW_UPDATE:	MOV	#-1,TCACHE		; sim phase shares TILE_SCRATCH
+		CALL	CAM_CLAMP
+		CALL	TQ_BEGIN
+
+		MOV	CAM_X,R0		; wanted tile rectangle
+		ASH	#-PX_SHIFT,R0
+		MOV	R0,WL
+		MOV	CAM_X,R0
+		ADD	#<VIEW_TW*TILE_PX>-1,R0
+		ASH	#-PX_SHIFT,R0
+		MOV	R0,WR
+		MOV	CAM_Y,R0
+		ASH	#-PX_SHIFT,R0
+		MOV	R0,WT
+		MOV	CAM_Y,R0
+		ADD	#VIEW_PH-1,R0
+		ASH	#-PX_SHIFT,R0
+		MOV	R0,WB
+
+		CALL	CAM_X_OFF		; still inside the slack?
+		BLT	5$
+		CMP	R0,#PF_SLACK
+		BLE	6$
+5$:		CALL	TRY_HSHIFT		; 1-tile band shift (zero back-kick!)
+		TST	R0
+		BEQ	55$
+		CMP	CAM_Y,CAM_Y_A		; pure horizontal -> skip vertical diff!
+		BNE	54$
+		JMP	18$			; shifted cleanly (off-screen WT/WB deferred via HS_YPART)
+54$:		CALL	CAM_CLAMP		; diagonal: recompute CAM_TOP_ROW for new RING_Y
+		BR	10$			; paint newly exposed vertical row & SCROLL_SET!
+55$:		CALL	RECENTRE		; big jump / cold start -> full repaint
+		CALL	CAM_X_OFF
+6$:		MOV	R0,SCROLL_XB_V
+
+		CMP	DL,DR			; nothing painted yet?
+		BGT	15$
+		CMP	WR,DL			; or the camera jumped clear of
+		BLT	15$			; what is painted?
+		CMP	WL,DR
+		BGT	15$
+		CMP	WB,DT
+		BLT	15$
+		CMP	WT,DB
+		BLE	10$
+
+15$:		MOV	WL,FX0			; full repaint of the viewport
+		MOV	WR,FX1
+		MOV	WT,FY0
+		MOV	WB,FY1
+		CALL	VIEW_FILL
+		MOV	WL,DL
+		MOV	WR,DR
+		MOV	WT,DT
+		MOV	WB,DB
+		CLR	HS_YPART		; full repaint filled all 32 lines of DT..DB
+		CLR	DIRTY_N			; the repaint covered everything
+		CALL	FLAG_ALL
+		BR	20$
+
+10$:		CLR	SCR_NEW
+		TST	HS_YPART		; deferred unaligned HSHIFT off-screen lines?
+		BEQ	105$
+		CMP	CAM_Y,CAM_Y_A		; flush WT/WB only when vertical camera moves
+		BEQ	105$
+		CLR	HS_YPART
+		INC	DT			; force WT (if visible) & WB (if visible)
+		DEC	DB			; to repaint their 32 off-screen lines
+105$:		CMP	WT,DT			; scrolled up: new rows on top
+		BGE	11$
+		MOV	WT,FY0
+		MOV	DT,FY1
+		DEC	FY1
+		MOV	DL,FX0			; the FULL painted width: the rect
+		MOV	DR,FX1			; invariant covers the slack too
+		CALL	VIEW_FILL
+		INC	SCR_NEW
+11$:		CMP	WB,DB			; scrolled down: new rows below
+		BLE	12$
+		MOV	DB,FY0
+		INC	FY0
+		MOV	WB,FY1
+		MOV	DL,FX0
+		MOV	DR,FX1
+		CALL	VIEW_FILL
+		INC	SCR_NEW
+12$:		CMP	WL,DL			; scrolled left: new columns
+		BGE	13$
+		MOV	WL,FX0
+		MOV	DL,FX1
+		DEC	FX1
+		MOV	WT,FY0
+		MOV	WB,FY1
+		CALL	VIEW_FILL
+		MOV	WL,DL
+		INC	SCR_NEW
+13$:		CMP	WR,DR			; scrolled right: new columns
+		BLE	14$
+		MOV	DR,FX0
+		INC	FX0
+		MOV	WR,FX1
+		MOV	WT,FY0
+		MOV	WB,FY1
+		CALL	VIEW_FILL
+		MOV	WR,DR
+		INC	SCR_NEW
+14$:		MOV	WT,DT			; the ring recycled the rest
+		MOV	WB,DB
+		TST	SCR_NEW
+		BEQ	18$
+		CALL	FLAG_ALL		; re-flag units, structs & cursor on new strips
+18$:		CALL	FLAG_OVERLAPS		; re-flag sprites a repair would clip
+		CALL	DIRTY_FLUSH		; ground under anything that moved
+
+20$:		CALL	KNOBS_DRAW		; owner knobs over the ground
+		CALL	SPRITES_DRAW		; then sprites (planes 1+2)
+		CALL	FX_DRAW			; explosions over them
+		CALL	TQ_BEGIN		; finish last tile/sprite Plane-0 before scroll
+		MOV	CAM_TOP_ROW,R0		; already (CAM_Y + RING_Y) mod PF_ROWS
+		MOV	SCROLL_XB_V,R1
+		CMP	R0,SCROLL_ROW_A	; skip the 224-entry line-table
+		BNE	23$			; rewrite when the view is unchanged
+		CMP	R1,SCROLL_XB_A
+		BEQ	24$
+23$:		MOV	R0,SCROLL_ROW_A
+		MOV	R1,SCROLL_XB_A
+		CALL	SCROLL_SET
+24$:		MOV	CAM_Y,CAM_Y_A		; sync even on exact multiple-of-256 Y jumps
+		JMP	MM_FRAME		; async fixed-HUD radar update after scroll
+SCROLL_ROW_A:	.WORD	-1
+SCROLL_XB_A:	.WORD	-1
+CAM_Y_A:	.WORD	0
+HS_YPART:	.WORD	0		; non-zero: DT/DB off-screen lines need repaint on Y move
+
+FLAG_ALL:	JSR	R5,FOR_UNITS		; re-flag every sprite: repaint
+		.WORD	FA_ONE			; painted terrain over them
+		CALL	FLAG_STRUCTS
+		CALL	FLAG_FX			; re-flag active explosions
+		BIS	#4,CUR_FLAG
+		RETURN
+FA_ONE:		BIS	#4,O_FLAGS(R0)
+		RETURN
+
+; TQ_PUSH_P - append Plane-0 entry for tile R1 at video addr R0 with size
+; word R3 = y_start | (rows << 8).  Preserves R0, R1, R3; clobbers R4, R5.
+TQ_PUSH_P:	MOV	TQ_PTR,R5
+		MOV	R0,(R5)+
+		CLR	R4
+		BISB	TILE_P0_IDX(R1),R4
+		ASH	#7,R4
+		MOV	R4,(R5)+
+		MOV	R3,(R5)+
+		MOV	R5,TQ_PTR
+		INC	TQ_N
+		RETURN
+
+; TRY_HSHIFT - double-buffered band-by-band horizontal canvas shift on +/-1
+; tile RECENTRE.  Uses the always-off-screen 8th canvas ring band (dst_line =
+; (src_line - 32) mod 256): each 32-line band is copied, edge-painted, and
+; Plane-0 rendered 100% OFF-SCREEN, then atomically swapped into the PPU line
+; table via COMMAND_12 -> ZERO wrong-position flash, ZERO 32-px back-kick!
+; Reuses FX0=src_off, FX1=dst_off, FY0=new_col_off, FY1=new_tx, FTY=ty.
+; Returns R0 = 1 if handled (caller jumps to 18$), 0 to fall back to RECENTRE.
+TRY_HSHIFT:	CMP	DL,DR
+		BGT	HS_NO
+		TST	SCROLL_XB_A
+		BMI	HS_NO
+		; Allow pure horizontal AND diagonal Y moves provided [WT..WB] does not
+		; collide in the VIEW_TR-row ring with currently visible [WT_A..WB_A]:
+		;   WB <= WT_A + VIEW_TR - 1   and   WT >= WB_A - (VIEW_TR - 1)
+		MOV	CAM_Y_A,R0
+		MOV	R0,R1
+		ASH	#-PX_SHIFT,R0		; R0 = WT_A
+		ADD	#VIEW_TR-1,R0
+		CMP	WB,R0
+		BGT	HS_NO
+		SUB	#VIEW_TR-1,R0		; R0 = WT_A
+		BIT	#37,R1			; y_off==0 -> WB_A=WT_A+VIEW_TH-1 -> min WT=WT_A-1
+		BNE	0$
+		DEC	R0
+0$:		CMP	WT,R0
+		BLT	HS_NO
+		MOV	CAM_X,R0
+		ASH	#-PX_SHIFT,R0		; candidate C0_new
+		BGE	1$
+		CLR	R0
+1$:		CMP	R0,MIS_CANV_MX
+		BLE	2$
+		MOV	MIS_CANV_MX,R0
+2$:		MOV	R0,R2			; R2 = C0_new
+		SUB	CANV_C0,R0		; dc = C0_new - C0_old
+		MOV	CANV_C0,R1
+		CMP	R0,#1
+		BEQ	HS_RGT
+		CMP	R0,#-1
+		BEQ	HS_LFT
+HS_NO:		CLR	R0
+		RETURN
+HS_RGT:		INC	R1			; need DL <= C0+1 and DR >= C0+10
+		CMP	DL,R1
+		BGT	HS_NO
+		ADD	#9.,R1
+		CMP	DR,R1
+		BLT	HS_NO
+		MOV	#4.,FX0			; right: src=4, dst=0, newc=40, newt=C0+10
+		CLR	FX1
+		MOV	#40.,FY0
+		MOV	R2,FY1
+		ADD	#10.,FY1
+		BR	HS_GO
+HS_LFT:		CMP	DL,R1			; need DL <= C0 and DR >= C0+9
+		BGT	HS_NO
+		ADD	#9.,R1
+		CMP	DR,R1
+		BLT	HS_NO
+		CLR	FX0			; left: src=0, dst=4, newc=0, newt=C0
+		MOV	#4.,FX1
+		CLR	FY0
+		MOV	R2,FY1
+HS_GO:		MOV	R2,CANV_C0
+		MOV	CAM_X,R0
+		ASH	#-3,R0
+		ASL	R2			; * TILE_BY (4)
+		ASL	R2
+		SUB	R2,R0
+		MOV	R0,SCROLL_XB_V
+		SUB	SCROLL_XB_A,R0
+		SUB	#<TILE_PX*PF_STRIDE>,R0	; constant delta = -1408 + dxb
+		MOV	R0,CLR_DXB		; COMMAND_12 wraps >= PF_BASE!
+		MOV	#TILE_PX,CLR_CNT	; always 32 lines per band
+		MOV	SCROLL_ROW_A,R1		; current top visible canvas line
+		MUL	#PF_STRIDE,R1
+		ADD	#PF_BASE,R1		; src VRAM addr
+		MOV	R1,HS_SVA
+		SUB	#<TILE_PX*PF_STRIDE>,R1	; dst = 32 off-screen lines behind
+		CMP	R1,#PF_BASE
+		BHIS	10$
+		ADD	#PF_SIZE,R1
+10$:		MOV	R1,HS_DVA
+		MOV	CAM_Y_A,R0
+		MOV	R0,R1
+		ASH	#-PX_SHIFT,R1
+		MOV	R1,FTY			; top visible tile row (WT_A)
+		BIC	#177740,R0
+		MOV	R0,HS_YOFF		; CAM_Y_A & 31 (0, 8, 16, 24)
+		MOV	#TILE_PX,R1
+		SUB	R0,R1
+		MOV	R1,HS_HA		; 32 - y_off
+		CLR	HS_SY
+HS_BAND:	; 1) queue Plane-0 band copy (32x40 B, preserves ALL sprites/knobs/
+		;    cursor intact in Plane 0!) + draw 1 new edge tile, then fire
+		;    TQ_SEND async so PPU runs IN PARALLEL with CPU Planes 1+2 copy!
+		CLR	TQ_N
+		MOV	#TQUEUE,R5
+		MOV	HS_DVA,R0
+		ADD	FX1,R0
+		MOV	R0,(R5)+		; dst_vram
+		MOV	HS_SVA,R0
+		ADD	FX0,R0
+		MOV	R0,(R5)+		; src_vram
+		MOV	#100000,(R5)+		; bit 15 = PPU Plane-0 band copy
+		MOV	R5,TQ_PTR
+		INC	TQ_N
+		MOV	HS_DVA,R0
+		MOV	FTY,R1
+		MOV	HS_YOFF,R2
+		MOV	HS_HA,R3
+		CALL	HS_EDGE
+		TST	HS_YOFF
+		BEQ	20$
+		MOV	HS_HA,R1
+		MUL	#PF_STRIDE,R1
+		ADD	HS_DVA,R1
+		CMP	R1,#PF_BASE+PF_SIZE
+		BLO	19$
+		SUB	#PF_SIZE,R1
+19$:		MOV	R1,R0
+		MOV	FTY,R1
+		INC	R1
+		CLR	R2
+		MOV	HS_YOFF,R3
+		CALL	HS_EDGE
+20$:		CALL	TQ_SEND			; fire PPU Plane-0 copy + edge async!
+		; 2) copy 32 scanlines of Planes 1+2 (HS_SVA -> HS_DVA, 4x unrolled)
+		;    while PPU copies Plane 0 in parallel!
+		MOV	HS_SVA,R1
+		MOV	HS_DVA,R4
+		MOV	#176640,R3
+		MOV	#176642,R5
+		MOV	#TILE_PX,-(SP)
+HS_LN:		MOV	R1,R0
+		ADD	FX0,R0
+		MOV	R0,@R3
+		MOV	#SPR_MSCRATCH,R2	; keep TCACHE warm in TILE_SCRATCH!
+		MOV	#10.,R0			; 40 words read (4x unrolled, parallel w/ PPU)
+HS_RD:		MOV	@R5,(R2)+
+		INC	@R3
+		MOV	@R5,(R2)+
+		INC	@R3
+		MOV	@R5,(R2)+
+		INC	@R3
+		MOV	@R5,(R2)+
+		INC	@R3
+		SOB	R0,HS_RD
+		MOV	R4,R0
+		ADD	FX1,R0
+		MOV	R0,@R3
+		MOV	#SPR_MSCRATCH,R2
+		MOV	#10.,R0			; 40 words write (4x unrolled)
+HS_WR:		MOV	(R2)+,@R5
+		INC	@R3
+		MOV	(R2)+,@R5
+		INC	@R3
+		MOV	(R2)+,@R5
+		INC	@R3
+		MOV	(R2)+,@R5
+		INC	@R3
+		SOB	R0,HS_WR
+		ADD	#PF_STRIDE,R1
+		CMP	R1,#PF_BASE+PF_SIZE
+		BLO	11$
+		SUB	#PF_SIZE,R1
+11$:		ADD	#PF_STRIDE,R4
+		CMP	R4,#PF_BASE+PF_SIZE
+		BLO	12$
+		SUB	#PF_SIZE,R4
+12$:		DEC	(SP)
+		BNE	HS_LN
+		TST	(SP)+
+		MOV	R1,HS_SVA		; already advanced +32 lines & wrapped!
+		MOV	R4,HS_DVA
+		CALL	PP_WAIT			; ensure parallel Plane 0 finished
+		; 3) atomically swap visible line table sy..sy+31 -> off-screen band
+		MOV	HS_SY,R0
+		BIS	#100000,R0
+		MOV	R0,CLR_Y
+		MOV	#4,R0			; PPU command 4 = COMMAND_12
+		CALL	SEND_WAIT_R0
+		INC	FTY
+		ADD	#TILE_PX,HS_SY
+		CMP	HS_SY,#VIEW_PH
+		BGE	56$
+		JMP	HS_BAND
+56$:		; 4) commit new ring phase (RING_OFF = (RING_OFF - 1) & 7)
+		DEC	RING_OFF
+		BPL	57$
+		MOV	#VIEW_TR-1,RING_OFF
+57$:		MOV	RING_OFF,R0
+		ASH	#PX_SHIFT,R0
+		MOV	R0,RING_Y
+		MOV	SCROLL_ROW_A,R0
+		SUB	#TILE_PX,R0
+		BPL	58$
+		ADD	#PF_ROWS,R0
+58$:		MOV	R0,SCROLL_ROW_A
+		MOV	R0,CAM_TOP_ROW
+		MOV	SCROLL_XB_V,SCROLL_XB_A
+		MOV	CANV_C0,DL
+		MOV	CANV_C0,R0
+		ADD	#10.,R0
+		CMP	R0,MIS_MAP_M1
+		BLE	6$
+		MOV	MIS_MAP_M1,R0
+6$:		MOV	R0,DR
+		MOV	CAM_Y_A,R0
+		ASH	#-PX_SHIFT,R0
+		MOV	R0,DT
+		ADD	#VIEW_TH-1,R0
+		MOV	HS_YOFF,HS_YPART	; unaligned? defer off-screen DT/DB repaint
+		BEQ	61$			; until CAM_Y actually moves vertically!
+		INC	R0			; DB = WT_A + VIEW_TH (all 8 visible rows)
+61$:		MOV	R0,DB
+		CALL	TQ_BEGIN		; PP_WAIT done above: clear TQ_N & reset TQ_PTR
+		JSR	R5,FOR_UNITS		; interior units copied intact; re-flag
+		.WORD	HS_FLAGU		; only units near edge col FY1
+		CALL	FLAG_STRUCTS
+		CALL	FLAG_FX			; re-flag explosions overlapping new edge col
+		BIS	#4,CUR_FLAG
+		MOV	#1,R0
+		RETURN
+HS_FLAGU:	MOVB	O_POSX+1(R0),R1
+		SUB	FY1,R1
+		CMP	R1,#-1
+		BLT	1$
+		CMP	R1,#1
+		BGT	1$
+		BIS	#4,O_FLAGS(R0)
+1$:		RETURN
+
+; HS_EDGE - draw 1 new edge tile (Planes 1+2 + queue Plane 0) for partial
+; row slice: R0=dst_vram, R1=ty, R2=y_start, R3=rows.  Clobbers R0-R5.
+HS_EDGE:	MOV	R0,HSP_VA
+		MOV	R2,HSP_Y0
+		MOV	R3,HSP_NR
+		MOV	FY1,R0
+		CALL	TILE_OF			; R1 = edge tile idx
+		MOV	HSP_VA,R0
+		ADD	FY0,R0
+		MOV	HSP_NR,R3
+		SWAB	R3
+		BIS	HSP_Y0,R3
+		CALL	TQ_PUSH_P		; queue P0 (preserves R0, R1, R3)
+		MOV	HSP_Y0,R2
+		MOV	HSP_NR,R3
+		JMP	DRAW_TILE_P
+
+SCROLL_XB_V:	.WORD	0
+
+; SPRITES_DRAW lives in sprites.mac (objects + cursor over the ground).
+
+; ---- one-off setup ------------------------------------------------------
+
+; TILE_BANK_INIT - stream DUNE.DAT through P0_STAGE and upload the
+; plane-0 halves with command 7.  .READW works after the PPU takeover
+; (the firmware K2 FDD service stays alive); chunk 0 (blocks 0-2) was
+; already read by rt11.mac before MAIN_START.  A full chunk is 768
+; words (3 blocks = 1536 B, fits P0_STAGE); the tail chunk is short
+; but its prefetch still rounds up to whole blocks - safe because the
+; tile-P0 region is block-padded.  .READW takes the count/block as memory
+; operands (the ...CM2 macro MOVs them into the argument block), so
+; the loop needs no unrolling as the tile set grows (S6).  After the
+; tile halves, the sprite P0 halves (SPR_P0W words, right after the
+; padded tile region at SPR_DAT_BLK) land in P0_STAGE for UPLOAD_DESC.
+; BANK_STREAM - stream R1 words from DUNE.DAT block R2 into PPU bank at word
+; offset R0 in 768-word chunks via P0_STAGE.  Clobbers R0-R2.
+; (TILES_BOOT_INIT / TILES_CPU_INIT / SPR_P0_INIT / WINDOW_SPR_INIT /
+; WIN_STREAM live in disk-streamed src/ov_boot.mac for M6-0 RAM headroom.)
+BANK_STREAM:	MOV	R0,TB_OFF
+		MOV	R1,TB_REM
+		MOV	R2,TB_BLK
+SP_LOOP:	MOV	TB_REM,R0
+		BEQ	SP_DONE
+		MOV	#768.,TB_UP
+		CMP	R0,#768.
+		BGE	10$
+		MOV	R0,TB_UP
+10$:		MOV	TB_UP,R1
+		MOV	TB_BLK,R2
+		CALL	RT_READ_RETRY
+		CALL	TB_K1_SYNC
+		MOV	#<P0_STAGE/2>,TILESET_SRC
+		MOV	TB_OFF,TILESET_DST
+		MOV	TB_UP,TILESET_WORDS
+		CALL	SEND_TILESET
+		CALL	PP_WAIT
+		ADD	TB_UP,TB_OFF
+		SUB	TB_UP,TB_REM
+		ADD	#3,TB_BLK
+		BR	SP_LOOP
+SP_DONE:	RETURN
+
+; TB_K1_SYNC - after RT_READ_RETRY clears RT_IOBUSY, wait for one PP_V100
+; tick so the PPU re-installs K1_PP into @#330 before SEND_TILESET fires.
+TB_K1_SYNC:	CLR	PP_VSYNC_READY
+1$:		TST	PP_VSYNC_READY
+		BEQ	1$
+		RETURN
+
+; VIEW_RESET - forget the painted rectangle so the next VIEW_UPDATE
+; repaints from scratch.
+VIEW_RESET:	MOV	#1,DL
+		CLR	DR
+		CLR	RING_OFF
+		CLR	RING_Y
+		MOV	#-1,SCROLL_ROW_A
+		MOV	#-1,SCROLL_XB_A
+		RETURN

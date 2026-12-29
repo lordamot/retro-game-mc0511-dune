@@ -1,0 +1,182 @@
+; =========================================================================
+; fog.mac - S8 map fog of war (tile-granular, player-only, permanent).
+;
+; MAP_FOG is a 512-byte bitset (1 bit per cell of the 64-stride map:
+; 0 = fogged / black tile 0, 1 = unveiled), the tail of P0_STAGE above
+; FX_POOL + S9 counters (OBJ_END+58 .. OBJ_END+569).
+;
+; Cartridge rule (S8-map.md, map_unfog_radius $019FFE):
+;   d = max(|dx|,|dy|)*256 + min(|dx|,|dy|)*128; unveil iff ((d+128)>>8)<=r,
+;   which simplifies identically to max(|dx|,|dy|) + ((min(|dx|,|dy|)+1)>>1) <= r.
+; Every call collects the bounding box of newly flipped 0->1 cells and
+; emits ONE DIRTY_RECT so large sight radii (Refinery r=4 -> 49 cells)
+; never overflow DIRTY_MAX=32.
+; =========================================================================
+
+MAP_FOG = OBJ_END+58.			; 512 B = 256 words in P0_STAGE slack
+
+FOG_BIT:	.BYTE	1,2,4,10,20,40,100,200
+		.EVEN
+
+; (FOG_INIT and FOG_ALL_PLAYER live in disk-streamed src/ov_mis.mac.)
+
+; FOG_TEST_OBJ - R0 = obj ptr -> Z=1 fogged, Z=0 unveiled.  Preserves R0,R4,R5.
+FOG_TEST_OBJ:
+	CALL	OBJ_XY			; R1=cx, R2=cy
+	MOV	R1,R3
+	BR	FT_XY
+
+; FOG_TEST - R0 = cx (0..63), R1 = cy (0..63) -> Z=1 fogged, Z=0 unveiled.
+; Preserves R0,R1,R4,R5.  Clobbers R2,R3.
+FOG_TEST:
+	MOV	R1,R2
+	MOV	R0,R3
+FT_XY:	ASH	#6,R2			; cy * 64 + cx
+	ADD	R3,R2
+	ASH	#-3,R2			; byte offset 0..511
+	BIC	#177770,R3		; cx & 7
+	BITB	FOG_BIT(R3),MAP_FOG(R2)
+	RETURN
+
+; UNFOG_RADIUS - R0 = cx, R1 = cy, R2 = radius: unveil cartridge packed-
+; distance circle around (cx,cy), emitting one DIRTY_RECT over any newly
+; unveiled cells.  Clobbers R0-R5.
+UNFOG_RADIUS:
+	TST	R2
+	BGT	0$
+	RETURN
+0$:	MOV	R0,FG_CX
+	MOV	R1,FG_CY
+	MOV	R2,FG_R
+	; clamped search box [FG_X0..FG_X1] x [FG_Y0..FG_Y1]
+	MOV	R1,-(SP)
+	MOV	R2,R1			; CLAMP_R: R0=cell, R1=radius -> R0=min, R2=max
+	CALL	CLAMP_R
+	MOV	R0,FG_X0
+	MOV	R2,FG_X1
+	MOV	(SP)+,R0
+	CALL	CLAMP_R			; R1 still = radius
+	MOV	R0,FG_Y0
+	MOV	R2,FG_Y1
+	MOV	MIS_MAP_W,FG_DX0	; empty newly-revealed bbox (FG_DY0 set on 1st hit!)
+	MOV	#-1,FG_DX1
+	MOV	#-1,FG_DY1
+	MOV	FG_Y0,R4		; R4 = y
+FG_YL:	CMP	R4,FG_Y1
+	BGT	FG_DONE
+	; Hoist row-invariant |dy| (FG_X), running byte ptr (R0), bitmask (R3)!
+	MOV	R4,R2
+	SUB	FG_CY,R2
+	BPL	1$
+	NEG	R2
+1$:	MOV	R2,FG_X			; |dy|
+	MOV	R4,R0
+	ASH	#6,R0			; y * 64 + x0
+	MOV	FG_X0,R5		; R5 = x
+	ADD	R5,R0
+	ASH	#-3,R0			; byte offset 0..511
+	ADD	#MAP_FOG,R0		; R0 -> MAP_FOG byte
+	MOV	R5,R2
+	BIC	#177770,R2
+	CLR	R3
+	BISB	FOG_BIT(R2),R3		; R3 = 00:bitmask (1..200 octal)
+FG_XL:	CMP	R5,FG_X1
+	BGT	FG_YN
+	; Skip already-unveiled cells BEFORE packed-distance math (~90% fast skip!)
+	BITB	R3,(R0)
+	BNE	FG_XN			; already unveiled
+	; packed distance check: max(|dx|,|dy|) + ((min(|dx|,|dy|)+1)>>1) <= r
+	MOV	R5,R1
+	SUB	FG_CX,R1
+	BPL	5$
+	NEG	R1			; |dx|
+5$:	MOV	FG_X,R2			; |dy|
+	CMP	R1,R2
+	BGE	7$
+	INC	R1			; R1 < R2: R1=min, R2=max
+	ASR	R1
+	ADD	R2,R1
+	BR	75$
+7$:	INC	R2			; R1 >= R2: R2=min, R1=max
+	ASR	R2
+	ADD	R2,R1
+75$:	CMP	R1,FG_R
+	BGT	FG_XN
+	; flip MAP_FOG bit for newly unveiled cell (preserves R0, R3!)
+	BISB	R3,(R0)
+	CMP	R5,FG_DX0
+	BGE	8$
+	MOV	R5,FG_DX0
+8$:	CMP	R5,FG_DX1
+	BLE	9$
+	MOV	R5,FG_DX1
+9$:	TST	FG_DY1			; R4 iterates monotonically FG_Y0..FG_Y1!
+	BPL	10$
+	MOV	R4,FG_DY0		; first newly revealed cell sets exact min y
+10$:	MOV	R4,FG_DY1		; always >= previous FG_DY1
+FG_XN:	ASLB	R3			; next bit (carry out of bit 7 -> next byte!)
+	BCC	11$
+	INC	R3			; 0 -> 1 (high byte stays 0)
+	INC	R0
+11$:	INC	R5
+	BR	FG_XL
+FG_YN:	INC	R4
+	BR	FG_YL
+FG_DONE:
+	TST	FG_DX1
+	BMI	FG_RET
+	MOV	FG_DX0,R0
+	MOV	FG_DY0,R1
+	MOV	FG_DX1,R2
+	MOV	FG_DY1,R3
+	CALL	MM_DIRTY_RECT
+	JMP	FOG_WAKE_RECT		; S7: spot/wake enemies in revealed box
+FG_RET:	RETURN
+
+; UNFOG_UNIT - R0 = unit record: if owned by player, unveil its sight circle.
+; Clobbers R0-R5.
+UNFOG_UNIT:
+	CALL	OBJ_IS_PL		; Fremen (3) allied with Atreides (1)
+	BNE	9$
+	MOVB	O_TYPE(R0),R1
+	CALL	CMB_OF
+	MOVB	10.(R1),R3		; sight radius (0..7)
+	BEQ	9$
+	CALL	OBJ_XY			; R1=cx, R2=cy
+	MOV	R1,R0
+	MOV	R2,R1
+	MOV	R3,R2
+	JMP	UNFOG_RADIUS
+9$:	RETURN
+
+; UNFOG_STRUCT - R0 = structure record: if owned by player, unveil its sight
+; circle from pos + LAY_CENTRE[layout].  Clobbers R0-R5.
+UNFOG_STRUCT:
+	CALL	OBJ_IS_PL
+	BNE	9$
+	CALL	ST_CENTRE		; R1=CMB_STRUCT, R2=cx, R3=cy
+	MOVB	9.(R1),R4		; sight radius (0..7)
+	BEQ	9$
+	MOV	R2,R0
+	ASH	#-8.,R0
+	MOV	R3,R1
+	ASH	#-8.,R1
+	MOV	R4,R2
+	JMP	UNFOG_RADIUS
+9$:	RETURN
+
+
+
+; Scratch aliases TILE_SCRATCH+100..125 (unused during sim; VIEW_UPDATE invalidates TCACHE)
+FG_CX  = TILE_SCRATCH+100.
+FG_CY  = TILE_SCRATCH+102.
+FG_R   = TILE_SCRATCH+104.
+FG_X0  = TILE_SCRATCH+106.
+FG_X1  = TILE_SCRATCH+108.
+FG_Y0  = TILE_SCRATCH+110.
+FG_Y1  = TILE_SCRATCH+112.
+FG_X   = TILE_SCRATCH+114.
+FG_DX0 = TILE_SCRATCH+118.
+FG_DY0 = TILE_SCRATCH+120.
+FG_DX1 = TILE_SCRATCH+122.
+FG_DY1 = TILE_SCRATCH+124.

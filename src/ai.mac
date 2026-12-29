@@ -1,0 +1,1018 @@
+; =========================================================================
+; ai.mac - S7 / M3 compiled native MACRO-11 AI (replacing the EMC VM).
+;
+; Compiles UNIT.EMC's order state machines (Attack w83, Move w640, Retreat
+; w1412, Guard w967, AreaGuard w453, Ambush w247, Hunt w267) and the S7
+; sight/waking hook (unit_seen_by_house $023260) directly into PDP-11 code,
+; sharing free fields inside UNITS/HOUSES (0 extra pool RAM).  Teams stay
+; inert (matching the Mega Drive cartridge's emc_team_recruit behaviour).
+; =========================================================================
+
+; (FT_MODE / FT_HOUSE alias TILE_SCRATCH+20..22 in combat.mac)
+
+; AI_PACK_DIST - R2 = dx, R3 = dy (signed) -> R4 = max(|dx|,|dy|) + min/2.
+; Preserves R0,R1,R2,R3.  Clobbers R4,R5.
+AI_PACK_DIST:
+	MOV	R2,R4
+	BPL	1$
+	NEG	R4
+1$:	MOV	R3,R5
+	BPL	2$
+	NEG	R5
+2$:	CMP	R4,R5
+	BGE	3$
+	ASR	R4
+	ADD	R5,R4
+	RETURN
+3$:	ASR	R5
+	ADD	R5,R4
+	RETURN
+
+; AI_VAL_TARG - R0 = unit record: validate U_TARGATK(R0) is a live unit or
+; structure.  Clears U_TARGATK if dead.  Returns Z=0 live, Z=1 none/dead.
+; Preserves R0.  Clobbers R1.
+AI_VAL_TARG:
+	MOV	U_TARGATK(R0),R1
+	BEQ	9$
+	BMI	2$
+	MOV	R0,-(SP)
+	MOV	R1,R0
+	CALL	UNIT_AT1
+	MOV	O_FLAGS(R0),R1
+	MOV	(SP)+,R0
+	BIC	#177766,R1		; active (bit 0) and not hidden/docked/carried (bit 3)
+	DEC	R1
+	BEQ	8$
+	BR	7$
+2$:	BIT	#40000,R1		; B3-2/5: map-square target (Wall 11 / Bloom 14)?
+	BEQ	25$
+	BIC	#140000,R1
+	CALL	LAND_AT_SQ
+	CMP	R1,#11.			; Wall still standing?
+	BEQ	8$
+	CMP	R1,#14.			; Bloom still unpopped?
+	BEQ	8$
+	BR	7$
+25$:	CALL	STRUCT_AT1
+	BIT	#1,O_FLAGS(R1)
+	BNE	8$
+7$:	CLR	U_TARGATK(R0)		; CLR sets Z=1
+	RETURN
+8$:	TST	U_TARGATK(R0)		; Z=0
+9$:	RETURN
+
+; AI_HALT - stop unit R0's ground motion without altering U_ACTION.
+; Preserves R0.  Clobbers R1.
+AI_HALT:
+	CLR	U_DESTX(R0)
+	CLR	U_DESTY(R0)
+	CLRB	U_SPEED(R0)
+	CLRB	U_SPDREM(R0)
+	CLR	U_ROUTEI(R0)
+	RETURN
+
+; AI_PURSUE - R0 = unit record, CB_TX/CB_TY = target pos: plan a path
+; toward target's square if idle or if target moved (even mid-step: drops
+; stale route so next cell boundary re-plans immediately).
+; Keeps U_ACTION intact!  Returns R1 = 1 if a new plan started, 0 else.
+AI_PURSUE:
+	MOVB	CB_TX+1,R2		; target square x
+	MOVB	CB_TY+1,R3		; target square y
+	; For structure targets (esp. 3x3 Palace/Starport), clamp goal to the
+	; closest footprint perimeter cell [ax..ax+w-1]x[ay..ay+h-1] so PATH_FIND
+	; never tries to route into an unreachable interior land-12 cell!
+	MOV	U_TARGATK(R0),R1
+	BPL	AP_GOK
+	BIT	#40000,R1		; skip map-square targets (Wall/Bloom)
+	BNE	AP_GOK
+	CALL	STRUCT_AT1		; R1 = target struct ptr (preserves R0)
+	MOV	R1,R4
+	MOVB	O_TYPE(R4),R1
+	CALL	STRUCT_DIM_R		; R1 = w, R2 = h (preserves R0, R4)
+	MOV	R2,R5			; R5 = h
+	MOVB	O_POSX+1(R4),R3		; ax
+	MOVB	O_POSX+1(R0),R2		; attacker ux
+	CALL	AP_CLM			; R2 = clamped gx
+	MOV	R2,-(SP)
+	MOV	R5,R1			; h
+	MOVB	O_POSY+1(R4),R3		; ay
+	MOVB	O_POSY+1(R0),R2		; attacker uy
+	CALL	AP_CLM			; R2 = clamped gy
+	MOV	R2,R3
+	MOV	(SP)+,R2
+	BR	AP_GOK
+; AP_CLM - clamp R2 to [R3, R3 + R1 - 1].  Clobbers R1.
+AP_CLM:	CMP	R2,R3
+	BGE	1$
+	MOV	R3,R2
+	RETURN
+1$:	ADD	R3,R1
+	DEC	R1
+	CMP	R2,R1
+	BLE	2$
+	MOV	R1,R2
+2$:	RETURN
+AP_GOK:	TSTB	U_SPEED(R0)
+	BEQ	0$			; between steps: plan if empty or goal moved
+	CMP	R2,U_GOALX(R0)		; mid-step: if target moved, drop stale route
+	BNE	8$
+	CMP	R3,U_GOALY(R0)
+	BEQ	9$
+8$:	MOV	R2,U_GOALX(R0)
+	MOV	R3,U_GOALY(R0)
+	CLR	U_ROUTEI(R0)
+	BR	9$
+0$:	CMPB	U_ROUTEI(R0),U_ROUTEN(R0)
+	BGE	1$			; route empty -> must plan
+	CMP	R2,U_GOALX(R0)
+	BNE	1$			; target moved to new square -> re-plan
+	CMP	R3,U_GOALY(R0)
+	BEQ	9$			; existing route still heads to target
+1$:	CMPB	R2,O_POSX+1(R0)		; already on goal square? (avoid U_ROUTEN=0 -> 120-tick freeze!)
+	BNE	12$
+	CMPB	R3,O_POSY+1(R0)
+	BNE	12$
+	CLR	U_ROUTEI(R0)		; drop any stale route before returning
+	BR	9$
+12$:	MOV	R2,U_GOALX(R0)
+	MOV	R3,U_GOALY(R0)
+	CLRB	U_SPDREM(R0)
+	CALL	PATH_FIND
+	TSTB	U_ROUTEN(R0)		; blocked? back off 120 ticks & drop unreachable target
+	BNE	2$
+	CLRB	U_TSPD(R0)
+	MOV	#24.,U_DELAY(R0)
+	CLR	U_TARGATK(R0)		; avoid freezing forever on a walled-in target
+	MOVB	U_ACTION(R0),R1
+	CMP	R1,#ACT_ATTACK
+	BEQ	15$
+	CMP	R1,#ACT_MOVE
+	BNE	9$
+15$:	CALL	SET_IDLE_ACT		; unreachable attack/follow -> Guard (or Stop for Harv)
+	BR	9$			; R1=0 so AI_HUNT does not overwrite U_DELAY=24 with 2!
+2$:	MOVB	U_ROUTE(R0),R1		; keep ongoing turn if first step matches U_TFACE
+	ASH	#5,R1
+	CMPB	R1,U_TFACE(R0)
+	BEQ	3$
+	CLRB	U_TSPD(R0)
+3$:	MOV	#1,R1
+	RETURN
+9$:	CLR	R1
+	RETURN
+
+; AI_UNIT - R0 = CB_UNIT, CB_CMB = CMB_UNIT record (U_DELAY checked in COMBAT_UNIT).
+; Compiled native UNIT.EMC dispatcher, called every CB_DIV (5) game ticks.
+AI_UNIT:
+	MOVB	U_ACTION(R0),R1
+	CMP	R1,#ACT_HUNT
+	BHI	2$			; unsigned bounds guard
+	ASL	R1
+	JMP	@AI_JTAB(R1)
+2$:	RETURN
+AI_JTAB: .WORD	AI_ATTACK,AI_MOVE,AIF_NXJ,AI_GUARD,AI_AG
+	.WORD	AIF_NXJ,AIF_NXJ,AIF_NXJ,AI_AMBUSH,AIF_NXJ,AIF_NXJ,AI_HUNT
+
+; AI_ACQ - R0=CB_UNIT, R1=FIND_TARGET mode -> validates/acquires U_TARGATK.
+; Returns R0=CB_UNIT, Z=0 target valid, Z=1 no target.
+AI_ACQ:	MOV	R1,-(SP)
+	CALL	AI_VAL_TARG
+	BNE	2$
+	MOV	(SP)+,R1
+	CALL	FIND_TARGET
+	MOV	R0,R1
+	MOV	CB_UNIT,R0
+	MOV	R1,U_TARGATK(R0)
+	RETURN
+2$:	TST	(SP)+
+	TST	U_TARGATK(R0)
+	RETURN
+
+; ---- ACT_AMBUSH (UNIT.EMC w247) -----------------------------------------
+; Wait 12 + rnd(0..11) script ticks; if spotted by player (U_SEEN bit),
+; switch to ACT_HUNT immediately.
+AI_AMBUSH:
+	MOV	MIS_HEADER+10.,R2
+	BITB	FOG_BIT(R2),U_SEEN(R0)
+	BEQ	1$
+	MOVB	#ACT_HUNT,U_ACTION(R0)
+	BR	AI_HUNT
+1$:	MOV	R0,R1
+	MOV	#12.,R0
+	CALL	RANDOM			; uniform 0..11 (preserves R1-R5)
+	ADD	#12.,R0			; 12..23 script ticks (60..115 ticks)
+	MOV	R0,U_DELAY(R1)
+	RETURN
+
+; ---- ACT_HUNT (UNIT.EMC w267) -------------------------------------------
+; Acquire across whole map (mode 0); pursue until in range (U_DELAY=2 on
+; step), halt & fire when in range; if no enemy on map, wait 24 script ticks.
+AI_HUNT:
+	CLR	R1			; mode 0: whole map
+	CALL	AI_ACQ
+	BNE	AH_ENG
+AI_IDL24:
+	CLR	U_ROUTEI(R0)		; drop stale chase route; mid-step finishes cleanly
+	MOV	#24.,U_DELAY(R0)	; delay 120 game ticks
+	RETURN
+AH_ENG:	CALL	AI_CHECK_RANGE		; R4 = dist, R1 = fireRange, R2/R3 = dx/dy
+	CMP	R4,R1
+	BLE	AI_FIRE_NOW
+	CALL	AI_PURSUE
+	TST	R1
+	BEQ	1$
+	MOV	CB_UNIT,R0
+	MOV	#2.,U_DELAY(R0)		; UNIT.EMC w267: delay 10 on step
+1$:	RETURN
+
+; ---- ACT_AREAGUARD (UNIT.EMC w453) --------------------------------------
+; Acquire within 2*fireRange of U_ORIGIN (mode 2); chase up to 2*fireRange
+; of U_ORIGIN; if target out of leash or dead, walk back to U_ORIGIN.
+AI_AG:
+	MOV	#2.,R1			; mode 2: 2*fireRange of U_ORIGIN
+	CALL	AI_ACQ
+	BNE	AG_ENG
+AG_HOME:
+	; walk back to U_ORIGIN if away from home square
+	CALL	OBJ_CELL		; R1 = cy<<6 | cx (preserves R0)
+	CMP	R1,U_ORIGIN(R0)
+	BEQ	AI_IDL24		; at origin, idle: drop stale route & delay 120
+	MOV	U_ORIGIN(R0),R1
+	CALL	SQ_TO_POS
+	MOV	R2,CB_TX
+	MOV	R3,CB_TY
+	CALL	AI_PURSUE		; plan home if not already walking there
+	MOV	CB_UNIT,R0
+	MOV	#12.,U_DELAY(R0)	; delay 60
+	RETURN
+AG_ENG:	CALL	AI_CHECK_RANGE		; R4 = dist(self, target), R1 = fireRange
+	CMP	R4,R1
+	BLE	AI_FIRE_NOW
+AG_LEASH:
+	; check dist(self, U_ORIGIN) <= 2*fireRange (leash)
+	ASL	R1			; 2 * fireRange
+	MOV	R1,-(SP)
+	MOV	U_ORIGIN(R0),R1
+	CALL	SQ_TO_POS
+	SUB	O_POSX(R0),R2
+	SUB	O_POSY(R0),R3
+	CALL	AI_PACK_DIST		; R4 = dist(self, origin)
+	MOV	(SP)+,R1		; 2 * fireRange
+	CMP	R4,R1
+	BLE	AG_PUR
+	CLR	U_TARGATK(R0)		; beyond leash: drop target & go home
+	BR	AG_HOME
+AG_PUR:	JMP	AI_PURSUE
+
+AI_FIRE_NOW:
+	TSTB	U_SPEED(R0)
+	BEQ	1$
+	CLR	U_ROUTEI(R0)		; mid-step: finish current 1-cell step cleanly!
+	RETURN
+1$:	CALL	AI_HALT
+	JMP	CB_AIM_FIRE
+
+; ---- ACT_GUARD (UNIT.EMC w967) ------------------------------------------
+AI_GUARD:
+	MOV	#1.,R1			; mode 1: fireRange of self
+	CALL	AI_ACQ
+	BEQ	1$
+	CALL	AI_CHECK_RANGE
+	CMP	R4,R1
+	BLE	AI_FIRE_NOW
+	CLR	U_TARGATK(R0)		; Guard does not pursue out of range
+1$:	MOV	#3.,U_DELAY(R0)		; idle Guard backoff (15 frames = 0.3 s; 4x cheaper!)
+	JMP	CARRY_TRY_REPAIR	; M7-3 S5/S6: <50% HP vehicle calls Carryall!
+
+; ---- ACT_ATTACK (UNIT.EMC w83) ------------------------------------------
+AI_ATTACK:
+	MOV	#1.,R1			; try another enemy in range before Guard
+	CALL	AI_ACQ
+	BNE	AA_ENG
+	MOVB	#ACT_GUARD,U_ACTION(R0)
+	RETURN
+AA_ENG:	CALL	AI_CHECK_RANGE
+	CMP	R4,R1
+	BLE	AI_FIRE_NOW
+	JMP	AI_PURSUE
+
+; ---- ACT_MOVE (UNIT.EMC w640: attack-move if U_TARGATK set) -------------
+AI_MOVE:
+	CALL	AI_VAL_TARG
+	BEQ	1$
+	CALL	AI_CHECK_RANGE
+	CMP	R4,R1
+	BGT	1$
+	CLRB	U_ACTION(R0)		; ACT_ATTACK (0)
+	BR	AI_FIRE_NOW
+1$:	RETURN
+
+; ---- AI_FOLLOW: follow/convoy chained movement (U_TARGMOV = leader+1) ---
+; Follows leader whenever distance > 1.5 squares (384 subpixels); while beside
+; leader (or while leader is docked/carried), holds & guards; drops if dead.
+AI_FOLLOW:
+	MOV	U_TARGMOV(R0),R0
+	CALL	UNIT_AT1		; R0 = leader ptr
+	MOV	O_FLAGS(R0),R2
+	BIT	#1,R2
+	BEQ	AF_BRK
+	BIT	#10,R2			; docked/carried: wait & guard until leader returns
+	BNE	AF_HLD
+	MOV	R0,R5			; R5 = leader ptr
+	MOV	CB_UNIT,R0
+	MOV	O_POSX(R5),R2
+	MOV	R2,CB_TX
+	SUB	O_POSX(R0),R2
+	MOV	O_POSY(R5),R3
+	MOV	R3,CB_TY
+	SUB	O_POSY(R0),R3
+	CALL	AI_PACK_DIST		; R4 = dist to leader
+	CMP	R4,#384.		; > 1.5 squares -> pursue leader!
+	BLE	AF_HLD
+	CLR	U_TARGATK(R0)		; drop stale hold-guard target before resuming chase
+	MOVB	#ACT_MOVE,U_ACTION(R0)
+	JMP	AI_PURSUE
+AF_HLD:	MOV	CB_UNIT,R0
+	CLR	U_ROUTEI(R0)		; drop route immediately (prevents 1-tile overshoot)
+	MOVB	#ACT_GUARD,U_ACTION(R0)	; prevent MOVE_TICK->PLAN re-planning stale U_GOAL
+	TSTB	U_SPEED(R0)		; mid-step: let MOVE_PHASE finish cleanly
+	BNE	AF_RT
+	MOVB	O_TYPE(R0),R1
+	CALL	CMB_OF
+	CMPB	4(R1),#377		; Harvester/MCV -> wait beside leader
+	BEQ	AF_RT
+	MOV	R1,CB_CMB
+	MOV	CB_UNIT,R0
+	BR	AI_GUARD		; escort fires at enemies while holding!
+AF_BRK:	MOV	CB_UNIT,R0
+	CLR	U_TARGMOV(R0)
+	JMP	SET_IDLE_ACT		; Harvester -> STOP, fighters -> GUARD
+AF_RT:	RETURN
+
+; AI_CHECK_RANGE - R0 = unit with valid U_TARGATK -> CB_TX/CB_TY,
+; R2 = dx, R3 = dy, R4 = packed dist, R1 = fireRange<<8.  Preserves R0.
+AI_CHECK_RANGE:
+	MOV	R0,-(SP)
+	CALL	TARG_POS		; struct target leaves R1 = &CMB_STRUCT[type]
+	MOV	(SP)+,R0
+	CALL	CB_DIST_U		; R2=dx, R3=dy, R4=tile_distance (preserves R0,R1)
+	MOV	R1,R5			; save &CMB_STRUCT[type] for struct layout check
+	MOV	CB_CMB,R1
+	MOVB	1(R1),R1		; fireDistance (0..50 < 128)
+	SWAB	R1
+	TST	U_TARGATK(R0)
+	BPL	0$			; unit target
+	BIT	#40000,U_TARGATK(R0)
+	BNE	0$			; wall/bloom target
+	CMPB	O_TYPE(R0),#6.		; B3-11 S4: Saboteur exact 1-cell Chebyshev contact!
+	BNE	2$
+	MOV	R0,-(SP)
+	MOV	U_TARGATK(R0),R1
+	CALL	STRUCT_AT1
+	MOV	R1,EH_JREF
+	CALL	EH_IN_BOX		; Z=0 iff inside [ax-1..ax+w]x[ay-1..ay+h]
+	MOV	R0,R1			; 1=touching, 0=keep pursuing
+	MOV	(SP)+,R0
+	CALL	CB_DIST_U		; restore R2=dx, R3=dy, R4=dist clobbered by EH_IN_BOX!
+	TST	R1
+	BNE	3$			; touching -> detonate immediately!
+	MOV	#256.,R1		; 1 sq -> AG_LEASH gets 512 (R4 > 256 when not touching)
+	RETURN
+3$:	MOV	R4,R1			; R4 <= R1 -> detonate immediately!
+	RETURN
+2$:	CMPB	8.(R5),#3.		; 2x2 / 2x3 / 3x2 / 3x3 structure (matches MD ref_distance_to_edge!)
+	BLT	1$
+	ADD	#256.,R1		; +1 sq so adjacent range-2 units can hit!
+	RETURN
+0$:	CMPB	O_TYPE(R0),#6.		; B3-11 S4: Saboteur must reach contact vs units/walls
+	BNE	1$
+	MOV	#384.,R1		; unit/wall: 1-sq contact incl. diagonal (256+128)
+1$:	RETURN
+
+; ---- S7 sight & house waking (unit_seen_by_house $023260) ---------------
+
+; UNIT_SEEN_BY_HOUSE - R0 = enemy unit record: mark seen by player house,
+; wake HF_ACTIVE on both houses, increment H_UENEMY, and flip Ambush -> Hunt.
+; Clobbers R0-R5.
+UNIT_SEEN_BY_HOUSE:
+	MOVB	O_HOUSE(R0),R1
+	MOV	MIS_HEADER+10.,R2	; player house
+	CMP	R1,R2
+	BEQ	USB_RET			; player unit: nothing to wake
+	BITB	FOG_BIT(R2),U_SEEN(R0)
+	BNE	USB_RET			; already spotted
+	BISB	FOG_BIT(R2),U_SEEN(R0)
+	MOV	R0,-(SP)		; save unit record
+	; wake enemy house (R1) and player house (R2)
+	CALL	HOUSE_OF		; R4 = enemy house
+	BIS	#HF_ACTIVE,H_FLAGS(R4)
+	MOV	MIS_HEADER+10.,R1
+	CALL	HOUSE_OF		; R4 = player house
+	BIS	#HF_ACTIVE,H_FLAGS(R4)
+	MOV	(SP)+,R0
+	; S7: first sight flips an unfriendly Ambush unit to Hunt at once
+	CMPB	U_ACTION(R0),#ACT_AMBUSH
+	BNE	USB_RET
+	MOVB	#ACT_HUNT,U_ACTION(R0)
+	CLR	U_DELAY(R0)
+USB_RET:	RETURN
+
+; FOG_WAKE_RECT - called by UNFOG_RADIUS after unveiling FG_DX0..FG_DY1:
+; bbox check runs BEFORE OBJ_IS_PL/FOG_TEST (skips 95%+ of units fast).
+FOG_WAKE_RECT:
+	JSR	R5,FOR_U32
+	.WORD	FWR_ONE
+	RETURN
+FWR_ONE:
+	BIT	#10,O_FLAGS(R0)		; skip hidden docked/carried units
+	BNE	FWR_RT
+	MOVB	O_TYPE(R0),R1		; visible enemy ground units (2..17) only
+	CMP	R1,#2.			; skip Carryall (0), Thopter (1)
+	BLT	FWR_RT
+	CMP	R1,#18.			; skip bullets/SonicBlast (18..24) & Sandworm (25)
+	BGE	FWR_RT
+	CALL	OBJ_XY			; R1=x, R2=y (preserves R0)
+	CMP	R1,FG_DX0
+	BLT	FWR_RT
+	CMP	R1,FG_DX1
+	BGT	FWR_RT
+	CMP	R2,FG_DY0
+	BLT	FWR_RT
+	CMP	R2,FG_DY1
+	BGT	FWR_RT
+	CALL	OBJ_IS_PL		; skip player & allied Fremen
+	BEQ	FWR_RT
+	CALL	FOG_TEST_OBJ		; confirm exact circle bit is set (Z=1 fogged)
+	BNE	UNIT_SEEN_BY_HOUSE
+FWR_RT:	RETURN
+
+; AIF_ONE - M2+/M6-5 enemy base AI (S6/S7), invoked from unified STRUCT_FSM:
+;   1. auto-repair damaged enemy structures below 50% HP (if credits > 0 / Palace);
+;   2. auto-fire ready enemy Palaces (S_STATE == 1, M8-M9);
+;   3. rebuild queued destroyed buildings at idle enemy ConYard (AI_REB_TAB);
+;   4. start unit production at idle enemy Barracks/WOR/LightFactory/HeavyFactory.
+; Clobbers R0-R5.
+AIF_ONE:
+	TST	O_HP(R0)
+	BLE	AIF_NXJ
+	CALL	OBJ_HOUSE_OF		; R1=house, R4=AI house
+	CMP	R1,MIS_HEADER+10.
+	BEQ	AIF_NXJ			; player house
+	BIT	#HF_ACTIVE,H_FLAGS(R4)	; S7: dormant enemy houses stay quiet until spotted
+	BEQ	AIF_NXJ
+	MOV	R1,AIF_HO
+	; 1) M6-5: AI structure repair below 50% HP (vs true type_hp, not S_HPMAX)
+	BIT	#SF_REPAIR,S_FLAGS2(R0)
+	BNE	AIF_NRP
+	CALL	CMB_ST_OF		; R1 = &CMB_STRUCT[type] (preserves R0,R4)
+	MOV	O_HP(R0),R2
+	ASL	R2
+	CMP	R2,(R1)
+	BGE	AIF_NRP
+	CMPB	O_TYPE(R0),#PALACE_TYPE
+	BEQ	AIF_SRP
+	TST	H_CREDITS(R4)
+	BLE	AIF_NRP
+AIF_SRP: BIS	#SF_REPAIR,S_FLAGS2(R0)
+AIF_NRP:
+	MOVB	O_TYPE(R0),R2
+	; 2) M6-5: enemy Palace auto-fire when specialReady (S_STATE == 1)
+	CMP	R2,#PALACE_TYPE
+	BNE	AIF_NPL
+	CMP	S_STATE(R0),#1
+	BNE	AIF_NXJ
+	JMP	AI_PALACE_FIRE		; Phase 3 resident (R0 = Palace)
+AIF_NPL:
+	TST	S_STATE(R0)
+	BNE	AIF_NXJ			; already busy
+	; 3) M6-5: enemy ConYard rebuild from AI_REB_TAB
+	CMP	R2,#CONYARD_TYPE
+	BNE	AIF_NF
+	TST	H_CREDITS(R4)
+	BLE	AIF_NXJ
+	MOV	#AI_REB_TAB,R3
+	MOV	#1,R5			; 1-based slot index (1..AI_REB_MAX)
+AIF_RL:	TST	(R3)
+	BEQ	AIF_RN
+	CMPB	1(R3),AIF_HO
+	BNE	AIF_RN
+	MOVB	(R3),R1			; struct type to rebuild (+claim bit)
+	BIT	#200,R1			; already claimed by another ConYard?
+	BNE	AIF_RN
+	BIS	#200,(R3)		; claim slot for this yard
+	MOV	R1,R3
+	CALL	CMB_ST_TY
+	MOV	10.(R1),R1		; buildTime (DECIMAL dot!)
+	SWAB	R1
+	MOVB	R5,S_LINKED(R0)		; AI_REB_TAB slot (1..8)
+	CLR	R2
+	JMP	PROD_START
+AIF_RN:	ADD	#4,R3
+	INC	R5
+	CMP	R5,#AI_REB_MAX
+	BLE	AIF_RL
+	RETURN
+AIF_NF:	MOV	#1,R1
+	ASH	R2,R1
+	BIT	#2270,R1		; bits 3(LF),4(HF),5(HiTech),7(WOR),10(Bar)
+	BNE	AIF_FOK
+AIF_NXJ: RETURN
+AIF_FOK:
+	CMP	H_CREDITS(R4),#60.	; allow 60-credit Soldiers at Barracks
+	BLT	AIF_NXJ
+	; B3-16 S2/S9: count active ground units of this house (excludes aircraft/bullets)
+	MOV	AIF_HO,R1
+	CALL	HOUSE_UNIT_CNT		; R2 = house ground count, R3 = total slots
+	CMPB	O_TYPE(R0),#HITECH_TYPE	; S2/S6: aircraft (Carryall/Thopter) exempt from H_MAXUNIT!
+	BEQ	1$
+	TST	H_MAXUNIT(R4)		; 0 = unlimited (matching UNIT_CAP_OK)
+	BEQ	1$
+	CMP	R2,H_MAXUNIT(R4)
+	BGE	AIF_NXJ
+1$:	; Pick unit type by factory type
+	MOV	R0,R5			; HOUSE_UNIT_CNT preserves R0; RND preserves R5
+	CALL	RND			; R0 = random word
+	MOVB	O_TYPE(R5),R2
+	CMP	R2,#BARRACKS_TYPE
+	BNE	2$
+	MOV	#4.,R3			; Soldier / Infantry
+	BIT	#1,R0
+	BEQ	4$
+	MOV	#2.,R3
+	BR	4$
+2$:	CMP	R2,#WOR_TYPE
+	BNE	3$
+	CMP	AIF_HO,#1.		; MD S6: Atreides cannot build Trooper/Troopers at WOR
+	BEQ	AIF_NXJ
+	MOV	#5.,R3			; Trooper / Troopers
+	BIT	#1,R0
+	BEQ	4$
+	MOV	#3.,R3
+	BR	4$
+3$:	CMP	R2,#LFACT_TYPE
+	BNE	32$
+	MOV	#15.,R3			; LightFactory -> Quad (Hark: Quad only per S6!)
+	TST	AIF_HO
+	BEQ	4$
+	BIT	#1,R0
+	BEQ	4$
+	MOV	#13.,R3			; Trike (Atr/Sard/Merc)
+	CMP	AIF_HO,#2.
+	BNE	4$
+	INC	R3			; RaiderTrike (14) for Ordos
+	BR	4$
+32$:	CMP	R2,#HITECH_TYPE
+	BNE	35$
+	; AI Hi-Tech Factory: cap house aircraft at 2 (Carryall first; non-Hark Thopter M7+)
+	CMP	HUC_FLY,#2.		; counted by HOUSE_UNIT_CNT above!
+	BGE	AIF_NXJ
+	CLR	R3			; Carryall (0) if house has none
+	TST	HUC_CAR
+	BEQ	4$
+	TST	AIF_HO			; S6: Harkonnen cannot build Ornithopters
+	BEQ	AIF_NXJ
+	CMP	FE_MISSION,#7.		; S6: AI Hi-Tech unlocks Thopter (1) at M7+
+	BLT	AIF_NXJ
+	INC	R3
+	BR	4$
+35$:	MOV	#9.,R3			; HeavyFactory: Tank / Launcher(M5+) / Siege(M6+) / Special(M7+)
+	CMP	FE_MISSION,#7.		; M7+ with Hi-Tech: 25% house special (Devastator/Sonic/Deviator)
+	BLT	36$
+	BIT	#40,H_BUILT(R4)		; bit 5 = HITECH_TYPE (MD S6: no IX in MD!)
+	BEQ	36$
+	BIT	#3,R0
+	BNE	36$
+	MOV	AIF_HO,R1
+	CMP	R1,#2.
+	BLE	351$
+	CMP	R1,#4.			; MD S6: Sardaukar HF+HiTech -> Sonic vs Hark, Devastator vs Atr/Ord
+	BNE	36$
+	MOV	#11.,R3			; Devastator vs Atreides/Ordos
+	TST	MIS_HEADER+10.		; player Harkonnen (0)?
+	BNE	4$
+	INC	R3			; SonicTank (12) vs Harkonnen
+	BR	4$
+351$:	MOVB	AIF_SP(R1),R3
+	BR	4$
+36$:	BIT	#4,H_BUILTH(R4)		; MD S6: Tank/Launcher/Siege require Outpost (bit 18)
+	BNE	361$
+	MOV	#15.,R3			; no Outpost -> HeavyFactory falls back to Quad (MD $01001A)
+	BR	4$
+361$:	CMP	FE_MISSION,#5.
+	BLT	4$
+	BIT	#1,R0
+	BEQ	4$
+	BIT	#2,R0
+	BEQ	37$
+	CMP	AIF_HO,#2.		; S6: Ordos cannot build Launcher
+	BEQ	37$
+	MOV	#7.,R3			; Launcher (M5+, non-Ordos)
+	BR	4$
+37$:	CMP	FE_MISSION,#6.
+	BLT	4$
+	MOV	#10.,R3			; SiegeTank (M6+)
+4$:	MOV	R3,R1
+	CALL	CMB_OF
+	MOVB	11.(R1),R1		; unit buildTime in CMB_UNIT+11 (0..26 < 128)
+	SWAB	R1
+	MOV	R5,R0
+	MOV	#SF_UNIT,R2
+	JMP	PROD_START
+AIF_SP:	.BYTE	11.,12.,8.,0		; Hark=Devastator, Atr=SonicTank, Ord=Deviator
+
+; HOUSE_UNIT_CNT - B3-16 S2/S9: R1 = house -> R2 = counted ground units of
+; house (types 2..17; excludes aircraft 0..1, bullets 18..24 & Sandworm 25),
+; R3 = active unit/aircraft slots (0..U_CAP), HUC_FLY = house flyers (0..1),
+; HUC_CAR = house Carryalls (0), HUC_TRP = house Trooper(s) (3/5).
+; Preserves R0,R4.  Clobbers R1,R2,R3,R5.
+HOUSE_UNIT_CNT:
+	MOV	R0,-(SP)
+	MOV	R1,-(SP)
+	CLR	R2
+	CLR	R3
+	CLR	HUC_FLY
+	CLR	HUC_CAR
+	CLR	HUC_TRP
+	MOV	POOL_BASE,R1
+	MOV	#U_CAP,R5
+HUC_LP:	BIT	#1,O_FLAGS(R1)
+	BEQ	HUC_NX
+	MOVB	O_TYPE(R1),R0
+	CMP	R0,#18.			; skip bullets (18..24)
+	BLT	1$
+	CMP	R0,#25.			; Sandworm (25) holds a unit slot, NOT house ground cap (S2)
+	BNE	HUC_NX
+	INC	R3
+	BR	HUC_NX
+1$:	INC	R3
+	CMPB	O_HOUSE(R1),(SP)
+	BNE	HUC_NX
+	CMP	R0,#2.			; Carryall (0) or Thopter (1)?
+	BGE	2$
+	INC	HUC_FLY
+	TST	R0
+	BNE	HUC_NX
+	INC	HUC_CAR
+	BR	HUC_NX
+2$:	INC	R2
+	CMP	R0,#3.			; Troopers (3) or Trooper (5)?
+	BEQ	3$
+	CMP	R0,#5.
+	BNE	HUC_NX
+3$:	INC	HUC_TRP
+HUC_NX:	ADD	#U_STRIDE,R1
+	SOB	R5,HUC_LP
+	TST	(SP)+
+	MOV	(SP)+,R0
+	RETURN
+HUC_FLY = SPR_MSCRATCH+22.
+HUC_CAR = SPR_MSCRATCH+24.
+HUC_TRP = SPR_MSCRATCH+26.
+
+; AI_REB_ADD - M6-5: queue destroyed enemy structure SD_STRUCT into AI_REB_TAB
+; (8 x 4 B: type(b)|house(b)<<8, anchor(w)) if its house still has a live
+; ConYard.  Wakes HF_ACTIVE on the enemy house.  Clobbers R0-R5.
+AI_REB_ADD:
+	MOV	SD_STRUCT,R0
+	CALL	OBJ_OWN_PL
+	BEQ	ARA_RT
+	MOVB	O_TYPE(R0),R2
+	CMP	R2,#CONYARD_TYPE
+	BEQ	ARA_RT
+	CMP	R2,#2.
+	BLT	ARA_RT
+	CALL	HAS_CONYARD		; Z=0 if house R1 has a live ConYard
+	BEQ	ARA_RT
+ARA_OK:	SWAB	R1
+	BIS	R2,R1			; type(lo) | house(hi)<<8
+	MOV	R1,-(SP)
+	CALL	OBJ_CELL		; R1 = ay<<6 | ax
+	MOV	R1,R2
+	MOV	(SP)+,R1
+	MOV	#AI_REB_TAB,R3
+	MOV	#AI_REB_MAX,R4
+	CLR	R5
+ARA_LP:	TST	(R3)
+	BNE	2$
+	TST	R5
+	BNE	3$
+	MOV	R3,R5			; first empty slot
+	BR	3$
+2$:	CMP	(R3),R1
+	BNE	3$
+	CMP	2(R3),R2
+	BEQ	ARA_RT			; already queued
+3$:	ADD	#4,R3
+	SOB	R4,ARA_LP
+	TST	R5
+	BEQ	ARA_RT			; queue full
+	MOV	R1,(R5)
+	MOV	R2,2(R5)
+	MOVB	O_HOUSE(R0),R1
+	CALL	HOUSE_OF
+	BIS	#HF_ACTIVE,H_FLAGS(R4)
+ARA_RT:	RETURN
+
+AI_REB_MAX = 8.
+AI_REB_TAB: .BLKB AI_REB_MAX*4.		; 8 x (type(b), house(b), anchor(w))
+; AI intra-tick scratch aliases SPR_MSCRATCH+0..27 (14 words)
+AIF_HO = SPR_MSCRATCH+4.
+
+; =========================================================================
+; WORM_TICK - M4b-2 Sandworm (type 25) predator AI (called from COMBAT_UNIT).
+; Hunts the closest active ground unit standing on sand/dunes/spice
+; (LAND_OF in 0, 2, 8, 9, 14); swallows on contact (dist <= 256 -> silent
+; remove), otherwise slithers toward it via AI_PURSUE.  (U_DELAY checked in
+; COMBAT_UNIT.)
+; =========================================================================
+WORM_TICK:
+	MOV	CB_UNIT,R0
+	CMPB	U_ACTION(R0),#ACT_AMBUSH ; MD S7: Ambush worms sleep until unveiled by player
+	BNE	WT_ACT
+	CALL	FOG_TEST_OBJ		; Z=1 fogged
+	BNE	WT_WAKE
+	RETURN
+WT_WAKE: MOVB	#ACT_HUNT,U_ACTION(R0)
+WT_ACT:	MOV	O_POSX(R0),WT_SX
+	MOV	O_POSY(R0),WT_SY
+	CLR	WT_BEST
+	MOV	#32767.,WT_BD
+	MOV	POOL_BASE,R0
+	MOV	#U_CAP,R5
+WT_LP:	MOV	O_FLAGS(R0),R1
+	BIC	#177766,R1		; active (bit 0) and not hidden/docked/carried (bit 3)
+	DEC	R1
+	BNE	WT_NX
+	MOVB	O_TYPE(R0),R1
+	CMP	R1,#1			; skip flying Carryall (0) & Thopter (1)
+	BLE	WT_NX
+	CMP	R1,#18.			; skip Death Hand (18), bullets (19..24) & Sandworm (25)
+	BGE	WT_NX
+	MOV	R5,-(SP)
+	; Victim must be standing on sandworm-passable terrain (MOV_LAND+5 != 0)
+	CALL	OBJ_CELL
+	CALL	LAND_AT_SQ
+	CMP	R1,#15.			; guard 0377 (non-ground/struct) before MOV_LAND index!
+	BHIS	WT_NXP
+	ASH	#3,R1
+	TSTB	MOV_LAND+5(R1)		; slither speed > 0 (lands 0,2,3,8,9,14)
+	BEQ	WT_NXP
+	MOV	#WT_SX,R1
+	CALL	DIST_TO_PAIR		; R4 = dist
+	CMP	R4,WT_BD
+	BGE	WT_NXP
+	; MD S7 (UNIT.EMC w2575): ACT_AREAGUARD Sandworms stay within 10 sq (2560) of U_ORIGIN
+	MOV	CB_UNIT,R1
+	CMPB	U_ACTION(R1),#ACT_AREAGUARD
+	BNE	WT_OKC
+	MOV	R4,-(SP)
+	MOV	U_ORIGIN(R1),R1
+	CALL	SQ_TO_POS		; R2=orig_x, R3=orig_y (preserves R0)
+	SUB	O_POSX(R0),R2
+	SUB	O_POSY(R0),R3
+	CALL	AI_PACK_DIST		; R4 = dist(prey, origin) (preserves R0)
+	CMP	R4,#2560.
+	BLE	WT_AGOK
+	TST	(SP)+
+	BR	WT_NXP
+WT_AGOK: MOV	(SP)+,R4		; restore dist(prey, worm)
+WT_OKC:	MOV	R4,WT_BD
+	MOV	R0,WT_BEST
+WT_NXP:	MOV	(SP)+,R5
+WT_NX:	ADD	#U_STRIDE,R0
+	DEC	R5
+	BNE	WT_LP
+WT_UD:	MOV	WT_BEST,R1
+	BNE	WT_HAS
+	MOV	CB_UNIT,R0
+	CLR	U_ROUTEI(R0)		; drop stale chase route when no prey on sand/spice
+	MOV	#12.,U_DELAY(R0)	; no prey on sand/spice: 60-tick idle backoff
+	RETURN
+WT_HAS:	CMP	WT_BD,#128.		; MD S4: same square (fireDistance=0 -> <=128) -> SWALLOW!
+	BGT	WT_CH
+	MOV	R1,-(SP)		; save victim (also read by ADD_SCORE at 2(SP))
+	MOV	O_POSY(R1),R2
+	MOV	O_POSX(R1),R1
+	MOV	#1,R0			; 0-dmg swallow visual FX
+	CALL	FX_START
+	MOV	(SP),R0			; victim: MD emc_unit_die updates score/kill counters
+	MOVB	O_TYPE(R0),R1
+	CALL	CMB_OF
+	MOV	6(R1),R1		; buildCredits
+	MOV	#KILLED_ALLIED,R3
+	MOV	#KILLED_ENEMY,R4
+	CALL	ADD_SCORE		; reads victim ptr at 2(SP)!
+	MOV	(SP)+,R0		; victim
+	CALL	UNIT_REMOVE_SILENT	; no death FX, no Soldier survivors, no Saboteur blast!
+	JSR	R5,SFX_I
+	.WORD	SFX_WORM
+	MOV	CB_UNIT,R0
+	TSTB	U_AMOUNT(R0)		; B3-12: 3-meal cap (init 3 if poked as 0)
+	BNE	1$
+	MOVB	#3.,U_AMOUNT(R0)
+1$:	DECB	U_AMOUNT(R0)
+	BNE	2$
+	JMP	UNIT_REMOVE_SILENT	; 3 meals eaten -> worm vanishes!
+2$:	MOV	#12.,U_DELAY(R0)	; S4: script delay 12
+	TSTB	U_SPEED(R0)		; mid-step: let MOVE_PHASE finish 1-cell step to centre!
+	BEQ	3$
+	CLR	U_ROUTEI(R0)		; drop remaining route; step snaps cleanly to tile centre
+	RETURN
+3$:	JMP	AI_HALT
+WT_CH:	MOV	O_POSX(R1),CB_TX
+	MOV	O_POSY(R1),CB_TY
+	MOV	CB_UNIT,R0
+	CMPB	U_ACTION(R0),#ACT_AREAGUARD ; keep AreaGuard leash active across chase
+	BEQ	1$
+	MOVB	#ACT_HUNT,U_ACTION(R0)	; ensure MOVE_TICK steps the worm
+1$:	CALL	AI_PURSUE
+	MOV	CB_UNIT,R0
+	TST	U_DELAY(R0)		; preserve AI_PURSUE U_DELAY=24 blocked backoff!
+	BNE	WT_RT
+	CMP	WT_BD,#512.		; throttle far chase rescans (3x cheaper!)
+	BLE	WT_RT
+	MOV	#2.,U_DELAY(R0)
+WT_RT:	RETURN
+WT_SX   = SPR_MSCRATCH+8.
+WT_SY   = SPR_MSCRATCH+10.
+WT_BEST = SPR_MSCRATCH+12.
+WT_BD   = SPR_MSCRATCH+14.
+
+; =========================================================================
+; REINF_TICK - M4b-2 timed reinforcements (REINF_TAB, 600-game-tick cadence).
+; Every REINF_DIV=120 combat ticks (=600 game ticks), decrements active
+; timers; on 0 calls OVM_REINF_SPAWN in disk-streamed ov_mis.mac.
+; =========================================================================
+REINF_DIV = 120.
+REINF_TICK:
+	TST	REINF_N
+	BEQ	RF_RT0
+	INC	REINF_CLK
+	CMP	REINF_CLK,#REINF_DIV
+	BGE	RF_GO
+RF_RT0:	RETURN
+RF_GO:	CLR	REINF_CLK
+	MOV	#REINF_TAB,R5
+	MOV	REINF_N,R2
+RF_LP:	MOV	4(R5),R0		; timer
+	BLE	RF_NX			; inactive / done
+	DEC	R0
+	MOV	R0,4(R5)
+	BNE	RF_NX
+	TSTB	3(R5)			; repeating? reload from +6
+	BEQ	1$
+	MOV	6(R5),4(R5)
+1$:	MOV	R2,-(SP)
+	MOV	R5,-(SP)
+	MOV	R5,R0			; R0 = REINF_TAB entry ptr
+	CALL	REINF_SPAWN
+	MOV	(SP)+,R5
+	MOV	(SP)+,R2
+RF_NX:	ADD	#8.,R5
+	SOB	R2,RF_LP
+	RETURN
+
+; REINF_SPAWN - R0 = REINF_TAB entry ptr: spawn 1 timed reinforcement.
+; Resident (Phase 3): zero disk I/O or audio pause mid-battle.
+REINF_SPAWN:
+	MOV	R0,RF_PTR
+	MOVB	(R0),R1			; reinforcing house for HOUSE_UNIT_CNT
+	CALL	HOUSE_UNIT_CNT		; R3 = active unit slots, HUC_TRP = Trooper(s)
+	MOV	RF_PTR,R5
+	; MD S7 ($023912): before M9, delay Sardaukar reinforcements +10 ticks
+	; while Sardaukar already have >= 10 Trooper(s) (types 3/5) active.
+	CMP	FE_MISSION,#9.
+	BGE	10$
+	CMPB	(R5),#4.
+	BNE	10$
+	CMP	HUC_TRP,#10.
+	BLT	10$
+	MOV	#10.,4(R5)
+	RETURN
+10$:	CMP	R3,#U_CAP-1
+	BLT	RF_NEW
+	; Pool full: the enemy sends a garrison unit out instead (the attack
+	; still comes); otherwise retry next period - late, never lost.
+	MOVB	(R5),R1
+	CMP	R1,MIS_HEADER+10.
+	BEQ	12$
+	CALL	GARRISON_OUT
+	BNE	RF_RT0
+12$:	MOV	#1,4(R5)
+	RETURN
+; GARRISON_OUT - R1 = enemy house: its first AreaGuard/Ambush unit that is not
+; walled in goes hunting in place of a unit the full pool cannot take.
+; Returns Z=1 if the house has none.  Clobbers R0-R4.
+GARRISON_OUT:
+	MOV	R5,-(SP)
+	MOV	R1,-(SP)
+	MOV	#U_CAP,-(SP)
+	MOV	POOL_BASE,R0
+1$:	BIT	#1,O_FLAGS(R0)
+	BEQ	2$
+	CMPB	O_HOUSE(R0),2(SP)
+	BNE	2$
+	CMPB	U_ACTION(R0),#ACT_AREAGUARD
+	BEQ	3$
+	CMPB	U_ACTION(R0),#ACT_AMBUSH
+	BNE	2$
+3$:	CALL	CAN_LEAVE
+	BNE	4$
+2$:	ADD	#U_STRIDE,R0
+	DEC	(SP)
+	BGT	1$
+	CLR	R1
+	BR	5$
+4$:	CLR	U_DELAY(R0)
+	MOVB	#ACT_HUNT,U_ACTION(R0)
+	MOV	#1,R1
+5$:	CMP	(SP)+,(SP)+
+	MOV	(SP)+,R5
+	TST	R1
+	RETURN
+; CAN_LEAVE - R0 = unit -> Z=0 if its terrain lets it into a neighbour cell.
+; Preserves R0; clobbers R1-R5.
+CAN_LEAVE:
+	CALL	MOV_OF_U		; R3 = &MOV_UNIT[type]
+	MOVB	(R3),R5			; movementType
+	MOV	#7,R4
+1$:	CALL	OBJ_XY			; R1=x, R2=y
+	MOVB	STEP8X(R4),R3
+	ADD	R3,R1
+	CMP	R1,MIS_MAP_W
+	BHIS	2$
+	MOVB	STEP8Y(R4),R3
+	ADD	R3,R2
+	CMP	R2,MIS_MAP_W
+	BHIS	2$
+	ASH	#6,R2
+	ADD	R2,R1
+	CALL	LAND_AT_SQ
+	CMP	R1,#377
+	BEQ	2$
+	ASH	#3,R1
+	ADD	R5,R1
+	TSTB	MOV_LAND(R1)
+	BNE	3$
+2$:	DEC	R4
+	BPL	1$
+	CLR	R1			; Z=1: walled in
+3$:	RETURN
+RF_NEW:
+	MOVB	2(R5),R3		; loc: 4=Homebase, 5=Enemybase (all 27 scenarios)
+	MOVB	(R5),R4			; pass 0 target house: reinforcement's own house
+	CMP	R3,#4
+	BNE	RF_PASS
+	MOV	MIS_HEADER+10.,R4	; Homebase: exact player house only
+RF_PASS: MOV	#STRUCTS,R1
+	MOV	#MAX_STRUCT,R2
+RF_SL:	BIT	#1,O_FLAGS(R1)
+	BEQ	RF_SN
+	MOVB	O_HOUSE(R1),R0
+	TST	R4			; R4 >= 0: match exact house; R4 < 0: any non-player
+	BMI	1$
+	CMP	R0,R4
+	BNE	RF_SN
+	BR	RF_SF
+1$:	CMP	R0,MIS_HEADER+10.
+	BEQ	RF_SN
+RF_SF:	MOV	R1,-(SP)
+	MOV	R2,-(SP)
+	MOV	R3,-(SP)
+	MOV	R4,-(SP)
+	MOV	R1,R0
+	CLR	EH_H			; no occupied-cell fallback or crush exemption
+	CALL	FIND_PARK
+	MOV	(SP)+,R4
+	MOV	(SP)+,R3
+	MOV	(SP)+,R2
+	MOV	(SP)+,R1
+	TST	R0
+	BMI	RF_SN			; boxed in -> try remaining base structures
+	MOV	R0,R1
+	BR	RF_SQ
+RF_SN:	ADD	#S_STRIDE,R1
+	SOB	R2,RF_SL
+	CMP	R3,#4			; Enemybase pass 0 missed? fallback pass 1 (R4=-1)
+	BEQ	RF_FAIL
+	TST	R4
+	BMI	RF_FAIL
+	MOV	#-1,R4
+	BR	RF_PASS
+RF_FAIL: MOV	RF_PTR,R5		; all bases boxed in / gone: retry next period
+	MOV	#1,4(R5)
+	RETURN
+RF_SQ:	MOV	R1,-(SP)		; save spawn square across OBJ_ALLOC
+	CALL	OBJ_ALLOC
+	MOV	(SP)+,R1
+	TST	R0
+	BEQ	RF_FAIL			; spilled projectiles filled 0..31: retry (never lose!)
+	MOV	RF_PTR,R5
+	MOVB	(R5),R3			; house
+	MOVB	1(R5),R2		; unit type
+	CALL	UNIT_INIT		; sets type, house, max HP, pos, U_SEEN; Z=1 iff player
+	BNE	RF_AI
+	MOVB	#ACT_GUARD,U_ACTION(R0)
+	JMP	UNFOG_UNIT
+RF_AI:	MOVB	#ACT_HUNT,U_ACTION(R0)
+RF_RT:	RETURN
+RF_PTR = SPR_MSCRATCH+16.

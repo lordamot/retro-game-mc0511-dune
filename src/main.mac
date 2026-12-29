@@ -1,0 +1,584 @@
+; =========================================================================
+; main.mac - the battle engine slice (M2): mission 1 spawns, the cursor
+; moves with the arrows (camera follows), FIRE selects a player unit or
+; gives the selected unit a move order, MOVE_TICK steps ordered units
+; toward their targets.  Rendering is change-only (see sprites.mac);
+; structures are ground icons stamped by MISSION_LOAD.  STOP returns to
+; the RT-11 monitor.  FRAME_CNT counts loop ticks for the host tests.
+; =========================================================================
+
+MAIN_START:	MOV	#PPU_DAT_W,R1		; SP = RT_OLDSP (000500..001000 = 96w!)
+		MOV	#PPU_DAT_BLK,R2		; load PPU program into BATTLE_ARENA ; lint-ok: R19
+		MOV	#BATTLE_ARENA,R3
+		CALL	RT_LOAD_RAW
+		CALL	PP_MAIN_LOAD		; upload BATTLE_ARENA -> PPU RAM & start
+		BCC	2$
+		JMP	RT_NOPPU
+2$:		CALL	TB_K1_SYNC		; re-hook @#330 after .READW
+		CALL	LOAD_OVB		; M6-0: disk-streamed boot loader
+		CALL	BATTLE_ARENA		; OVB_BOOT (also silences TTY & hooks vectors)
+; ---- Boot Intro overlay (Russian credits + snowflakes, then Virgin/Westwood)
+		MOV	#OVI_DAT_W,R1
+		MOV	#OVI_DAT_BLK,R2
+		CALL	RUN_OV			; OVI_ENTRY (runs once at boot!)
+; ---- M4 Front End (disk-streamed overlay over BATTLE_ARENA, 0 battle RAM cost)
+MAIN_FE:	CALL	MUSIC_PAUSE		; mute AY1+AY2 while overlay loads
+		MOV	#FE_DAT_W,R1
+		MOV	#FE_DAT_BLK,R2
+		MOV	#BATTLE_ARENA,R3
+		CALL	RT_LOAD_RAW		; next .READW (fe_data) calls RT_LOAD_SPAN!
+		MOV	#FE_DATA_W,R1		; stream FE art/tables to P0_STAGE+1536
+		MOV	#FE_DATA_BLK,R2
+		MOV	FE_DATA_DST,R3
+		CALL	RT_LOAD_SPAN
+		CALL	BATTLE_ARENA		; run FE_ENTRY (R0=0 Launch, R0=1 Tutorial)
+		TST	R0
+		BEQ	MAIN_LOAD_MIS
+		MOV	#OVT_DAT_W,R1		; separate disk-streamed Tutorial overlay
+		MOV	#OVT_DAT_BLK,R2
+		CALL	RUN_OV			; OVT_ENTRY -> returns to Title
+		BR	MAIN_FE
+; ---- M4b / M6-0 Per-Mission Streaming Loader (ov_boot.bin OVB_MIS) --------
+MAIN_LOAD_MIS:	CALL	LOAD_OVB		; FE_LAUNCH already muted AY1+AY2!
+		CALL	BATTLE_ARENA+4		; OVB_MIS: dir + TILES_UNI + sprites
+		CALL	LOAD_MIS_CPU
+		BR	MAIN_BEGIN
+MAIN_RESTART:	CALL	MUSIC_PAUSE		; mute during LOAD_MIS_CPU even if song already loaded
+		CLR	MUS_ACT			; fresh battle entry: unmute starts from Bar 0
+		MOV	#SONG_BATTLE,R0		; ensure battle song loaded BEFORE OBJ_POOL is live
+		CALL	SONG_PRELOAD
+		CALL	LOAD_MIS_CPU		; replay: restore pristine MAP_ICON
+MAIN_BEGIN:	MOV	#OVM_DAT_BLK,R2		; Phase 3: 3-blk mission init -> BATTLE_ARENA
+		CALL	LOAD_OV_3		; (leaves MIS_SPN_BLK..MAP_ICON untouched)
+		CALL	BATTLE_ARENA		; OVM_ENTRY: combat/hud/mission/econ/prod
+		MOV	MIS_OVL_BLK,R2		; restore SPR_POOL..READY_DESC (stay muted!)
+		CALL	LOAD_OV_3
+		MOV	#-1,SELECTED
+		CALL	VIEW_RESET
+		CALL	CAM_CENTER
+		CALL	VIEW_UPDATE		; initial paint in silence
+		CALL	PP_WAIT
+		MOV	#SONG_BATTLE,R0		; unmute & start battle song on level entry
+		CALL	SONG_LOAD
+		CLR	FRAME_CNT
+
+BATTLE_LOOP:	TST	DEMO_PAUSE		; host snapshot flag: freeze between
+		BEQ	11$			; completed frames (verify_build.py)
+		CALL	PP_WAIT			; ensure async plane-0 batch finished
+		CALL	VSYNC
+		INC	FRAME_CNT
+		TST	PP_KEYS_DATA		; KEY_STOP = bit 15 (N-flag)
+		BMI	115$
+		BR	BATTLE_LOOP
+11$:		MOV	PP_KEYS_DATA,R1
+		BIS	PP_KEYS_EDGE,R1		; catch quick STOP taps between busy ticks
+		BPL	12$
+115$:		JMP	RT_EXIT
+12$:		TST	LEVEL_OVER		; S9: victory/defeat modal owns keys
+		BEQ	121$
+		JMP	MN_END
+121$:		TST	PAUSE_OPEN		; Pause modal owns keys; sim stops
+		BEQ	122$
+		JMP	MN_PAUSE
+122$:		TST	MENU_OPEN
+		BEQ	123$
+		JMP	MN_MENU		; the menu owns the keys; the sim
+					; stops while it is open
+123$:		CALL	KEY_EDGE		; atomic consume of all latched press edges
+		MOV	R0,-(SP)		; keep edge bitmap across CURSOR_MOVE & FIRE
+		MOV	R0,R1			; R1 = fresh edges for arrow tap detection
+		BIS	PP_KEYS_DATA,R0		; R0 = held | fresh edges
+		CALL	CURSOR_MOVE
+		MOV	(SP),R0
+		BIT	#KEY_ENTER,R0		; Pause key (default ENTER)
+		BEQ	14$
+		TST	(SP)+			; drop saved edge word
+		MOV	#1,PAUSE_OPEN
+		CLR	MENU_SEL
+		CALL	HUD_UPDATE		; HU_PAUSE plays SFX after LOAD_OV_3
+		BR	BL_DRAW
+14$:		BIT	#KEY_FIRE,R0
+		BEQ	20$
+		TST	PAL_TGT			; M6-3: Death Hand target-pick mode?
+		BEQ	145$
+		CALL	PAL_LAUNCH_DH		; Phase 3 resident (0 disk I/O)
+		BR	20$
+145$:		TST	GHOST_ON		; S6: active placement mode?
+		BEQ	15$
+		CALL	BUILD_READY		; FIRE places ready building at cursor
+		TST	R0
+		BEQ	15$
+		CALL	PLACE_AT_CURSOR		; Phase 3 resident (R0 = new Ref or 0)
+		TST	R0
+		BEQ	20$
+		CALL	HOUSE_ENSURE		; deliver Harvester via Carryall
+		BR	20$
+15$:		CALL	BUILD_START		; S6: open unified structure modal?
+		TST	R0
+		BEQ	16$
+		TST	(SP)+			; drop key-edge word
+		CALL	HUD_UPDATE		; stream ov_menu immediately
+		BR	BL_DRAW			; skip BS_LP & FX_TICK (ov_menu owns FX_DESC!)
+16$:		CALL	FIRE_CLICK
+20$:		MOV	(SP)+,R0
+		BIT	#KEY_AP2,R0		; B: close the menu / cancel an
+		BEQ	21$			; active build / deselect, in
+		CALL	AP2_PRESS
+21$:		; Unified Battle FSM tick scheduler (replaces 8 duplicated clocks)
+		MOV	#BS_TAB,R5
+BS_LP:		MOV	(R5)+,R1		; clk ptr (0 = end)
+		BEQ	BS_DN
+		MOV	(R5)+,R2		; divisor
+		MOV	(R5)+,R3		; tick handler
+		INC	(R1)
+		CMP	(R1),R2
+		BLT	BS_LP
+		CLR	(R1)
+		MOV	R5,-(SP)
+		CALL	(R3)
+		MOV	(SP)+,R5
+		BR	BS_LP
+BS_DN:		CALL	HUD_UPDATE		; S10: credits/blink, S5 power, S6 bar
+		TST	LEVEL_OVER		; ov_end.bin owns BATTLE_ARENA at end
+		BNE	BL_NOFX
+		CALL	FX_TICK
+BL_NOFX:	CALL	CAM_CENTER
+BL_DRAW:	CALL	VSYNC			; blit right at VBlank / top-of-frame
+		INC	FRAME_CNT
+		MOV	LEVEL_OVER,R0		; any modal owns viewport?
+		BIS	PAUSE_OPEN,R0
+		BIS	MENU_OPEN,R0
+		BNE	BL_LOOP
+		CALL	CURSOR_SYNC
+		CALL	VIEW_UPDATE
+BL_LOOP:	JMP	BATTLE_LOOP
+
+; Unified Battle FSM clock table: (.WORD clk_ptr, divisor, handler), 0 end
+BS_TAB:		.WORD	MV_CLK,MV_DIV,MOVE_TICK
+		.WORD	CB_CLK,CB_DIV,CB_STEP_ALL
+		.WORD	HARV_ACLK,HARV_ADIV,HARV_ANIM_TICK
+		.WORD	HARV_CLK,HARV_DIV,ECON_HARV_STEP
+		.WORD	REF_CLK,REF_DIV,ECON_REFINE
+		.WORD	PWR_CLK,PWR_DIV,ECON_PWR_STEP
+		.WORD	PROD_CLK,PROD_DIV,STRUCT_FSM_TICK
+		.WORD	END_CLK,END_DIV,MISSION_CHECK
+		.WORD	0
+
+; CUR_CELL - R0 = CUR_X >> 5, R1 = CUR_Y >> 5.  Preserves R2-R5.
+CUR_CELL:	MOV	CUR_X,R0
+		ASH	#-5,R0
+		MOV	CUR_Y,R1
+		ASH	#-5,R1
+		RETURN
+
+; CUR_HIT_U - R0 = unit record -> R1 = 1 (Z=0) if cursor (CUR_X, CUR_Y) is
+; within +/-15 px of the unit's drawn center (O_POSX>>3, O_POSY>>3), else 0.
+; Preserves R0,R2-R5.  Clobbers R1.
+CUR_HIT_U:	MOV	O_POSX(R0),R1
+		ASH	#-3,R1
+		SUB	CUR_X,R1
+		ADD	#15.,R1
+		CMP	R1,#31.
+		BHIS	CHU_NO
+		MOV	O_POSY(R0),R1
+		ASH	#-3,R1
+		SUB	CUR_Y,R1
+		ADD	#15.,R1
+		CMP	R1,#31.
+		BHIS	CHU_NO
+		MOV	#1,R1
+		RETURN
+CHU_NO:		CLR	R1
+		RETURN
+; LOAD_OV_3 - pause music and stream 3 blocks (768 words = 1536 B) from
+; DUNE.DAT block R2 into BATTLE_ARENA (SPR_POOL..HARV_DESC, leaves
+; MIS_SPN_BLK..MIS_BSTAMP and MAP_ICON untouched).
+LOAD_OVB:	MOV	#OVB_DAT_W,R1
+		MOV	#OVB_DAT_BLK,R2
+		MOV	#BATTLE_ARENA,R3
+		JMP	RT_LOAD_RAW		; OVB_BOOT/OVB_MIS immediately .READW (no K1 before)
+LOAD_ARENA:	MOV	#BATTLE_ARENA,R3
+		JMP	RT_LOAD_SPAN
+RUN_OV:		CALL	LOAD_ARENA
+		JMP	BATTLE_ARENA
+; Load mission tail (MIS_SPN_BLK..MAP_ICON -> BATTLE_ARENA+1536); MAIN_BEGIN
+; loads ov_mis.bin into BATTLE_ARENA+0..1535 next (via LOAD_OV_3 -> RT_LOAD_SPAN).
+LOAD_MIS_CPU:	MOV	MIS_CPU_W,R1
+		MOV	MIS_CPU_BLK,R2
+		MOV	#BATTLE_ARENA+1536.,R3
+		JMP	RT_LOAD_RAW
+
+LOAD_OV_2:	MOV	#512.,R1		; 2-block overlay (ov_end.bin, 33% faster!)
+		BR	LOAD_OV_N
+LOAD_OV_3:	MOV	#768.,R1
+LOAD_OV_N:	MOV	R1,-(SP)
+		MOV	R2,-(SP)
+		CALL	MUSIC_PAUSE
+		MOV	(SP)+,R2
+		MOV	(SP)+,R1
+		CALL	LOAD_ARENA
+		CLR	PP_KEYS_EDGE		; discard key edges pressed during floppy I/O
+		RETURN
+
+; RESTORE_ARENA_2 - restore 2 blocks of OVL_SLOT from MIS_OVL_BLK & resume music.
+RESTORE_ARENA_2:
+		MOV	#512.,R1
+		MOV	MIS_OVL_BLK,R2
+		CALL	LOAD_OV_N
+		JMP	MUSIC_RESUME
+
+; ---- battle pause text-modal (runs in disk-streamed ov_end.bin @ BATTLE_ARENA)
+MN_PAUSE:	CALL	BATTLE_ARENA+12.	; OVE_PAUSE_KEY(R0=keys) -> R0=1 quit
+		TST	R0
+		BEQ	MN_PDONE
+		JMP	MAIN_FE
+; ---- mission end modal: A/ENTER advances (win) or replays (loss), B -> FE
+MN_END:		CALL	KEY_EDGE
+		BIT	#<KEY_FIRE+KEY_ENTER>,R0
+		BEQ	1$
+		CMP	LEVEL_OVER,#1		; victory -> advance if next packed
+		BNE	0$
+		TST	MIS_HAS_NEXT
+		BEQ	0$
+		INC	FE_MISSION
+		MOV	#1,FE_NEXT		; open next mission Mentat Briefing
+		JMP	MAIN_FE
+0$:		JMP	MAIN_RESTART		; defeat or final mission: replay
+1$:		BIT	#KEY_AP2,R0
+		BEQ	MN_PDONE
+		CLR	FE_NEXT
+		JMP	MAIN_FE			; back to M4 Front End Title
+; ---- structure/build/CHOAM modal (RAM0-swapped ov_menu.bin @ BATTLE_ARENA)
+MN_MENU:	CALL	BATTLE_ARENA+8.		; OVMN_KEY(R0=keys)
+MN_PDONE:	CALL	HUD_UPDATE		; draws modal / restores view + runs MENU_ACT
+		JMP	BL_DRAW
+
+; CURSOR_MOVE - R0 = held | edges, R1 = fresh edges: arrow tap moves 8 px
+; immediately (1 byte col, never jumps over a 32-px unit), then repeats every
+; 2 ticks while held (24 px/tick with C / SHIFT held for fast map panning).
+; Clobbers R0-R2.
+CURSOR_MOVE:
+	BIT	#<KEY_UP+KEY_DOWN+KEY_LEFT+KEY_RIGHT>,R0
+	BNE	CM_ACT
+	CLR	CUR_REP			; arrows released: reset tap-repeat state
+	RETURN
+CM_ACT:	BIT	#KEY_JUMP,R0		; C held -> immediate 24-px fast pan
+	BEQ	CM_NRM
+	MOV	#24.,R2
+	BR	CM_GO
+CM_NRM:	MOV	#8.,R2			; 8-px steps match UKNC byte-column scroll
+	BIT	#<KEY_UP+KEY_DOWN+KEY_LEFT+KEY_RIGHT>,R1
+	BNE	CM_TAP			; fresh tap always steps immediately
+	TST	CUR_REP
+	BNE	CM_RPT
+CM_TAP:	MOV	#8.,CUR_REP		; fresh tap -> step 8 px now, ~180ms delay at 45 Hz
+	BR	CM_GO
+CM_RPT:	DEC	CUR_REP
+	BGT	CM_RET			; waiting for repeat delay
+	MOV	#2.,CUR_REP		; held repeat: 8 px every 2nd tick (~140 px/s)
+CM_GO:	BIT	#KEY_UP,R0
+	BEQ	1$
+	SUB	R2,CUR_Y
+1$:	BIT	#KEY_DOWN,R0
+	BEQ	2$
+	ADD	R2,CUR_Y
+2$:	BIT	#KEY_LEFT,R0
+	BEQ	3$
+	SUB	R2,CUR_X
+3$:	BIT	#KEY_RIGHT,R0
+	BEQ	4$
+	ADD	R2,CUR_X
+4$:	MOV	#CUR_X,R0
+	CALL	CLAMP_PX
+	MOV	#CUR_Y,R0
+CLAMP_PX:
+	CMP	(R0),#16.		; tile 0 centre (16..W*32-16)
+	BGE	1$
+	MOV	#16.,(R0)
+1$:	MOV	MIS_MAX_PX,R1
+	SUB	#15.,R1
+	CMP	(R0),R1
+	BLE	2$
+	MOV	R1,(R0)
+2$:
+CM_RET:	RETURN
+CUR_REP:	.WORD	0
+
+; CURSOR_SYNC - repair the last DRAWN cursor footprint and request a
+; redraw whenever the cursor position, its kind (0 square, 1 crosshair,
+; 2 placement area cursor) or the placement validity mask differs from
+; what is on screen.  Clobbers R0-R5.
+CURSOR_SYNC:
+	TST	GHOST_ON
+	BNE	CS_PLC
+	TST	PAL_TGT			; Death Hand target pick -> crosshair
+	BNE	15$
+	MOV	SELECTED,R0
+	BMI	1$
+15$:	MOV	#1,R0			; crosshair wanted
+	BR	2$
+1$:	CLR	R0			; square wanted
+2$:	CMP	R0,CUR_KIND
+	BNE	CS_REP
+	MOV	CUR_X,R0
+	BIC	#7,R0			; SCR_ADDR snaps X to 8-px byte cols
+	MOV	CUR_DX,R1
+	BIC	#7,R1
+	CMP	R1,R0
+	BNE	CS_REP
+	CMP	CUR_DY,CUR_Y
+	BEQ	CS_RET
+	BR	CS_REP
+CS_PLC:	CALL	CUR_CELL
+	MOV	R0,PL_CX
+	MOV	R1,PL_CY
+	CMP	CUR_KIND,#2		; stationary placement cursor: throttle EVAL_PLACE to 1/4 ticks
+	BNE	1$
+	CMP	R0,PL_DX
+	BNE	1$
+	CMP	R1,PL_DY
+	BNE	1$
+	BIT	#4,CUR_FLAG		; pending redraw? always re-evaluate before DRAW_PLACE_CUR
+	BNE	1$
+	BIT	#3,FRAME_CNT
+	BEQ	1$
+	MOV	PL_DW,PL_W		; keep PL_W/H/MASK in sync if FLAG_OVERLAPS triggers redraw
+	MOV	PL_DH,PL_H
+	MOV	PL_DMASK,PL_MASK
+	RETURN
+1$:	MOV	GHOST_TYPE,R3
+	CALL	EVAL_PLACE		; sets PL_W, PL_H, PL_MASK
+	CMP	CUR_KIND,#2
+	BNE	CS_REP
+	CMP	PL_CX,PL_DX
+	BNE	CS_REP
+	CMP	PL_CY,PL_DY
+	BNE	CS_REP
+	CMP	PL_W,PL_DW
+	BNE	CS_REP
+	CMP	PL_H,PL_DH
+	BNE	CS_REP
+	CMP	PL_MASK,PL_DMASK
+	BEQ	CS_RET
+CS_REP:	CMP	CUR_KIND,#2
+	BEQ	CS_RPL
+	; repair the old drawn normal cursor footprint (32x26 at -16,-13)
+	MOV	CUR_DX,R0
+	SUB	#16.,R0
+	MOV	CUR_DY,R1
+	SUB	#13.,R1
+	MOV	CUR_DX,R2
+	ADD	#15.,R2
+	MOV	CUR_DY,R3
+	ADD	#12.,R3
+	CALL	CDB_SH			; >>5 all four coords + DIRTY_RECT
+	BR	CS_FLG
+CS_RPL:	; repair the old drawn placement area cursor (PL_DX..+PL_DW-1)
+	MOV	PL_DX,R0
+	MOV	PL_DY,R1
+	MOV	R0,R2
+	ADD	PL_DW,R2
+	DEC	R2
+	MOV	R1,R3
+	ADD	PL_DH,R3
+	DEC	R3
+	CALL	DIRTY_RECT
+CS_FLG:	BIS	#4,CUR_FLAG
+CS_RET:	RETURN
+
+; FIRE_CLICK - resident A-key unit select / follow (caravan) / attack / move / dock.
+; Issuing any order deselects (SELECTED = -1) so the cursor returns to square.
+FIRE_CLICK:
+	CALL	CUR_CELL		; R0=cx, R1=cy (for struct / ground orders)
+	MOV	R0,ATK_CX
+	MOV	R1,ATK_CY
+	MOV	MIS_HEADER+10.,R5
+	MOV	POOL_BASE,R0
+	MOV	#U_CAP,R2
+1$:	MOV	O_FLAGS(R0),R1
+	BIC	#177766,R1
+	DEC	R1
+	BNE	2$
+	CMPB	O_TYPE(R0),#1
+	BLE	2$
+	CMPB	O_TYPE(R0),#18.		; skip projectiles (18..24) & Sandworm (25)
+	BGE	2$
+	MOVB	O_HOUSE(R0),R1
+	CMP	R1,R5
+	BNE	2$
+	CALL	CUR_HIT_U
+	BEQ	2$
+	MOV	#U_CAP,R1
+	SUB	R2,R1
+	CMP	R1,SELECTED
+	BNE	11$
+	CMPB	O_TYPE(R0),#MCV_TYPE
+	BNE	15$			; re-click selected non-MCV: deselect cleanly
+	JMP	MCV_DEPLOY
+11$:	TST	SELECTED
+	BMI	10$
+	; A on another friendly unit while selected -> attach to caravan (no C needed!)
+	MOV	R0,R3			; R3 = leader ptr
+	MOV	R1,R2
+	INC	R2			; R2 = leader slot + 1
+	MOV	SELECTED,R0
+	INC	R0
+	; Walk leader's U_TARGMOV chain up to U_CAP hops to break any 2+ convoy cycle
+	MOV	R3,R4
+	MOV	#U_CAP,R5
+120$:	MOV	U_TARGMOV(R4),R1
+	BEQ	12$
+	CMP	R1,R0
+	BNE	121$
+	CLR	U_TARGMOV(R4)
+	BR	12$
+121$:	MOV	R0,-(SP)
+	MOV	R1,R0
+	CALL	UNIT_AT1		; preserves R2,R3,R5
+	MOV	R0,R4
+	MOV	(SP)+,R0
+	SOB	R5,120$
+12$:	CALL	UNIT_AT1		; R0 = selected (follower) ptr (preserves R2)
+	MOV	R0,R1
+	MOV	R2,U_TARGMOV(R1)
+	CLR	U_TARGATK(R1)
+	MOVB	#ACT_GUARD,U_ACTION(R1)
+	JMP	ORD_CLR_END
+15$:	JMP	DESEL_CLK
+10$:	MOV	R1,SELECTED
+	JMP	SFX_SEL
+2$:	ADD	#U_STRIDE,R0
+	DEC	R2
+	BNE	1$
+	MOV	SELECTED,R0
+	BPL	20$
+	RETURN
+20$:	CALL	UNIT_AT
+	MOV	R0,ATK_SEL
+	MOV	POOL_BASE,R0
+	MOV	#U_CAP,R5
+3$:	MOV	O_FLAGS(R0),R1
+	BIC	#177766,R1
+	DEC	R1
+	BNE	4$
+	MOVB	O_TYPE(R0),R1
+	BEQ	4$			; skip Carryall (0)
+	CMP	R1,#18.
+	BLT	30$
+	CMP	R1,#25.			; skip projectiles (18..24); keep Sandworm (25)
+	BNE	4$
+30$:	CALL	CUR_HIT_U
+	BEQ	4$
+	CMPB	O_TYPE(R0),#1
+	BNE	31$
+	MOV	ATK_SEL,R1
+	CALL	IS_ANTIAIR
+	BNE	4$
+31$:	CALL	OBJ_IS_PL
+	BEQ	4$
+	CALL	FOG_TEST_OBJ		; enemy unit must be unveiled (preserves R0,R5)
+	BEQ	4$
+	MOV	#U_CAP+1,R0
+	SUB	R5,R0
+	BR	ATK_SET
+4$:	ADD	#U_STRIDE,R0
+	SOB	R5,3$
+	MOV	ATK_CX,R0
+	MOV	ATK_CY,R1
+	CALL	FOG_TEST
+	BNE	45$
+	JMP	GIVE_ORDER
+45$:	MOV	ATK_CX,R4
+	MOV	ATK_CY,R5
+	CALL	STRUCT_AT_SQ		; R0 = struct or 0, R2 = slot
+	TST	R0
+	BEQ	6$
+	CALL	OBJ_OWN_PL
+	BNE	55$
+	MOV	ATK_SEL,R1
+	CMPB	O_TYPE(R0),#REF_TYPE
+	BNE	52$
+	CMPB	O_TYPE(R1),#HARV_TYPE
+	BNE	6$
+	BR	54$
+52$:	CMPB	O_TYPE(R0),#REPAIR_TYPE
+	BNE	6$
+	MOV	R0,-(SP)
+	MOV	R1,R0
+	CALL	MOV_OF_U
+	MOV	(SP)+,R0
+	MOV	ATK_SEL,R1		; MOV_OF_U clobbers R1
+	MOVB	(R3),R4
+	BEQ	6$
+	CMP	R4,#3.
+	BGT	6$
+	CMP	O_HP(R1),4(R3)
+	BGE	6$
+54$:	MOV	#-1,SELECTED
+	JSR	R5,SFX_I		; preserve R0/R1 for HARV_ORDER_REF!
+	.WORD	SFX_CLICK
+	JMP	HARV_ORDER_REF
+55$:	CALL	STRUCT_REF		; R4 = 100000 | (slot + 1)
+	MOV	R4,R0
+	BR	ATK_SET
+6$:	; B3-2/5 S4/S8: clicking a Wall (land 11) or Spice Bloom (land 14) targets it!
+	MOV	ATK_CY,R1
+	ASH	#6,R1
+	ADD	ATK_CX,R1
+	MOV	R1,R0
+	CALL	LAND_AT_SQ
+	CMP	R1,#11.
+	BEQ	65$
+	CMP	R1,#14.
+	BNE	AS_GO
+65$:	BIS	#140000,R0
+	BR	ATK_SET
+AS_GO:	JMP	GIVE_ORDER
+ATK_SET:
+	MOV	ATK_SEL,R1
+	MOVB	O_TYPE(R1),R2
+	CMPB	R2,#HARV_TYPE
+	BEQ	AS_NO
+	CMPB	R2,#MCV_TYPE
+	BNE	AS_1
+AS_NO:	BIT	#40000,R0		; map-square target (Wall 11 / Bloom 14)?
+	BNE	AS_GO			; Harvester/MCV moves onto Bloom or beside Wall!
+	TST	R0
+	BLE	AS_STP
+	CALL	UNIT_AT1
+	CALL	MOV_OF_U
+	TSTB	(R3)
+	BNE	AS_STP
+	JMP	GIVE_ORDER		; crush move on enemy infantry
+AS_STP:	MOV	ATK_SEL,R1
+	CLR	U_TARGATK(R1)
+	CLR	U_TARGMOV(R1)
+	MOVB	#ACT_STOP,U_ACTION(R1)
+	BR	ORD_CLR_END
+AS_1:	MOV	R0,U_TARGATK(R1)
+	CLR	U_TARGMOV(R1)
+	CLRB	U_ACTION(R1)		; ACT_ATTACK (0)
+ORD_CLR_END:
+	CLR	U_REFINE(R1)
+	CLR	U_DELAY(R1)
+	CLR	U_ROUTEI(R1)		; drop old move route immediately
+	TSTB	U_SPEED(R1)
+	BNE	DESEL_CLK
+	CLRB	U_TSPD(R1)
+DESEL_CLK:
+	MOV	#-1,SELECTED
+	JMP	SFX_CLK
+
+; CAM_CENTER - centre the camera on the cursor, clamped to the map.
+CAM_CENTER:	MOV	CUR_X,R0
+		SUB	#160.,R0
+		MOV	R0,CAM_X
+		MOV	CUR_Y,R0
+		SUB	#<VIEW_PH/2>,R0
+		MOV	R0,CAM_Y
+		JMP	CAM_CLAMP
+
+FRAME_CNT:	.WORD	0
+DEMO_PAUSE:	.WORD	0
+; (ATK_SEL / ATK_CX / ATK_CY alias SPR_MSCRATCH+0..4 in render.mac)
+

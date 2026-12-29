@@ -1,0 +1,1783 @@
+; =========================================================================
+; frontend.mac - M4 Front End overlay (Title, House Select, Mentat Briefing,
+; Campaign Map, Options, Password Entry).
+;
+; Assembled at .=FE_BASE (= TILES_RLE, 8104 B arena) in pass 2 of
+; build_dune.py, packed into DUNE.DAT at FE_DAT_BLK, and streamed into
+; TILES_RLE before battle starts (and whenever returning from battle).
+; Entering battle streams tiles.bin back over TILES_RLE - zero permanent
+; CPU RAM cost during gameplay!
+;
+; Controls (consistent with S10 / battle slice):
+;   Arrows : move pointer / select house / navigate keyboard
+;   A (SPACE, KEY_FIRE) or ENTER : confirm / toggle / pick letter
+;   B (ФИКС, KEY_AP2)            : back / delete letter
+;   STOP (KEY_STOP)             : exit cleanly to RT-11
+; =========================================================================
+
+		.ASECT
+		.=FE_BASE
+
+; FE_ENTRY - always at offset 0 of the overlay (MAIN_START calls TILES_RLE).
+; Runs the front-end state machine until the player launches a mission
+; (returns to caller with FE_HOUSE / FE_MISSION / FE_CHEAT_CR set).
+FE_ENTRY:
+	CLR	FE_SEL
+	CLR	FE_PW_OK
+	CLR	FE_ADV
+	CLR	FE_CONF
+	MOV	#-1,FE_BR_SLOT		; invalidate briefing buffer cache on FE entry
+	TST	FE_NEXT			; returning from Victory -> Briefing!
+	BEQ	1$
+	CLR	FE_NEXT
+	MOV	#2,FE_STATE
+	BR	FE_DISP
+1$:	CLR	FE_STATE		; 0 = Title
+	TST	FE_MISSION
+	BNE	FE_DISP
+	MOV	#1,FE_MISSION
+	MOV	#1,FE_HOUSE		; default: Atreides
+
+FE_DISP:
+	MOV	FE_STATE,R0
+	CMP	R0,#5.
+	BHI	FE_LAUNCH
+	MOV	R0,-(SP)
+	MOV	R0,R1
+	CLR	R0			; SONG_TITLE = 0 (Title/House/Opt/PW)
+	CMP	R1,#2.
+	BEQ	1$
+	CMP	R1,#3.
+	BNE	2$
+1$:	MOV	#SONG_BRIEF,R0		; SONG_BRIEF = 1 (Briefing/Campaign)
+2$:	TST	AY_FOUND		; no AY -> SONG_PRELOAD won't touch P0_STAGE
+	BEQ	3$
+	CMP	R0,CUR_SONG		; SONG_PRELOAD streams through P0_STAGE+0..1535
+	BEQ	3$
+	MOV	#-1,FE_BR_SLOT		; invalidate briefing cache if song streams
+3$:	CALL	SONG_PRELOAD		; mute + stream song before FE_LOAD_BRIEF/draw
+	MOV	(SP)+,R0
+	ASL	R0
+	MOV	FE_JTAB(R0),PC
+
+FE_JTAB:
+	.WORD	FE_TITLE		; 0 Title
+	.WORD	FE_HOUSE_SCR		; 1 House Select
+	.WORD	FE_BRIEF_SCR		; 2 Mentat Briefing
+	.WORD	FE_CAMPAIGN		; 3 Campaign Map
+	.WORD	FE_OPTIONS		; 4 Options
+	.WORD	FE_PASSWORD		; 5 Password Entry
+
+FE_LAUNCH:
+	MOV	#PALWORD1,COLORWORD1	; ov_mis.mac calls CLS_320 + SET_COLORS (no Ordos colour flash!)
+	CALL	MUSIC_PAUSE		; mute AY1+AY2 before returning to battle/tut load
+	CLR	R0
+	CMP	FE_STATE,#7.		; 7 = Tutorial overlay requested?
+	BNE	1$
+	INC	R0			; R0 = 1 -> main.mac runs ov_tut.bin
+1$:	RETURN
+
+; ---- shared screen / frame / input helpers ------------------------------
+
+; FE_SCR_INIT - clear all 3 planes, set standard palette, reset scroll (0,0).
+; FE_SCR_INIT_PAL - same keeping caller's COLORWORD1 (avoids double SET_COLORS).
+FE_SCR_INIT:
+	MOV	#PALWORD1,COLORWORD1
+FE_SCR_INIT_PAL:
+	CALL	CLS_320
+	CALL	SET_COLORS
+	CLR	R0
+	CLR	R1
+	CALL	SCROLL_SET
+	CALL	PP_WAIT
+	CALL	TB_K1_SYNC		; let PP_V100 apply scroll=0 before .READW/draw
+	CALL	TEXT_ON_MAP
+	CLR	PP_KEYS_EDGE		; discard stale keypresses from prior screen load
+	RETURN
+
+; FE_WAIT_KEY - wait one VSYNC and return newly pressed keys (KEY_EDGE) in R0.
+; Starts or resumes the active screen song seamlessly without restarting Bar 0.
+; Exits to RT-11 immediately if STOP is pressed (live OR latched edge!).
+FE_WAIT_KEY:
+	CALL	MUSIC_RESUME
+	CALL	VSYNC
+	CALL	KEY_READ
+	BIT	#KEY_STOP,R0
+	BNE	0$
+	CALL	KEY_EDGE
+	TST	R0
+	BEQ	9$
+	BIT	#KEY_STOP,R0
+	BEQ	1$
+0$:	JMP	RT_EXIT
+1$:	MOV	R0,-(SP)
+	CMP	FE_STATE,#4.		; Options SOUNDS toggle plays SFX AFTER flipping FE_OPT_SND!
+	BNE	15$
+	CMP	FE_SEL,#1
+	BNE	15$
+	BIT	#<KEY_FIRE+KEY_ENTER+KEY_LEFT+KEY_RIGHT>,R0
+	BNE	35$
+15$:	BIT	#<KEY_FIRE!KEY_ENTER>,R0
+	BEQ	2$
+	MOV	#SFX_SELECT,R0
+	BR	3$
+2$:	CLR	R0			; SFX_CLICK (0)
+3$:	CALL	SFX_PLAY
+35$:	MOV	(SP)+,R0
+9$:	RETURN
+
+; FE_PRT - inline string printer: JSR R5,FE_PRT / .BYTE col,y / .WORD str,clr
+FE_PRT:
+	CLR	R0
+	BISB	(R5)+,R0
+	CLR	R1
+	BISB	(R5)+,R1
+	MOV	(R5)+,R3
+	MOV	(R5)+,R4
+	MOV	R5,-(SP)
+	CALL	FE_ADDR
+	CALL	TEXT_AT
+	MOV	R5,2(SP)		; return TEXT_AT end VRAM addr in caller's R5!
+	MOV	(SP)+,R5
+	RTS	R5
+
+; FE_FRM_I - inline frame helper: JSR R5,FE_FRM_I / .BYTE x,y,w,h
+FE_FRM_I:
+	CLR	R0
+	BISB	(R5)+,R0
+	CLR	R1
+	BISB	(R5)+,R1
+	CLR	R2
+	BISB	(R5)+,R2
+	CLR	R3
+	BISB	(R5)+,R3
+	MOV	R5,-(SP)
+	CALL	FE_FRAME
+	MOV	(SP)+,R5
+	RTS	R5
+
+; FE_ADDR - R0 = col (0..39), R1 = y (0..223) -> R5 = PF_BASE + y*PF_STRIDE + col.
+FE_ADDR:
+	MOV	R1,R5
+	MUL	#PF_STRIDE,R5
+	ADD	#PF_BASE,R5
+	ADD	R0,R5
+	RETURN
+
+; FE_BAR_HINT - draw NUL-term string R3 centered-ish on status bar row 12.
+FE_BAR_HINT:
+	MOV	R3,-(SP)
+	CALL	TEXT_ON_BAR
+	MOV	#<BAR_BASE+<12.*BAR_STRIDE>+2>,R5
+	MOV	#36.,R1
+	MOV	#8.,R2
+	CALL	TEXT_ERASE
+	MOV	(SP)+,R3
+	MOV	#<BAR_BASE+<12.*BAR_STRIDE>+2>,R5
+	MOV	#TXT_SAND,R4
+	CALL	TEXT_AT
+	JMP	TEXT_ON_MAP
+
+; FE_HLINE - draw 1-px horizontal line across R2 cols from (R0=col, R1=y)
+; in word pattern R4 (377 = yellow, 177400 = red, 177777 = white).
+FE_HLINE:
+	CALL	FE_ADDR			; R5 = addr
+	MOV	#176640,R3
+	MOV	R5,@R3
+1$:	MOV	R4,@#176642
+	INC	@R3
+	SOB	R2,1$
+	RETURN
+
+; FE_FRAME - draw a 1-px yellow box at col R0, y R1, width R2 cols, height R3 lines.
+; Draws vertical edges first, then horizontal edges so all 4 corners connect cleanly.
+FE_FRAME:
+	MOV	R0,FF_X
+	MOV	R1,FF_Y
+	MOV	R2,FF_W
+	MOV	R3,FF_H
+	CALL	FE_ADDR			; left col top
+	MOV	FF_H,R2
+	MOV	#176640,R3
+1$:	MOV	R5,@R3
+	MOV	#1,@#176642		; bit 0 plane 1 = yellow
+	MOV	R5,R4
+	ADD	FF_W,R4
+	DEC	R4
+	MOV	R4,@R3
+	MOV	#200,@#176642		; bit 7 plane 1 = yellow
+	ADD	#PF_STRIDE,R5
+	SOB	R2,1$
+	MOV	FF_X,R0
+	MOV	FF_Y,R1
+	MOV	FF_W,R2
+	MOV	#377,R4			; yellow
+	CALL	FE_HLINE		; top edge
+	MOV	FF_X,R0
+	MOV	FF_Y,R1
+	ADD	FF_H,R1
+	DEC	R1
+	MOV	FF_W,R2
+	MOV	#377,R4
+	BR	FE_HLINE		; bottom edge
+
+; FE_BLIT_RLE - R0 = col, R1 = y, R2 = word-RLE stream ([cols, rows, ...]).
+; Reads words byte-by-byte so odd stream offsets never bus-error on real VM2.
+FE_BLIT_RLE:
+	CALL	FE_ADDR			; R5 = row start
+	CLR	R3
+	BISB	(R2)+,R3
+	MOV	R3,FB_W
+	INC	R2			; skip rows byte
+	MOV	R5,FB_ROW
+	MOV	R5,@#176640		; latch once per row, INC per word!
+	CLR	FB_CX
+FB_LP:	MOVB	(R2)+,R0
+	BEQ	FB_END
+	BMI	FB_LIT
+	CALL	FB_RDW
+FB_RL:	CALL	FB_PUT
+	SOB	R0,FB_RL
+	BR	FB_LP
+FB_LIT:	NEG	R0
+FB_LL:	CALL	FB_RDW
+	CALL	FB_PUT
+	SOB	R0,FB_LL
+	BR	FB_LP
+FB_END:	RETURN
+FB_RDW:	CLR	R1
+	BISB	(R2)+,R1
+	MOVB	(R2)+,R3
+	SWAB	R3
+	CLRB	R3
+	BIS	R3,R1
+	RETURN
+FB_PUT:	MOV	R1,@#176642
+	INC	@#176640
+	INC	FB_CX
+	CMP	FB_CX,FB_W
+	BLT	1$
+	CLR	FB_CX
+	ADD	#PF_STRIDE,FB_ROW
+	MOV	FB_ROW,@#176640
+1$:	RETURN
+
+; FE_TEXT_ML - R0 = col, R1 = y, R3 = NUL-separated lines ("" ends), R4 = colour.
+FE_TEXT_ML:
+	MOV	R0,FM_C0
+	MOV	R1,FM_Y
+	MOV	R4,FM_CLR
+	CALL	TEXT_ON_MAP
+FM_LN:	TSTB	(R3)
+	BEQ	FM_END
+	MOV	FM_C0,R0
+	MOV	FM_Y,R1
+	CALL	FE_ADDR			; R5 = line start (preserves R3)
+	MOV	FM_CLR,R4
+	CALL	TEXT_AT			; draws whole line & advances R3 past NUL!
+	ADD	FM_DY,FM_Y
+	BR	FM_LN
+FM_END:	RETURN
+
+; FE_DRAW_STARS - sprinkle static white star pixels across upper title space.
+FE_DRAW_STARS:
+	MOV	#STARS_XY,R2
+1$:	MOV	(R2)+,R0		; col (-1 ends)
+	BMI	2$
+	MOV	(R2)+,R1		; y
+	CALL	FE_ADDR
+	MOV	R5,@#176640
+	MOV	#401,@#176642		; single white pixel at bit 0
+	BR	1$
+2$:	RETURN
+
+; =========================================================================
+; 0. TITLE SCREEN (S10 menu_title)
+; =========================================================================
+FE_TITLE:
+	CALL	FE_SCR_INIT
+	CALL	FE_DRAW_STARS
+	; Real cartridge Dune II logo (224x32 = 28 cols, centered at col 6, y=10)
+	MOV	#6.,R0
+	MOV	#10.,R1
+	MOV	#FE_LOGO_RLE,R2
+	CALL	FE_BLIT_RLE
+	; Subtitle "THE BATTLE FOR ARRAKIS" (22 chars, col 9, y=52)
+	JSR	R5,FE_PRT
+	.BYTE	9.,52.
+	.WORD	T_SUBTITLE,TXT_SAND
+	; Real cartridge Arrakis planet (88x68 = 11 cols, centered at col 14, y=70)
+	MOV	#14.,R0
+	MOV	#70.,R1
+	MOV	#FE_PLANET_RLE,R2
+	CALL	FE_BLIT_RLE
+	; Menu frame (cols 10..29, y=148..217, 4 items inside 224-line playfield)
+	JSR	R5,FE_FRM_I
+	.BYTE	10.,148.,20.,70.
+	; Version string at bottom-right of 64-line status bar (baked from VERSION)
+	CALL	TEXT_ON_BAR
+	MOV	#<BAR_BASE+<44.*BAR_STRIDE>>,R5
+	ADD	#FE_VER_COL,R5
+	MOV	#FE_VER_STR,R3
+	MOV	#TXT_SAND,R4
+	CALL	TEXT_AT
+	MOV	#T_BAR_MAIN,R3
+	CALL	FE_BAR_HINT
+	CALL	FT_DRAW_MENU
+FT_LP:	CALL	FE_WAIT_KEY
+	TST	R0
+	BEQ	FT_LP
+	BIT	#KEY_UP,R0
+	BEQ	1$
+	TST	FE_SEL
+	BEQ	FT_LP
+	DEC	FE_SEL
+	CALL	FT_DRAW_MENU
+	BR	FT_LP
+1$:	BIT	#KEY_DOWN,R0
+	BEQ	2$
+	CMP	FE_SEL,#3
+	BGE	FT_LP
+	INC	FE_SEL
+	CALL	FT_DRAW_MENU
+	BR	FT_LP
+2$:	BIT	#<KEY_FIRE+KEY_ENTER>,R0
+	BEQ	FT_LP
+	MOV	FE_SEL,R1
+	BNE	3$
+	MOV	#1,FE_STATE		; START GAME -> House Select
+	CLR	FE_SEL			; default cursor: Atreides (slot 0)
+	CLR	FE_CONF
+	JMP	FE_DISP
+3$:	CMP	R1,#1
+	BNE	4$
+	MOV	#5.,FE_STATE		; PASSWORD -> Password Entry
+	CLR	FE_SEL
+	CLR	FE_PW_OK
+	JMP	FE_DISP
+4$:	CMP	R1,#2
+	BNE	5$
+	MOV	#4.,FE_STATE		; OPTIONS -> Options Screen
+	CLR	FE_SEL
+	JMP	FE_DISP
+5$:	MOV	#7.,FE_STATE		; TUTORIAL -> return R0=1 to run ov_tut.bin
+	JMP	FE_DISP
+
+FT_DRAW_MENU:
+	CLR	FM_I
+	MOV	#157.,FM_SY
+1$:	MOV	#12.,R0
+	MOV	FM_SY,R1
+	CALL	FE_ADDR
+	MOV	R5,FM_ROW
+	MOV	#TXT_SAND,R4
+	MOVB	#40,FM_B		; ' '
+	CMP	FM_I,FE_SEL
+	BNE	2$
+	MOV	#TXT_WHITE,R4
+	MOVB	#76,FM_B		; '>'
+2$:	MOV	R4,-(SP)
+	MOV	#FM_B,R3
+	CALL	TEXT_AT
+	MOV	(SP)+,R4
+	MOV	FM_ROW,R5
+	ADD	#2,R5
+	MOV	FM_I,R1
+	ASL	R1
+	MOV	FT_ITEMS(R1),R3
+	CALL	TEXT_AT
+	ADD	#14.,FM_SY
+	INC	FM_I
+	CMP	FM_I,#4.
+	BLT	1$
+	RETURN
+FT_ITEMS:
+	.WORD	T_START,T_PASSWD,T_OPTS,T_TUTOR
+
+; =========================================================================
+; 1. HOUSE SELECT SCREEN (S10 menu_choose_house + mentat_house_confirm)
+; =========================================================================
+FE_HOUSE_SCR:
+	CALL	FE_SCR_INIT
+	JSR	R5,FE_PRT
+	.BYTE	11.,12.
+	.WORD	T_SELHOUSE,TXT_WHITE
+	; Three house crest boxes across y=32..80 (cols 2..12, 14..24, 26..36)
+	JSR	R5,FE_FRM_I
+	.BYTE	2.,32.,11.,44.
+	JSR	R5,FE_FRM_I
+	.BYTE	14.,32.,11.,44.
+	JSR	R5,FE_FRM_I
+	.BYTE	26.,32.,11.,44.
+	; Description text box (cols 2..37, y=92..220)
+	JSR	R5,FE_FRM_I
+	.BYTE	2.,92.,36.,128.
+	MOV	#T_BAR_HOUSE,R3
+	CALL	FE_BAR_HINT
+	CALL	FH_DRAW
+FH_LP:	CALL	FE_WAIT_KEY
+	TST	R0
+	BEQ	FH_LP
+	BIT	#KEY_AP2,R0		; B: back (cancel confirm or return Title)
+	BEQ	1$
+	TST	FE_CONF
+	BEQ	11$
+	CLR	FE_CONF
+	CALL	FH_DRAW
+	BR	FH_LP
+11$:	CLR	FE_STATE
+	CLR	FE_SEL
+	JMP	FE_DISP
+1$:	BIT	#KEY_LEFT,R0
+	BEQ	2$
+	TST	FE_CONF
+	BNE	FH_LP
+	TST	FE_SEL
+	BEQ	FH_LP
+	DEC	FE_SEL
+	CALL	FH_DRAW
+	BR	FH_LP
+2$:	BIT	#KEY_RIGHT,R0
+	BEQ	3$
+	TST	FE_CONF
+	BNE	FH_LP
+	CMP	FE_SEL,#2
+	BGE	FH_LP
+	INC	FE_SEL
+	CALL	FH_DRAW
+	BR	FH_LP
+3$:	BIT	#<KEY_FIRE+KEY_ENTER>,R0
+	BEQ	FH_LP
+	TST	FE_CONF
+	BNE	4$
+	MOV	#1,FE_CONF		; ask confirmation first (S10)
+	CALL	FH_DRAW
+	BR	FH_LP
+4$:	MOV	FE_SEL,R1		; map slot 0=Atreides(1), 1=Ordos(2), 2=Hark(0)
+	MOVB	FH_IDMAP(R1),R1
+	BIC	#177400,R1
+	MOV	R1,FE_HOUSE
+	MOV	#1,FE_MISSION
+	MOV	#2,FE_STATE		; -> Mentat Briefing
+	CLR	FE_SEL
+	CLR	FE_ADV
+	JMP	FE_DISP
+
+FH_DRAW:
+	; Draw the 3 house cards (0=Atreides, 1=Ordos, 2=Harkonnen)
+	CLR	FM_I
+1$:	MOV	FM_I,R1
+	ASL	R1
+	MOV	FH_COLS(R1),R0
+	MOV	#44.,R1
+	CALL	FE_ADDR
+	MOV	FM_I,R1
+	ASL	R1
+	MOV	FH_NAMES(R1),R3
+	MOV	FH_CLRS(R1),R4
+	CMP	FM_I,FE_SEL
+	BNE	2$
+	MOV	#TXT_WHITE,R4
+2$:	CALL	TEXT_AT
+	; Marker row inside each card (y=60)
+	MOV	FM_I,R1
+	ASL	R1
+	MOV	FH_COLS(R1),R0
+	MOV	#60.,R1
+	CALL	FE_ADDR
+	MOV	#T_HBLANK,R3
+	CMP	FM_I,FE_SEL
+	BNE	3$
+	MOV	#T_HPICK,R3
+3$:	MOV	#TXT_WHITE,R4
+	CALL	TEXT_AT
+	INC	FM_I
+	CMP	FM_I,#3.
+	BLT	1$
+	; Erase interior of description box & print real cartridge house intro
+	MOV	#3.,R0
+	MOV	#98.,R1
+	CALL	FE_ADDR
+	MOV	#34.,R1
+	MOV	#116.,R2
+	CALL	TEXT_ERASE
+	MOV	FE_SEL,R1
+	MOVB	FH_IDMAP(R1),R1
+	BIC	#177400,R1
+	ASL	R1
+	MOV	FE_TXT_TAB(R1),R3
+	ADD	#FE_TXT_BLOB,R3
+	MOV	#3.,R0
+	MOV	#102.,R1
+	MOV	#10.,FM_DY
+	MOV	#TXT_SAND,R4
+	CALL	FE_TEXT_ML
+	TST	FE_CONF
+	BEQ	9$
+	JSR	R5,FE_PRT
+	.BYTE	8.,200.
+	.WORD	T_CONFIRM,TXT_WHITE
+9$:	RETURN
+FH_COLS:	.WORD	3.,16.,27.
+FH_NAMES:	.WORD	T_H_ATR,T_H_ORD,T_H_HAR
+FH_CLRS:	.WORD	TXT_SAND,TXT_SAND,TXT_RED
+FH_IDMAP:	.BYTE	1,2,0
+		.EVEN
+
+; FE_LOAD_BRIEF - stream 1-block (512 B) briefing record for (FE_HOUSE, FE_MISSION)
+; from DUNE.DAT at BRIEF_DAT_BLK + FE_HOUSE*9 + (FE_MISSION-1) into FE_BRIEF_BUF,
+; and copy the 12-byte next-mission password into resident NEXT_PW.
+FE_LOAD_BRIEF:
+	CALL	MUSIC_PAUSE		; mute AY1+AY2 before floppy .READW
+	MOV	FE_HOUSE,R1
+	MUL	#9.,R1			; odd dest: low product in R1
+	ADD	FE_MISSION,R1
+	DEC	R1			; 0..26
+	CMP	R1,FE_BR_SLOT		; already cached in FE_BRIEF_BUF?
+	BEQ	2$
+	MOV	R1,FE_BR_SLOT
+	ADD	#BRIEF_DAT_BLK,R1
+	MOV	R1,R2			; block number
+	MOV	#256.,R1		; 512 bytes = 256 words
+	MOV	#FE_BRIEF_BUF,R3
+	CALL	RT_READ_TO
+	CALL	TB_K1_SYNC
+	MOV	#FE_BRIEF_BUF+8.,R0
+	MOV	#NEXT_PW,R1
+	MOV	#6.,R2
+1$:	MOV	(R0)+,(R1)+
+	SOB	R2,1$
+2$:	RETURN
+
+; =========================================================================
+; 2. MENTAT BRIEFING & ADVICE SCREEN (with 8-colour House Mentat Portrait!)
+; =========================================================================
+FE_BRIEF_SCR:
+	CALL	FE_LOAD_BRIEF
+	CALL	FE_SCR_INIT
+	; Header: "MENTAT <NAME> - <HOUSE>" + "MISSION N"
+	MOV	#2.,R0
+	MOV	#2.,R1
+	CALL	FE_ADDR
+	MOV	FE_HOUSE,R1
+	ASL	R1
+	MOV	FB_HDRS(R1),R3
+	MOV	#TXT_WHITE,R4
+	CALL	TEXT_AT
+	JSR	R5,FE_PRT
+	.BYTE	29.,2.
+	.WORD	T_MISLBL,TXT_SAND
+	MOV	FE_MISSION,R0
+	CALL	NUM_STR
+	MOV	#TXT_WHITE,R4
+	CALL	TEXT_AT
+	; Upper briefing/advice text box (cols 1..38, y=12..93 -> 36 cols x 8 lines)
+	JSR	R5,FE_FRM_I
+	.BYTE	1.,12.,38.,82.
+	; Left portrait frame (cols 1..18, y=98..221) + 8-colour Mentat portrait (128x120)
+	JSR	R5,FE_FRM_I
+	.BYTE	1.,98.,18.,124.
+	MOV	FE_HOUSE,R1
+	ASL	R1
+	MOV	FB_MENT_BLK(R1),R0
+	MOV	FB_MENT_BLKS(R1),R1
+	CALL	FE_BLIT_IMG3
+	CLR	PP_KEYS_EDGE		; drain keys pressed during Mentat load
+	; Right buttons panel: PROCEED (y=134..160) & ADVICE (y=174..200)
+	JSR	R5,FE_FRM_I
+	.BYTE	21.,134.,16.,26.
+	JSR	R5,FE_FRM_I
+	.BYTE	21.,174.,16.,26.
+	MOV	#T_BAR_BRIEF,R3
+	CALL	FE_BAR_HINT
+	CALL	FB_DRAW
+FB_MAIN:
+	CALL	FE_WAIT_KEY
+	TST	R0
+	BEQ	FB_MAIN
+	BIT	#KEY_AP2,R0
+	BEQ	1$
+	CLR	FE_SEL
+	CMP	FE_MISSION,#1
+	BLE	12$
+	CLR	FE_STATE		; M2-M9 (victory/password): B -> Title (preserves mission!)
+	JMP	FE_DISP
+12$:	MOV	#1,FE_STATE		; M1: back to House Select
+	CLR	FE_CONF
+	MOV	FE_HOUSE,R1		; map FE_HOUSE (1=Atr,2=Ord,0=Hark) -> FE_SEL (0..2)
+	DEC	R1
+	BPL	15$
+	MOV	#2,R1
+15$:	MOV	R1,FE_SEL
+	JMP	FE_DISP
+1$:	BIT	#<KEY_LEFT+KEY_RIGHT+KEY_UP+KEY_DOWN>,R0
+	BEQ	2$
+	MOV	#1,R1
+	SUB	FE_SEL,R1
+	MOV	R1,FE_SEL		; toggle 0 <-> 1
+	CALL	FB_DRAW_BTN
+	BR	FB_MAIN
+2$:	BIT	#<KEY_FIRE+KEY_ENTER>,R0
+	BEQ	FB_MAIN
+	TST	FE_SEL
+	BNE	3$
+	MOV	#3.,FE_STATE		; PROCEED -> Campaign Map
+	CLR	FE_SEL
+	JMP	FE_DISP
+3$:	MOV	#1,R1
+	SUB	FE_ADV,R1		; ADVICE -> toggle brief / advice text
+	MOV	R1,FE_ADV
+	CALL	FB_DRAW
+	BR	FB_MAIN
+
+FB_DRAW:
+	; Erase interior of top text box only (Mentat portrait stays rock-solid!)
+	MOV	#2.,R0
+	MOV	#15.,R1
+	CALL	FE_ADDR
+	MOV	#36.,R1
+	MOV	#76.,R2
+	CALL	TEXT_ERASE
+	; Streamed briefing slot: +0 = brief offset, +2 = advice offset
+	MOV	FE_BRIEF_BUF,R3
+	TST	FE_ADV
+	BEQ	1$
+	MOV	FE_BRIEF_BUF+2,R3
+1$:	ADD	#FE_BRIEF_BUF,R3
+	MOV	#2.,R0
+	MOV	#16.,R1
+	MOV	#9.,FM_DY
+	MOV	#TXT_SAND,R4
+	TST	FE_ADV
+	BEQ	2$
+	MOV	#TXT_WHITE,R4
+2$:	CALL	FE_TEXT_ML
+	; Mode badge above PROCEED/ADVICE buttons
+	MOV	#22.,R0
+	MOV	#110.,R1
+	CALL	FE_ADDR
+	MOV	#T_MODE_BR,R3
+	MOV	#TXT_SAND,R4
+	TST	FE_ADV
+	BEQ	25$
+	MOV	#T_MODE_AD,R3
+	MOV	#TXT_WHITE,R4
+25$:	CALL	TEXT_AT
+FB_DRAW_BTN:
+	MOV	#143.,R1
+	MOV	#T_PROCEED,R3
+	CLR	R2
+	CALL	1$
+	MOV	#183.,R1
+	MOV	#T_ADVICE,R3
+	MOV	#1,R2
+1$:	MOV	#23.,R0
+	CALL	FE_ADDR
+	MOV	#TXT_SAND,R4
+	MOVB	#40,FM_B
+	CMP	FE_SEL,R2
+	BNE	2$
+	MOV	#TXT_WHITE,R4
+	MOVB	#76,FM_B		; '>'
+2$:	MOV	R3,-(SP)
+	MOV	R4,-(SP)
+	MOV	#FM_B,R3
+	CALL	TEXT_AT			; advances R5 by 1 col
+	INC	R5			; 1-col space between '>' and label
+	MOV	(SP)+,R4
+	MOV	(SP)+,R3
+	JMP	TEXT_AT
+FB_HDRS:	.WORD	T_MH_HAR,T_MH_ATR,T_MH_ORD
+FB_MENT_BLK:	.WORD	MENTAT0_BLK,MENTAT1_BLK,MENTAT2_BLK
+FB_MENT_BLKS:	.WORD	MENTAT0_BLKS,MENTAT1_BLKS,MENTAT2_BLKS
+
+; =========================================================================
+; 3. CAMPAIGN TERRITORY MAP / LAUNCH SCREEN (S10 campaign_attack)
+; =========================================================================
+CAMP_PAL1     = 117300			; idx1 = Bright Green (Ordos) in GRB
+CAMP_PAL1_RGB = 117240			; idx1 = Bright Green (Ordos) in RGB
+
+FE_CAMPAIGN:
+	CALL	FE_LOAD_BRIEF
+	; Set main screen slot 1 to Bright Green BEFORE FE_SCR_INIT_PAL (1 SET_COLORS!)
+	MOV	#CAMP_PAL1,R0
+	TST	FE_OPT_RGB
+	BEQ	10$
+	MOV	#CAMP_PAL1_RGB,R0
+10$:	MOV	R0,COLORWORD1
+	CALL	FE_SCR_INIT_PAL
+	; Header: "ARRAKIS - SECTOR N"
+	JSR	R5,FE_PRT
+	.BYTE	10.,2.
+	.WORD	T_ARRAKIS,TXT_WHITE
+	MOV	FE_MISSION,R0
+	CALL	NUM_STR
+	MOV	#TXT_SAND,R4
+	CALL	TEXT_AT
+	; Framed Arrakis continent map (cols 3..36, y=16..131 -> 256x108 inside)
+	JSR	R5,FE_FRM_I
+	.BYTE	3.,16.,34.,116.
+	CALL	FE_DRAW_CAMP_MAP
+	CLR	PP_KEYS_EDGE		; drain keys pressed during map load
+	; Colour legend row (y=137)
+	JSR	R5,FE_PRT
+	.BYTE	3.,137.
+	.WORD	T_CAMP_LEG,TXT_WHITE
+	; Framed mission objective panel (cols 2..37, y=150..217)
+	JSR	R5,FE_FRM_I
+	.BYTE	2.,150.,36.,68.
+	; Dynamic mission objective summary from streamed briefing slot
+	MOV	#4.,R0
+	MOV	#160.,R1
+	CALL	FE_ADDR
+	MOV	FE_BRIEF_BUF+4,R3
+	ADD	#FE_BRIEF_BUF,R3
+	MOV	#TXT_SAND,R4
+	CALL	TEXT_AT
+	MOV	#4.,R0
+	MOV	#176.,R1
+	CALL	FE_ADDR
+	MOV	FE_BRIEF_BUF+6,R3
+	ADD	#FE_BRIEF_BUF,R3
+	MOV	#TXT_WHITE,R4
+	CALL	TEXT_AT
+	JSR	R5,FE_PRT
+	.BYTE	4.,198.
+	.WORD	T_CAMP_GO,TXT_RED
+	MOV	#T_BAR_CAMP,R3
+	CALL	FE_BAR_HINT
+FC_LP:	CALL	FE_WAIT_KEY
+	TST	R0
+	BEQ	FC_LP
+	BIT	#KEY_AP2,R0
+	BEQ	1$
+	MOV	#2,FE_STATE		; back to Mentat Briefing
+	CLR	FE_SEL
+	JMP	FE_DISP
+1$:	BIT	#<KEY_FIRE+KEY_ENTER>,R0
+	BEQ	FC_LP
+	MOV	#6.,FE_STATE		; signal launch -> returns from FE_ENTRY
+	JMP	FE_DISP
+
+; ---- Streamed 8-colour 3-plane IMG3 blitter (DUNE.DAT block R0 -> PF_BASE)
+GB_BUF    = P0_STAGE+512.		; 1,024 B (2-blk) buffer (leaves FE_BRIEF_BUF+FE_DATA safe!)
+GB_BLKS   = 2.
+GB_BYTES  = 1024.
+GB_WORDS  = 512.
+
+FE_BLIT_IMG3:
+	MOV	R0,GB_BLK
+	MOV	R1,GB_REM
+	CALL	MUSIC_PAUSE		; mute once up front (no per-chunk audio burps!)
+	MOV	#GB_BUF+GB_BYTES,GB_PTR
+	CLR	GB_SYNC
+	CLR	I3_ROW			; guard GB_BYTE latch restore during header read
+	CALL	GB_BYTE
+	MOV	R0,I3_COL0
+	CALL	GB_BYTE
+	MOV	R0,I3_Y0
+	CALL	GB_BYTE
+	MOV	R0,I3_W
+	ASR	R0
+	MOV	R0,I3_W2
+	CALL	GB_BYTE			; skip h_rows
+	MOV	I3_COL0,R0
+	MOV	I3_Y0,R1
+	CALL	FE_ADDR
+	MOV	R5,I3_BASE
+	MOV	R5,I3_ROW
+	MOV	R5,@#176640		; latch once per row!
+	CLR	I3_CX
+	; Pass 1: Planes 1+2 word-RLE
+FI3_12:	CALL	GB_BYTE
+	TST	R0
+	BEQ	FI3_0S
+	BIT	#200,R0
+	BNE	FI3_12L
+	MOV	R0,I3_CNT
+	CALL	GB_WORD
+	MOV	R0,I3_VAL
+1$:	MOV	I3_VAL,R1
+	CALL	FI3_P12
+	DEC	I3_CNT
+	BNE	1$
+	BR	FI3_12
+FI3_12L:
+	MOV	#256.,I3_CNT
+	SUB	R0,I3_CNT
+2$:	CALL	GB_WORD
+	MOV	R0,R1
+	CALL	FI3_P12
+	DEC	I3_CNT
+	BNE	2$
+	BR	FI3_12
+FI3_P12:
+	MOV	R1,@#176642
+	INC	@#176640
+	INC	I3_CX
+	CMP	I3_CX,I3_W
+	BLT	1$
+	CLR	I3_CX
+	ADD	#PF_STRIDE,I3_ROW
+	MOV	I3_ROW,@#176640
+1$:	RETURN
+	; Pass 2: Plane 0 byte-RLE -> ping-pong P0_ROWBUF -> COMMAND_7
+FI3_0S:	MOV	I3_BASE,I3_ROW
+	MOV	#P0_ROWBUF,I3_BUF
+	MOV	#P0_ROWBUF,I3_BP
+	MOV	I3_W,I3_CX
+	MOV	I3_W2,TILESET_WORDS	; hoist invariant word count
+	CLR	I3_OR
+FI3_0:	CALL	GB_BYTE
+	TST	R0
+	BEQ	FI3_DN
+	BIT	#200,R0
+	BNE	FI3_0L
+	MOV	R0,I3_CNT
+	CALL	GB_BYTE
+	MOV	R0,I3_VAL
+1$:	MOV	I3_VAL,R1
+	CALL	FI3_P0
+	DEC	I3_CNT
+	BNE	1$
+	BR	FI3_0
+FI3_0L:	MOV	#256.,I3_CNT
+	SUB	R0,I3_CNT
+2$:	CALL	GB_BYTE
+	MOV	R0,R1
+	CALL	FI3_P0
+	DEC	I3_CNT
+	BNE	2$
+	BR	FI3_0
+FI3_P0:	MOVB	R1,@I3_BP
+	INC	I3_BP
+	BISB	R1,I3_OR
+	DEC	I3_CX
+	BNE	1$
+	TSTB	I3_OR			; skip all-zero P0 rows
+	BEQ	2$
+	CALL	GB_FLUSH_K1		; lazy TB_K1_SYNC once after .READW
+	CALL	PP_WAIT			; wait prev row's COMMAND_7 before swap
+	MOV	I3_BUF,R0
+	CLC
+	ROR	R0			; unsigned CPU word addr (safe >= 100000!)
+	MOV	R0,TILESET_SRC
+	MOV	I3_ROW,TILESET_DST
+	CALL	SEND_TILESET
+	MOV	#P0_ROWBUF2,R0
+	CMP	I3_BUF,#P0_ROWBUF
+	BEQ	4$
+	MOV	#P0_ROWBUF,R0
+4$:	MOV	R0,I3_BUF
+2$:	ADD	#PF_STRIDE,I3_ROW
+	MOV	I3_BUF,I3_BP
+	MOV	I3_W,I3_CX
+	CLR	I3_OR
+1$:	RETURN
+FI3_DN:	CALL	PP_WAIT
+	CALL	GB_FLUSH_K1
+	JMP	MUSIC_RESUME
+GB_FLUSH_K1:
+	TST	GB_SYNC
+	BEQ	1$
+	CALL	TB_K1_SYNC
+	CLR	GB_SYNC
+1$:	RETURN
+
+; ---- Buffered 2-block DUNE.DAT reader (GB_BLK, GB_REM, GB_PTR -> R0) ---
+GB_BYTE:
+	CMP	GB_PTR,#GB_BUF+GB_BYTES
+	BLO	1$
+	MOV	R1,-(SP)
+	MOV	R2,-(SP)
+	MOV	R3,-(SP)
+	MOV	#GB_BLKS,R1
+	CMP	R1,GB_REM
+	BLE	10$
+	MOV	GB_REM,R1		; clamp final chunk to remaining asset blocks!
+10$:	SUB	R1,GB_REM
+	MOV	R1,-(SP)		; blocks read (1..2)
+	SWAB	R1			; * 256 words/block
+	MOV	GB_BLK,R2
+	MOV	#GB_BUF,R3
+	CALL	RT_READ_TO
+	MOV	#1,GB_SYNC		; defer TB_K1_SYNC until Pass 2 P0 upload!
+	ADD	(SP)+,GB_BLK
+	MOV	#GB_BUF,GB_PTR
+	TST	I3_ROW			; restore VRAM latch for FI3_P12 if active
+	BEQ	11$
+	MOV	I3_ROW,R1
+	ADD	I3_CX,R1
+	MOV	R1,@#176640
+11$:	MOV	(SP)+,R3
+	MOV	(SP)+,R2
+	MOV	(SP)+,R1
+1$:	CLR	R0
+	BISB	@GB_PTR,R0
+	INC	GB_PTR
+	RETURN
+
+GB_WORD:
+	CALL	GB_BYTE
+	MOV	R0,-(SP)
+	CALL	GB_BYTE
+	SWAB	R0
+	BIS	(SP)+,R0
+	RETURN
+
+; ---- Arrakis 10-territory strategic map renderer (256x108 @ col 4, y=20)
+; Reads camp_map.bin:
+;   Blk 0: 27 x 14 B mission table (owners[10], tgt, acol, ay, adir)
+;   Blk 1: 4 x 128 B (16x16) cartridge target arrows (mask_w + p12_w)
+;   Blk 2+: scanline RLE (count:u8, id:u8), id 0=bg, 1..10=reg, 11=border
+FE_DRAW_CAMP_MAP:
+	CALL	MUSIC_PAUSE		; mute once up front (FI3_DN resumes cleanly!)
+	; 1. Load Blocks 0+1 (1,024 B) in ONE .READW into GB_BUF!
+	;    Block 0 (GB_BUF+0): 27 x 14 B mission records
+	;    Block 1 (GB_BUF+512): 4 x 128 B black-outlined target arrows
+	MOV	#512.,R1
+	MOV	#CAMP_MAP_BLK,R2
+	MOV	#GB_BUF,R3
+	CALL	RT_READ_TO		; GB_BYTE reads next with no K1 before it (skip TB_K1_SYNC!)
+	CLR	I3_ROW			; keep GB_BYTE from touching VRAM latch
+	MOV	FE_HOUSE,R1
+	MUL	#9.,R1
+	ADD	FE_MISSION,R1
+	DEC	R1			; 0..26
+	MUL	#14.,R1
+	ADD	#GB_BUF,R1
+	MOV	#CM_REC,R2
+	MOV	#7.,R3
+1$:	MOV	(R1)+,(R2)+
+	SOB	R3,1$
+	; 2. Copy active 128-byte arrow (mask+p12 words) from GB_BUF+512 into CM_ARW
+	CLR	R1
+	BISB	CM_ADIR,R1		; 0..3
+	ASH	#7.,R1			; * 128 B
+	ADD	#GB_BUF+512.,R1
+	MOV	#CM_ARW,R2
+	MOV	#64.,R3
+2$:	MOV	(R1)+,(R2)+
+	SOB	R3,2$
+	; 3. Build 12-entry (even/odd row) colour tables for ids 0..11
+	CLRB	CM_EP0
+	CLRB	CM_OP0
+	CLR	CM_EP12
+	CLR	CM_OP12
+	CLRB	CM_EP0+11.
+	CLRB	CM_OP0+11.
+	CLR	CM_EP12+22.
+	CLR	CM_OP12+22.
+	CLR	R3			; tid = 0..9
+3$:	CLR	R0
+	BISB	CM_OWN(R3),R0		; owner 0..3
+	CLR	R1
+	BISB	CM_TGT,R1
+	CMP	R3,R1
+	BNE	31$
+	MOV	#4.,R0			; target territory style = 4
+31$:	MOV	R3,R2
+	INC	R2			; id = tid + 1 (1..10)
+	MOVB	CM_ST_EP0(R0),CM_EP0(R2)
+	MOVB	CM_ST_OP0(R0),CM_OP0(R2)
+	ASL	R0
+	ASL	R2
+	MOV	CM_ST_EP12(R0),CM_EP12(R2)
+	MOV	CM_ST_OP12(R0),CM_OP12(R2)
+	INC	R3
+	CMP	R3,#10.
+	BLT	3$
+	; 4. Stream Block 2+ scanline RLE -> 256x108 at col 4, y=20
+	MOV	#CAMP_MAP_BLK+2,GB_BLK
+	MOV	#CAMP_MAP_BLKS-2,GB_REM
+	MOV	#GB_BUF+GB_BYTES,GB_PTR
+	MOV	#20.,CM_Y
+	MOV	#<PF_BASE+<20.*PF_STRIDE>+4>,CM_ROW
+	MOV	#P0_ROWBUF,CM_BUF
+	MOV	#P0_ROWBUF,CM_BP
+	MOV	#32.,CM_COLS
+	MOV	#1,CM_BIT
+	CLR	CM_B0
+	CLR	CM_W12
+CM_RLP:	CALL	GB_BYTE
+	MOV	R0,CM_CNT
+	BNE	40$
+	JMP	FI3_DN			; finish last async P0 row + K1 sync
+40$:	CALL	GB_BYTE			; R0 = id (0..11)
+	MOV	CM_ROW,R1		; latch VRAM once per RLE run (safe across GB_BYTE refills)
+	ADD	#32.,R1
+	SUB	CM_COLS,R1
+	MOV	R1,@#176640
+	MOV	R0,R1
+	ASL	R1
+	BIT	#1,CM_Y
+	BNE	41$
+	CLR	R2
+	BISB	CM_EP0(R0),R2
+	MOV	R2,CM_P0P
+	MOV	CM_EP12(R1),CM_P12P
+	BR	CM_PIX
+41$:	CLR	R2
+	BISB	CM_OP0(R0),R2
+	MOV	R2,CM_P0P
+	MOV	CM_OP12(R1),CM_P12P
+CM_PIX:	TST	CM_CNT
+	BEQ	CM_RLP
+	; Fast whole-octet path when aligned & >= 8 pixels left
+	CMP	CM_BIT,#1
+	BNE	45$
+	CMP	CM_CNT,#8.
+	BLT	45$
+	MOVB	CM_P0P,@CM_BP
+	INC	CM_BP
+	MOV	CM_P12P,@#176642
+	INC	@#176640
+	SUB	#8.,CM_CNT
+	CALL	CM_OCT_END
+	BR	CM_PIX
+45$:	; Single-pixel path (run edges only)
+	MOV	CM_BIT,R0
+	BIT	R0,CM_P0P
+	BEQ	46$
+	BISB	R0,CM_B0
+46$:	BIT	R0,CM_P12P
+	BEQ	47$
+	BIS	R0,CM_W12
+47$:	SWAB	R0
+	BIT	R0,CM_P12P
+	BEQ	48$
+	BIS	R0,CM_W12
+48$:	DEC	CM_CNT
+	ASL	CM_BIT
+	CMP	CM_BIT,#400
+	BLT	CM_PIX
+	MOVB	CM_B0,@CM_BP
+	INC	CM_BP
+	MOV	CM_W12,@#176642
+	INC	@#176640
+	MOV	#1,CM_BIT
+	CLR	CM_B0
+	CLR	CM_W12
+	CALL	CM_OCT_END
+	BR	CM_PIX
+
+; Called after each 8-pixel octet; flushes completed 32-col row & composites arrow!
+CM_OCT_END:
+	DEC	CM_COLS
+	BNE	9$
+	; Check if current scanline CM_Y overlaps 16x16 target arrow [CM_AY..+15]
+	CLR	R0
+	BISB	CM_AY,R0
+	MOV	CM_Y,R1
+	SUB	R0,R1			; dy = CM_Y - CM_AY
+	BMI	7$
+	CMP	R1,#16.
+	BGE	7$
+	ASH	#3,R1			; dy * 8 bytes (2 cols x (mask_w, p12_w))
+	ADD	#CM_ARW,R1		; R1 -> arrow row data
+	CLR	R2
+	BISB	CM_ACOL,R2
+	SUB	#4.,R2			; rel_col = arrow_col - 4 (0..30)
+	MOV	#2.,R4			; 2 arrow columns
+6$:	MOV	(R1)+,R3		; R3 = msk|(msk<<8) (arrow + 1-px black outline)
+	MOV	(R1)+,R5		; R5 = arrow P1+P2 pixels (white/yellow)
+	TST	R3
+	BEQ	65$
+	MOV	CM_BUF,R0
+	ADD	R2,R0
+	BICB	R3,@R0			; clear Plane 0 under arrow + black outline!
+	MOV	CM_ROW,R0
+	ADD	R2,R0
+	MOV	R0,@#176640
+	MOV	@#176642,R0
+	BIC	R3,R0
+	BIS	R5,R0
+	MOV	R0,@#176642
+65$:	INC	R2
+	SOB	R4,6$
+7$:	; Upload completed 32-byte Plane-0 scanline asynchronously via COMMAND_7
+	CALL	GB_FLUSH_K1
+	CALL	PP_WAIT			; wait prev row's COMMAND_7 before swap
+	MOV	CM_BUF,R0
+	CLC
+	ROR	R0
+	MOV	R0,TILESET_SRC
+	MOV	CM_ROW,TILESET_DST
+	MOV	#16.,TILESET_WORDS
+	CALL	SEND_TILESET
+	MOV	#P0_ROWBUF2,R0
+	CMP	CM_BUF,#P0_ROWBUF
+	BEQ	75$
+	MOV	#P0_ROWBUF,R0
+75$:	MOV	R0,CM_BUF
+	INC	CM_Y
+	ADD	#PF_STRIDE,CM_ROW
+	MOV	CM_ROW,@#176640		; latch next row for hoisted CM_PIX writes
+	MOV	CM_BUF,CM_BP
+	MOV	#32.,CM_COLS
+9$:	RETURN
+
+; Campaign map territory style tables (0=Neut, 1=Hark, 2=Atr, 3=Ord, 4=Target)
+CM_ST_EP0:	.BYTE	252, 000, 377, 377, 000
+CM_ST_OP0:	.BYTE	125, 000, 377, 377, 000
+		.EVEN
+CM_ST_EP12:	.WORD	125125, 177400, 000377, 000000, 177525
+CM_ST_OP12:	.WORD	052652, 177400, 000377, 000000, 177652
+
+; =========================================================================
+; 4. OPTIONS SCREEN (S10 opt_screen + Redefine Keys)
+; =========================================================================
+FE_OPTIONS:
+	CALL	FE_SCR_INIT
+	JSR	R5,FE_PRT
+	.BYTE	14.,18.
+	.WORD	T_OPTS,TXT_WHITE
+	JSR	R5,FE_FRM_I
+	.BYTE	6.,40.,28.,146.
+	MOV	#T_BAR_OPTS,R3
+	CALL	FE_BAR_HINT
+	CALL	FO_DRAW
+FO_LP:	CALL	FE_WAIT_KEY
+	TST	R0
+	BEQ	FO_LP
+	BIT	#KEY_AP2,R0
+	BNE	FO_RET
+	BIT	#KEY_UP,R0
+	BEQ	2$
+	TST	FE_SEL
+	BEQ	FO_LP
+	DEC	FE_SEL
+	BR	44$
+2$:	BIT	#KEY_DOWN,R0
+	BEQ	3$
+	CMP	FE_SEL,#4.
+	BGE	FO_LP
+	INC	FE_SEL
+	BR	44$
+3$:	BIT	#<KEY_FIRE+KEY_ENTER+KEY_LEFT+KEY_RIGHT>,R0
+	BEQ	FO_LP
+	MOV	FE_SEL,R1
+	BNE	4$
+	MOV	#FE_OPT_MUS,R3
+	CALL	FO_TOG			; FE_WAIT_KEY->MUSIC_RESUME loads song if unmuted
+	BR	44$
+4$:	CMP	R1,#1
+	BNE	42$
+	MOV	#FE_OPT_SND,R3
+	CALL	FO_TOG
+	CALL	SFX_SEL			; plays only when toggled ON (0 blip on OFF!)
+	BR	44$
+42$:	CMP	R1,#2
+	BNE	45$
+	MOV	#FE_OPT_RGB,R3
+	CALL	FO_TOG
+	MOV	#PALWORD2,R3
+	TST	R2
+	BEQ	43$
+	MOV	#PALWORD2_RGB,R3
+43$:	MOV	R3,COLORWORD2
+	MOV	R3,COLORWORD4
+	CALL	SET_COLORS		; apply GRB/RGB palette immediately
+44$:	CALL	FO_DRAW
+	BR	FO_LP
+45$:	BIT	#<KEY_FIRE+KEY_ENTER>,R0
+	BEQ	FO_LP
+	CMP	R1,#3.
+	BNE	FO_RET
+	CALL	FE_REDEF		; sub-screen: redefine all 8 controls
+	MOV	#3.,FE_SEL		; return with cursor on REDEFINE KEYS
+	BR	FE_OPTIONS
+FO_RET:	CLR	FE_STATE
+	MOV	#2,FE_SEL
+	JMP	FE_DISP
+FO_TOG:	MOV	#1,R2
+	SUB	(R3),R2
+	MOV	R2,(R3)
+	RETURN
+
+FO_DRAW:
+	CLR	FM_I
+	MOV	#FO_ROWS,R2
+1$:	MOV	(R2)+,FM_SY		; screen y
+	MOV	#8.,R0
+	MOV	FM_SY,R1
+	CALL	FE_ADDR
+	MOV	(R2)+,R3		; label ptr
+	MOV	#TXT_SAND,R4
+	CMP	FM_I,FE_SEL
+	BNE	2$
+	MOV	#TXT_WHITE,R4
+2$:	MOV	R2,-(SP)
+	CALL	TEXT_AT
+	MOV	(SP)+,R2
+	MOV	(R2)+,R0		; flag ptr (0 = no value col)
+	BEQ	4$
+	MOV	(R2)+,R3		; str when nonzero
+	TST	(R0)
+	BNE	3$
+	MOV	(R2),R3			; str when zero
+3$:	TST	(R2)+			; skip str_z
+	MOV	R2,-(SP)
+	MOV	R3,-(SP)
+	MOV	#24.,R0
+	MOV	FM_SY,R1
+	CALL	FE_ADDR
+	MOV	(SP)+,R3
+	MOV	#TXT_WHITE,R4
+	CALL	TEXT_AT
+	MOV	(SP)+,R2
+4$:	INC	FM_I
+	CMP	FM_I,#5.
+	BLT	1$
+	; Hardware status line: AY CARD: 3XAY / 1XAY / NONE
+	JSR	R5,FE_PRT
+	.BYTE	8.,136.
+	.WORD	T_AY_LBL,TXT_SAND
+	MOV	#T_AY_3X,R3
+	MOV	#TXT_WHITE,R4
+	CMP	AY_FOUND,#3.
+	BGE	5$
+	MOV	#T_AY_YES,R3
+	TST	AY_FOUND
+	BNE	5$
+	MOV	#T_AY_NO,R3
+	MOV	#TXT_RED,R4
+5$:	JMP	TEXT_AT
+FO_ROWS:
+	.WORD	50.,T_OPT_MUS,FE_OPT_MUS,T_ON,T_OFF
+	.WORD	70.,T_OPT_SND,FE_OPT_SND,T_ON,T_OFF
+	.WORD	90.,T_OPT_COL,FE_OPT_RGB,T_RGB,T_GRB
+	.WORD	110.,T_REDEF,0
+	.WORD	160.,T_RETURN,0
+
+; ---- 4b. REDEFINE KEYS SUB-SCREEN (edits KEY_BIND[0..7] -> PPU PP_KMAP) --
+FE_REDEF:
+	CALL	FE_SCR_INIT
+	CLR	FR_SEL
+	JSR	R5,FE_PRT
+	.BYTE	13.,10.
+	.WORD	T_REDEF,TXT_WHITE
+	JSR	R5,FE_FRM_I
+	.BYTE	5.,24.,30.,194.
+	MOV	#T_BAR_REDEF,R3
+	CALL	FE_BAR_HINT
+	CALL	FR_DRAW
+	CALL	KEY_FLUSH
+FR_LP:	CALL	FE_WAIT_KEY
+	TST	R0
+	BEQ	FR_LP
+	BIT	#KEY_AP2,R0
+	BNE	FR_EXIT
+	BIT	#KEY_UP,R0
+	BEQ	1$
+	TST	FR_SEL
+	BEQ	FR_LP
+	DEC	FR_SEL
+	CALL	FR_DRAW
+	BR	FR_LP
+1$:	BIT	#KEY_DOWN,R0
+	BEQ	2$
+	CMP	FR_SEL,#9.
+	BGE	FR_LP
+	INC	FR_SEL
+	CALL	FR_DRAW
+	BR	FR_LP
+2$:	BIT	#<KEY_FIRE+KEY_ENTER>,R0
+	BEQ	FR_LP
+	CMP	FR_SEL,#9.		; DONE
+	BEQ	FR_EXIT
+	CMP	FR_SEL,#8.		; RESET DEFAULTS
+	BNE	FR_CAP
+	MOV	#FR_DEFS,R0
+	MOV	#KEY_BIND,R1
+	MOV	#8.,R2
+3$:	MOV	(R0)+,(R1)+
+	SOB	R2,3$
+	CALL	FR_SYNC
+	CALL	FR_DRAW
+	BR	FR_LP
+FR_SYNC:
+	MOV	#1,KEY_BIND_V		; wait for PPU PP_V100 to copy KEY_BIND
+1$:	TST	KEY_BIND_V
+	BNE	1$
+FR_EXIT:
+	RETURN
+
+; Capture next raw UKNC scancode into KEY_BIND[FR_SEL] (swapping duplicates).
+FR_CAP:	MOV	FR_SEL,R1
+	MUL	#18.,R1			; odd dest: matches FR_DRAW pitch (32 + 18*i)
+	ADD	#32.,R1
+	MOV	#22.,R0
+	CALL	FE_ADDR
+	MOV	R5,-(SP)
+	MOV	#11.,R1
+	MOV	#8.,R2
+	CALL	TEXT_ERASE
+	MOV	(SP)+,R5
+	MOV	#T_PRESSKEY,R3
+	MOV	#TXT_WHITE,R4
+	CALL	TEXT_AT
+	CALL	KEY_FLUSH
+4$:	CALL	VSYNC
+	MOV	PP_KEYCODE,R0
+	BEQ	4$
+	CLR	PP_KEYCODE
+	CMP	R0,#4			; STOP cancels capture cleanly
+	BEQ	6$
+	MOV	FR_SEL,R2
+	ASL	R2
+	MOV	KEY_BIND(R2),R3		; old binding of target slot
+	CLR	R1
+5$:	CMP	R1,#16.
+	BGE	55$
+	CMP	KEY_BIND(R1),R0		; duplicate? swap old binding into it
+	BNE	52$
+	MOV	R3,KEY_BIND(R1)
+52$:	ADD	#2,R1
+	BR	5$
+55$:	MOV	R0,KEY_BIND(R2)
+	CALL	FR_SYNC			; installs new bind & marks still-held raw key in PK_KEYS
+	MOV	#SFX_SELECT,R0
+	CALL	SFX_PLAY
+6$:	CALL	KEY_FLUSH		; waits for release of bound OR newly-bound key!
+	CALL	FR_DRAW
+	BR	FR_LP
+
+FR_DRAW:
+	CLR	FM_I
+	MOV	#32.,FM_SY
+1$:	MOV	#7.,R0
+	MOV	FM_SY,R1
+	CALL	FE_ADDR
+	MOV	R5,FM_ROW
+	MOV	#TXT_SAND,R4
+	MOVB	#40,FM_B
+	CMP	FM_I,FR_SEL
+	BNE	2$
+	MOV	#TXT_WHITE,R4
+	MOVB	#76,FM_B		; '>'
+2$:	MOV	R4,-(SP)
+	MOV	#FM_B,R3
+	CALL	TEXT_AT
+	MOV	(SP)+,R4
+	MOV	FM_ROW,R5
+	ADD	#2,R5
+	MOV	FM_I,R1
+	ASL	R1
+	MOV	FR_LBLS(R1),R3
+	CALL	TEXT_AT
+	CMP	FM_I,#8.
+	BGE	3$
+	; Erase key-name column (col 22, 11 cols) and draw bound key name
+	MOV	#22.,R0
+	MOV	FM_SY,R1
+	CALL	FE_ADDR
+	MOV	R5,-(SP)
+	MOV	#11.,R1
+	MOV	#8.,R2
+	CALL	TEXT_ERASE
+	MOV	FM_I,R1
+	ASL	R1
+	MOV	KEY_BIND(R1),R0
+	CALL	FR_KEYNAME		; R3 -> NUL-term key name
+	MOV	(SP)+,R5
+	MOV	#TXT_WHITE,R4
+	CALL	TEXT_AT
+3$:	ADD	#18.,FM_SY
+	INC	FM_I
+	CMP	FM_I,#10.
+	BLT	1$
+	RETURN
+
+; FR_KEYNAME - convert UKNC scancode R0 (0..177 octal) -> NUL-term name in R3.
+FR_KEYNAME:
+	MOV	#KN_SPC,R1
+1$:	MOV	(R1)+,R2
+	BEQ	2$
+	CMP	R2,R0
+	BEQ	15$
+	TST	(R1)+
+	BR	1$
+15$:	MOV	(R1),R3
+	RETURN
+2$:	MOV	#KN_CHR,R1
+3$:	MOVB	(R1)+,R2
+	BEQ	4$
+	BIC	#177400,R2
+	CMP	R2,R0
+	BEQ	35$
+	INC	R1
+	BR	3$
+35$:	MOVB	(R1),FR_KBUF
+	CLRB	FR_KBUF+1
+	MOV	#FR_KBUF,R3
+	RETURN
+4$:	; Fallback: "K" + 3 octal digits
+	MOV	#FR_KBUF,R3
+	MOVB	#113,(R3)+		; 'K'
+	MOV	R0,R1
+	ASH	#-6,R1
+	BIC	#177770,R1
+	ADD	#60,R1
+	MOVB	R1,(R3)+
+	MOV	R0,R1
+	ASH	#-3,R1
+	BIC	#177770,R1
+	ADD	#60,R1
+	MOVB	R1,(R3)+
+	MOV	R0,R1
+	BIC	#177770,R1
+	ADD	#60,R1
+	MOVB	R1,(R3)+
+	CLRB	(R3)
+	MOV	#FR_KBUF,R3
+	RETURN
+
+FR_DEFS:	.WORD	154,134,116,133,113,107,105,153
+FR_LBLS:	.WORD	T_KA_UP,T_KA_DN,T_KA_LT,T_KA_RT
+		.WORD	T_KA_A,T_KA_B,T_KA_C,T_KA_P
+		.WORD	T_RDEF_RST,T_RDEF_DN
+KN_SPC:		.WORD	154,T_KA_UP, 134,T_KA_DN, 116,T_KA_LT, 133,T_KA_RT
+		.WORD	107,T_KN_FIKS, 6,T_KN_AP2, 166,T_KN_KPE, 153,T_KN_ENT
+		.WORD	113,T_KN_SPC, 105,T_KN_SHF, 46,T_KN_CTL, 26,T_KN_TAB
+		.WORD	132,T_KN_BSP, 0
+		.EVEN
+
+; =========================================================================
+; 5. PASSWORD ENTRY SCREEN (S10 pw_screen, all 29 cartridge passwords)
+; =========================================================================
+FE_PASSWORD:
+	CALL	FE_SCR_INIT
+	CALL	FP_RST
+	CLR	FE_SEL			; cursor 0..27 (0..25=A..Z, 26=DEL, 27=OK)
+	JSR	R5,FE_PRT
+	.BYTE	12.,14.
+	.WORD	T_ENTERPW,TXT_WHITE
+	JSR	R5,FE_FRM_I
+	.BYTE	6.,36.,28.,32.
+	JSR	R5,FE_FRM_I
+	.BYTE	6.,80.,28.,116.
+	MOV	#T_BAR_PW,R3
+	CALL	FE_BAR_HINT
+	CALL	FP_DRAW
+FP_LP:	CALL	FE_WAIT_KEY
+	TST	R0
+	BEQ	FP_LP
+	BIT	#KEY_AP2,R0
+	BEQ	10$
+	TST	PW_LEN
+	BNE	171$
+	CLR	FE_STATE
+	MOV	#1,FE_SEL
+	JMP	FE_DISP
+10$:	BIT	#KEY_LEFT,R0
+	BEQ	12$
+	TST	FE_SEL
+	BEQ	FP_LP
+	DEC	FE_SEL
+	CALL	FP_DRAW_KB
+	BR	FP_LP
+12$:	BIT	#KEY_RIGHT,R0
+	BEQ	13$
+	CMP	FE_SEL,#27.
+	BGE	FP_LP
+	INC	FE_SEL
+	CALL	FP_DRAW_KB
+	BR	FP_LP
+13$:	BIT	#KEY_UP,R0
+	BEQ	14$
+	CMP	FE_SEL,#7.
+	BLT	FP_LP
+	SUB	#7.,FE_SEL
+	CALL	FP_DRAW_KB
+	BR	FP_LP
+14$:	BIT	#KEY_DOWN,R0
+	BEQ	15$
+	MOV	FE_SEL,R1
+	ADD	#7.,R1
+	CMP	R1,#27.
+	BGT	FP_LP
+	MOV	R1,FE_SEL
+	CALL	FP_DRAW_KB
+	BR	FP_LP
+15$:	BIT	#<KEY_FIRE+KEY_ENTER>,R0
+	BEQ	FP_LP
+	CMP	FE_SEL,#26.
+	BLT	16$
+	BEQ	17$
+	; 27 = OK -> check PW_BUF against FE_PW_TAB (0=bad, 1=mission, 2=SPLURGEOLA)
+	CALL	FP_CHECK
+	TST	R0
+	BEQ	18$
+	CMP	R0,#2
+	BEQ	19$
+	MOV	#1,FE_PW_OK
+	MOV	#2,FE_STATE		; valid mission password -> Mentat Briefing!
+	CLR	FE_SEL
+	CLR	FE_ADV
+	JMP	FE_DISP
+19$:	MOV	#3,FE_PW_OK		; SPLURGEOLA armed: confirm & stay on Password!
+	CALL	FP_RST
+	BR	172$
+18$:	MOV	#2,FE_PW_OK		; invalid password
+	MOV	#SFX_ERROR,R0
+	CALL	SFX_PLAY
+	BR	172$
+17$:	; 26 = DEL
+	TST	PW_LEN
+	BEQ	FP_LP
+171$:	DEC	PW_LEN
+	MOV	PW_LEN,R1
+	MOVB	#55,PW_BUF(R1)
+	CLR	FE_PW_OK
+172$:	CALL	FP_DRAW
+	BR	FP_LP
+16$:	; 0..25 = 'A'..'Z'
+	CMP	PW_LEN,#10.
+	BGE	FP_LP
+	MOV	FE_SEL,R1
+	ADD	#65.,R1
+	MOV	PW_LEN,R2
+	MOVB	R1,PW_BUF(R2)
+	INC	PW_LEN
+	CLR	FE_PW_OK
+	BR	172$
+
+FP_RST:	CLR	PW_LEN
+	MOV	#PW_BUF,R0
+	MOV	#10.,R1
+1$:	MOVB	#55,(R0)+		; '-' placeholder
+	SOB	R1,1$
+	CLRB	(R0)
+	RETURN
+
+FP_DRAW:
+	JSR	R5,FE_PRT
+	.BYTE	15.,48.
+	.WORD	PW_BUF,TXT_WHITE
+	; Status message line (y=206)
+	MOV	#8.,R0
+	MOV	#206.,R1
+	CALL	FE_ADDR
+	MOV	#24.,R1
+	MOV	#8.,R2
+	CALL	TEXT_ERASE
+	CMP	FE_PW_OK,#2
+	BLT	FP_DRAW_KB
+	BGT	10$
+	JSR	R5,FE_PRT
+	.BYTE	12.,206.
+	.WORD	T_PWBAD,TXT_RED
+	BR	FP_DRAW_KB
+10$:	JSR	R5,FE_PRT
+	.BYTE	12.,206.
+	.WORD	T_PWCHT,TXT_WHITE
+FP_DRAW_KB:
+	; 4 rows x 7 cols of keys (0..25='A'..'Z', 26='<', 27='*')
+	CLR	FM_I
+1$:	MOV	FM_I,R1
+	CLR	R0
+	DIV	#7.,R0			; R0 = row (0..3), R1 = col (0..6)
+	MOV	R1,R2
+	ASL	R2
+	ASL	R2			; col * 4
+	ADD	#7.,R2			; screen col (7..31 -> OK ends col 32, keeps col 33 border!)
+	MOV	R0,R3
+	MUL	#24.,R3			; odd dest: low product
+	ADD	#94.,R3			; screen y
+	MOV	R2,R0
+	MOV	R3,R1
+	CALL	FE_ADDR
+	MOV	FM_I,R1
+	CMP	R1,#26.
+	BLT	2$
+	BEQ	3$
+	MOV	#T_K_OK,R3
+	BR	4$
+3$:	MOV	#T_K_DEL,R3
+	BR	4$
+2$:	ADD	#65.,R1
+	MOVB	R1,FM_B
+	MOV	#FM_B,R3
+4$:	MOV	#TXT_SAND,R4
+	CMP	FM_I,FE_SEL
+	BNE	5$
+	MOV	#TXT_WHITE,R4
+5$:	CALL	TEXT_AT
+	INC	FM_I
+	CMP	FM_I,#28.
+	BLT	1$
+	RETURN
+
+; FP_CHECK - compare 10-char PW_BUF against all FE_PW_CNT cartridge passwords.
+; On match: updates FE_HOUSE/FE_MISSION (kind 0..2) or FE_CHEAT_CR (kind 7),
+; returns R0 = 1.  No match: returns R0 = 0.
+FP_CHECK:
+	MOV	#FE_PW_TAB,R2
+	MOV	#FE_PW_CNT,R3
+1$:	MOV	#PW_BUF,R4
+	MOV	R2,R5
+	MOV	#10.,R1
+2$:	CMPB	(R4)+,(R5)+
+	BNE	3$
+	SOB	R1,2$
+	; Matched! R5 points to kind(b), value(b)
+	CLR	R0
+	BISB	(R5)+,R0
+	CLR	R1
+	BISB	(R5),R1
+	CMP	R0,#3.
+	BGE	4$
+	MOV	R0,FE_HOUSE		; 0=Hark, 1=Atr, 2=Ord
+	MOV	R1,FE_MISSION		; mission 2..9
+	BR	5$
+4$:	CMP	R0,#7.			; SPLURGEOLA cheat -> 25000 credits (stay in PW!)
+	BNE	3$			; reject unimplemented special debug passwords
+	MOV	#1,FE_CHEAT_CR
+	MOV	#2,R0
+	RETURN
+5$:	MOV	#1,R0
+	RETURN
+3$:	ADD	#12.,R2
+	SOB	R3,1$
+	CLR	R0
+	RETURN
+
+; ---- static UI strings (STARS_XY & KN_CHR live in fe_data.bin) ----------
+T_SUBTITLE:	.ASCIZ	/THE BATTLE FOR ARRAKIS/
+T_START:	.ASCIZ	/START GAME/
+T_PASSWD:	.ASCIZ	/PASSWORD/
+T_OPTS:		.ASCIZ	/OPTIONS/
+T_TUTOR:	.ASCIZ	/TUTORIAL/
+T_SELHOUSE:	.ASCIZ	/SELECT YOUR HOUSE/
+T_H_ATR:	.ASCIZ	/ATREIDES/
+T_H_ORD:	.ASCIZ	/ORDOS/
+T_H_HAR:	.ASCIZ	/HARKONNEN/
+T_HPICK:	.ASCIZ	/>>>/
+T_HBLANK:	.ASCIZ	/   /
+T_CONFIRM:	.ASCIZ	/CONFIRM HOUSE? A:YES B:NO/
+T_MH_ATR:	.ASCIZ	/MENTAT CYRIL - ATREIDES/
+T_MH_ORD:	.ASCIZ	/MENTAT AMMON - ORDOS/
+T_MH_HAR:	.ASCIZ	/MENTAT RADNOR - HARKONNEN/
+T_MISLBL:	.ASCIZ	/MISSION /
+T_PROCEED:	.ASCIZ	/PROCEED/
+T_ADVICE:	.ASCIZ	/ADVICE /
+T_MODE_BR:	.ASCIZ	/MISSION BRIEF/
+T_MODE_AD:	.ASCIZ	/MENTAT ADVICE/
+T_ARRAKIS:	.ASCIZ	/ARRAKIS - SECTOR /
+T_CAMP_LEG:	.ASCIZ	/ATR:BLU  ORD:GRN  HAR:RED  TGT:WHT/
+T_CAMP_GO:	.ASCIZ	/PRESS A OR ENTER TO DEPLOY/
+T_OPT_MUS:	.ASCIZ	/MUSIC:/
+T_OPT_SND:	.ASCIZ	/SOUNDS:/
+T_OPT_COL:	.ASCIZ	/COLOR:/
+T_GRB:		.ASCIZ	/GRB/
+T_RGB:		.ASCIZ	/RGB/
+T_REDEF:	.ASCIZ	/REDEFINE KEYS/
+T_PRESSKEY:	.ASCIZ	/PRESS KEY../
+T_KA_UP:	.ASCIZ	/UP/
+T_KA_DN:	.ASCIZ	/DOWN/
+T_KA_LT:	.ASCIZ	/LEFT/
+T_KA_RT:	.ASCIZ	/RIGHT/
+T_KA_A:		.ASCIZ	/ACTION A/
+T_KA_B:		.ASCIZ	/CANCEL B/
+T_KA_C:		.ASCIZ	/FAST C/
+T_KA_P:		.ASCIZ	/PAUSE/
+T_RDEF_RST:	.ASCIZ	/DEFAULTS/
+T_RDEF_DN:	.ASCIZ	/DONE/
+T_KN_FIKS:	.ASCIZ	/FIKS/
+T_KN_AP2:	.ASCIZ	/AP2/
+T_KN_KPE:	.ASCIZ	/KP.ENT/
+T_KN_ENT:	.ASCIZ	/ENTER/
+T_KN_SPC:	.ASCIZ	/SPACE/
+T_KN_SHF:	.ASCIZ	/SHIFT/
+T_KN_CTL:	.ASCIZ	/CTRL/
+T_KN_TAB:	.ASCIZ	/TAB/
+T_KN_BSP:	.ASCIZ	/BKSP/
+T_ON:		.ASCIZ	/ON /
+T_OFF:		.ASCIZ	/OFF/
+T_AY_LBL:	.ASCIZ	/AY CARD: /
+T_AY_3X:	.ASCIZ	/3XAY/
+T_AY_YES:	.ASCIZ	/1XAY/
+T_AY_NO:	.ASCIZ	/NONE/
+T_RETURN:	.ASCIZ	/RETURN/
+T_ENTERPW:	.ASCIZ	/ENTER PASSWORD/
+T_PWBAD:	.ASCIZ	/INVALID PASSWORD/
+T_PWCHT:	.ASCIZ	/25000 CREDITS ON/
+T_K_DEL:	.ASCIZ	/DEL/
+T_K_OK:		.ASCIZ	/OK/
+T_BAR_MAIN:	.ASCIZ	/UP-DN:MOVE  A:SELECT  STOP:EXIT/
+T_BAR_HOUSE:	.ASCIZ	/LT-RT:HOUSE  A:SELECT  B:BACK/
+T_BAR_BRIEF:	.ASCIZ	/UP-DN:PICK  A:SELECT  B:BACK/
+T_BAR_CAMP:	.ASCIZ	/A:LAUNCH MISSION   B:BACK/
+T_BAR_OPTS:	.ASCIZ	/UP-DN:ITEM  A:TOGGLE  B:BACK/
+T_BAR_REDEF:	.ASCIZ	/UP-DN:PICK  A:SET  B:BACK/
+T_BAR_PW:	.ASCIZ	/ARROWS:KEY  A:TYPE  B:DEL-BACK/
+		.EVEN
+
+; ---- overlay scratch (large buffers alias idle TILE_SCRATCH / SPR_MSCRATCH)
+; TILE_SCRATCH (256 B) is unused outside battle; IMG3 and CAMP_MAP never nest.
+P0_ROWBUF  = SPR_MSCRATCH+0.		; 40 B ping-pong Plane 0 row buf A
+P0_ROWBUF2 = SPR_MSCRATCH+40.		; 40 B ping-pong Plane 0 row buf B (leaves +80..87 for BANK_STREAM)
+I3_COL0    = TILE_SCRATCH+0.
+I3_Y0      = TILE_SCRATCH+2.
+I3_W       = TILE_SCRATCH+4.
+I3_W2      = TILE_SCRATCH+6.
+I3_BASE    = TILE_SCRATCH+8.
+I3_ROW     = TILE_SCRATCH+238.		; disjoint from CM_ARW (0..127) so CLR I3_ROW persists!
+I3_BUF     = TILE_SCRATCH+12.
+I3_OR      = TILE_SCRATCH+14.
+I3_CX      = TILE_SCRATCH+16.
+I3_BP      = TILE_SCRATCH+18.
+I3_CNT     = TILE_SCRATCH+20.
+I3_VAL     = TILE_SCRATCH+22.
+CM_ARW     = TILE_SCRATCH+0.		; 128 B (0..127)
+CM_EP0     = TILE_SCRATCH+128.		; 12 B (128..139)
+CM_OP0     = TILE_SCRATCH+140.		; 12 B (140..151)
+CM_EP12    = TILE_SCRATCH+152.		; 24 B (152..175)
+CM_OP12    = TILE_SCRATCH+176.		; 24 B (176..199)
+CM_Y       = TILE_SCRATCH+200.
+CM_ROW     = TILE_SCRATCH+202.
+CM_BP      = TILE_SCRATCH+206.
+CM_COLS    = TILE_SCRATCH+208.
+CM_BIT     = TILE_SCRATCH+210.
+CM_B0      = TILE_SCRATCH+212.
+CM_W12     = TILE_SCRATCH+214.
+CM_CNT     = TILE_SCRATCH+216.
+CM_P0P     = TILE_SCRATCH+218.
+CM_P12P    = TILE_SCRATCH+220.
+CM_REC     = TILE_SCRATCH+222.		; 14 B (222..235)
+CM_OWN     = CM_REC+0.
+CM_TGT     = CM_REC+10.
+CM_ACOL    = CM_REC+11.
+CM_AY      = CM_REC+12.
+CM_ADIR    = CM_REC+13.
+CM_BUF     = TILE_SCRATCH+236.
+; Alias transient FE vars onto unused SPR_MSCRATCH+88..127 (saves 40 B in frontend.bin!)
+FF_X       = SPR_MSCRATCH+88.
+FF_Y       = SPR_MSCRATCH+90.
+FF_W       = SPR_MSCRATCH+92.
+FF_H       = SPR_MSCRATCH+94.
+FB_W       = SPR_MSCRATCH+96.
+FB_ROW     = SPR_MSCRATCH+98.
+FB_CX      = SPR_MSCRATCH+100.
+FM_C0      = SPR_MSCRATCH+102.
+FM_Y       = SPR_MSCRATCH+104.
+FM_CLR     = SPR_MSCRATCH+106.
+FM_I       = SPR_MSCRATCH+108.
+FM_SY      = SPR_MSCRATCH+110.
+FM_ROW     = SPR_MSCRATCH+112.
+FR_SEL     = SPR_MSCRATCH+114.
+GB_BLK     = SPR_MSCRATCH+116.
+GB_PTR     = SPR_MSCRATCH+118.
+GB_SYNC    = SPR_MSCRATCH+120.
+GB_REM     = SPR_MSCRATCH+122.
+FM_DY:		.WORD	10.
+FM_B:		.BYTE	0,0
+FE_ADV:		.WORD	0
+FE_CONF:	.WORD	0
+FR_KBUF:	.BLKB	8.
+PW_LEN:		.WORD	0
+PW_BUF:		.BLKB	12.
+FE_BR_SLOT:	.WORD	-1
+		.EVEN
+FE_BRIEF_BUF = P0_STAGE		; 512 B briefing scratch in free P0_STAGE

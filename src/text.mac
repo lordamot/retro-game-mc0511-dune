@@ -1,0 +1,100 @@
+; =========================================================================
+; text.mac - 8x8 font text renderer (from the OpenIT MC0511 port).
+;
+; Strings are byte arrays of font codes (see tools/text_gen.py):
+;   32..90 ASCII (' '..'Z'), 0 = terminator (Cyrillic lives in ov_intro.mac).
+; The font table FONT8 (build/font8.mac) stores 8 bytes per glyph,
+; bit 0 = leftmost pixel, so a glyph byte goes straight into a plane.
+;
+; The CPU writes video planes 1 and 2 only, so text reaches the EVEN
+; palette slots: TEXT_MULT selects slot 2 (TXT_SAND), 4 (TXT_RED), or
+; 6 (TXT_WHITE).
+;
+; The two video strips have different line strides (PF_STRIDE=44. has bit 2
+; set and ring-wraps at PF_BASE+PF_SIZE; BAR_STRIDE=40. has bit 2 clear).
+; Call TEXT_ON_MAP or TEXT_ON_BAR before drawing.
+; =========================================================================
+
+TXT_SAND  = 1			; plane 1 only  -> slot 2 (yellow)
+TXT_RED   = 400			; plane 2 only  -> slot 4 (red)
+TXT_WHITE = 401			; both planes   -> slot 6 (white)
+
+; TEXT_ON_MAP / TEXT_ON_BAR - select the strip text is drawn into.
+TEXT_ON_MAP:	MOV	#PF_STRIDE,TEXT_STRIDE
+		RETURN
+TEXT_ON_BAR:	MOV	#BAR_STRIDE,TEXT_STRIDE
+		RETURN
+
+TEXT_STRIDE:	.WORD	PF_STRIDE	; bytes per line of the target strip
+TEXT_MULT:	.WORD	TXT_WHITE
+
+; TEXT_AT - position + color + draw in one call.
+;   R3 -> string, R5 = video address, R4 = color multiplier.
+; TEXT_OUT - draw a zero-terminated string (ring-wrap aware on map).
+;   R3 -> string (font codes), R5 = video address of the top-left byte,
+;   TEXT_MULT = TXT_SAND/TXT_RED/TXT_WHITE.
+; Advances one byte column (8 pixels in 320 mode) per glyph.
+; Returns R5 = video address just past the string.  Clobbers R0,R1,R2,R4.
+TEXT_AT:	MOV	R4,TEXT_MULT
+TEXT_OUT:	MOV	#176640,R0
+1$:		MOVB	(R3)+,R2	; next code (32..90)
+		BEQ	9$
+		ASH	#3,R2
+		ADD	#FONT8-256.,R2	; R2 -> 8 glyph bytes ((code-32)*8+FONT8)
+		MOV	R5,-(SP)	; save column top; step VRAM addr in R5
+		MOV	#8.,R4
+2$:		MOV	R5,@R0
+		CLR	R1
+		BISB	(R2),R1		; glyph byte in low byte (plane 1)
+		TSTB	TEXT_MULT+1
+		BEQ	23$		; 1 (TXT_SAND) -> plane 1 only
+		SWAB	R1		; plane 2 in high byte
+		TSTB	TEXT_MULT
+		BEQ	23$		; 400 (TXT_RED) -> plane 2 only
+		BISB	(R2),R1		; 401 (TXT_WHITE) -> both planes (0 stack ops!)
+23$:		INC	R2
+		MOV	R1,@#176642	; write planes 1+2
+		CALL	TEXT_STEP
+		SOB	R4,2$
+		MOV	(SP)+,R5
+		INC	R5		; next glyph column
+		BR	1$
+9$:		RETURN
+
+; TEXT_STEP - advance VRAM address R5 by TEXT_STRIDE, wrapping PF ring if map.
+TEXT_STEP:	ADD	TEXT_STRIDE,R5
+		BIT	#4,TEXT_STRIDE	; PF_STRIDE=44. (bit 2 set) vs BAR_STRIDE=40.
+		BEQ	1$
+		CMP	R5,#PF_BASE+PF_SIZE
+		BLO	1$
+		SUB	#PF_SIZE,R5
+1$:		RETURN
+
+; NUM_STR - convert R0 (0..65535) to a decimal string, no leading zeros.
+; Returns R3 -> zero-terminated font-code string.  Clobbers R0,R1,R2.
+NUM_STR:	MOV	#TXTBUF+5,R3
+		CLRB	@R3
+1$:		MOV	R0,R1
+		CLR	R0
+		DIV	#10.,R0		; R0 = quotient, R1 = remainder
+		ADD	#60,R1		; '0'
+		MOVB	R1,-(R3)
+		TST	R0
+		BNE	1$
+		RETURN
+
+TXTBUF:		.BLKB	6
+		.EVEN
+
+; TEXT_ERASE - clear a text strip (ring-wrap aware on map): R5 = video
+; address, R1 = byte columns (>0), R2 = lines (>0).  Planes 1+2 only.
+TEXT_ERASE:	MOV	#176640,R0
+1$:		MOV	R5,@R0
+		MOV	R1,-(SP)
+2$:		CLR	@#176642
+		INC	@R0
+		SOB	R1,2$
+		MOV	(SP)+,R1
+		CALL	TEXT_STEP
+		SOB	R2,1$
+		RETURN

@@ -1,0 +1,94 @@
+; =========================================================================
+; rt11boot.mac - one-shot RT-11 startup: memory grant, handler, DUNE.DAT.
+; build_dune.py places it over SPR_POOL at the start of BATTLE_ARENA, so it
+; ships in DUNE.SAV but costs no run-time RAM: MAIN_START overwrites it with
+; the staged PPU program.  Nothing here may be called after MAIN_START.
+; =========================================================================
+RT_BOOT:	MOV	SP,RT_OLDSP		; keep RT-11 96-word stack (000500..001000)
+		MOV	@#100,RT_VEC100		; monitor timer/trap vectors
+		MOV	@#4,RT_VEC4
+		MOV	@#177560,RT_TTYCSR	; save terminal CSR (silence after load)
+		CLR	RT_IOBUSY
+		CLR	PP_TILES_ADDR
+		CLR	PP_PROG_ADDR
+		MOV	@#54,R5
+		BIC	#40,370(R5)		; allow EXIT swap (SET EXIT SWAP)
+		.SETTO	#PROG_TOP
+		CMP	R0,#PROG_TOP
+		BHIS	RT_MEMOK
+		; HDD images often boot with SET USR NOSWAP + SET SL ON (~131704):
+		; clear RMON CONFIG USRNOSWP (bit 9), unlock resident USR (.UNLOC),
+		; and retry .SETTO #PROG_TOP.
+		BIC	#1000,300(R5)		; allow USR swap (SET USR SWAP)
+		.UNLOC
+		.SETTO	#PROG_TOP
+		CMP	R0,#PROG_TOP
+		BLO	RT_NOMEM
+RT_MEMOK:	CLR	RT_UNLOAD
+		MOV	#RT_FILE,R3		; try DK:DUNE.DAT first (with .FETCH if needed)
+		CALL	RT_OPEN_DEV
+		BCC	RT_FND
+		MOV	#RT_SYFILE,R3		; fallback to SY:DUNE.DAT if DK: reassigned
+		CALL	RT_OPEN_DEV
+		BCS	RT_NOFILE
+RT_FND:		CMP	R0,#DAT_BLOCKS
+		BNE	RT_BADFILE
+		MOV	#OV_BANK_W,R0		; allocate 12.9 KB PPU overlay bank once
+		CALL	K2_ALLOC
+		BCC	1$
+		JMP	RT_NOPPU
+1$:		MOV	R0,PP_TILES_ADDR
+		JMP	MAIN_START
+
+; RT_OPEN_DEV - open 4-word RAD50 filespec @R3 on channel 0.  If the device
+; handler is Installed but not Resident (e.g. WD0: when booted from floppy),
+; reserves PROG_TOP + handler_size via .SETTO and .FETCHes it at PROG_TOP
+; when it fits <= USRLOC (RMON+266), avoiding both ?MON-F-No device and
+; ?MON-F-Bad Fetch.  Sets RT_UNLOAD if a non-resident handler did not fit
+; below USRLOC (user must LOAD dev).  Returns C=0 (R0=blocks) or C=1.
+RT_OPEN_DEV:	.DSTAT	#RT_DSTAT,R3
+		BCS	9$
+		CLR	R2			; R2 = 1 iff we .FETCHed the handler
+		TST	RT_DSTAT+4		; load address != 0 -> already resident
+		BNE	2$
+		MOV	#PROG_TOP,R1
+		ADD	RT_DSTAT+2,R1		; PROG_TOP + handler byte size
+		BCS	7$
+		MOV	@#54,R0
+		CMP	R1,266(R0)		; must stay <= USRLOC (else ?MON-F-Bad Fetch)
+		BHI	7$
+		.SETTO	R1
+		CMP	R0,R1
+		BLO	7$
+		.FETCH	#PROG_TOP,R3
+		BCS	7$
+		INC	R2
+2$:		.LOOKU	#RT_AREA,#0,R3
+		BCC	9$
+		TST	R2
+		BEQ	8$
+		.RELEA	R3
+		BR	8$
+7$:		INC	RT_UNLOAD
+8$:		SEC
+9$:		RETURN
+
+RT_NOMEM:	MOV	#RT_MEMORY,R4
+		BR	RT_BRPT
+RT_NOFILE:	MOV	#RT_MISSING,R4
+		TST	RT_UNLOAD
+		BEQ	RT_BRPT
+		MOV	#RT_NEEDLD,R4
+		BR	RT_BRPT
+RT_BADFILE:	MOV	#RT_BADSIZE,R4
+RT_BRPT:	JMP	RT_REPORT
+
+RT_UNLOAD:	.WORD	0
+RT_FILE:	.RAD50	/DK DUNE  DAT/
+RT_SYFILE:	.RAD50	/SY DUNE  DAT/
+RT_DSTAT:	.BLKW	4.
+RT_MEMORY:	.ASCIZ	/DUNE: low RAM (SET SL OFF)/
+RT_MISSING:	.ASCIZ	/DUNE: no DUNE.DAT/
+RT_NEEDLD:	.ASCIZ	/DUNE: LOAD dev/
+RT_BADSIZE:	.ASCIZ	/DUNE: bad DUNE.DAT/
+		.EVEN

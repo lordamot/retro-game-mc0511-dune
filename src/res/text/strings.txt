@@ -1,0 +1,48 @@
+# Dune II MC0511 - on-screen strings, compiled by tools/text_gen.py.
+# label|text ; encoding 32..95 ASCII, 96..127 Cyrillic.
+
+# S6 build/structure modal + multi-build status bar strings
+hint|A:OK     B:EXIT
+ready|READY
+slab|SLAB
+slab4|SLAB 2X2
+conyard|CONYARD
+starport|STARPORT
+ix|IX
+sandworm|SANDWORM
+palace|PALACE
+lfact|LT.FACT
+hfact|HVY.FACT
+hitech|HI-TECH
+wor|WOR
+windtrap|WINDTRAP
+barracks|BARRACKS
+refinery|REFINERY
+repair|REPAIR
+wall|WALL
+turret|TURRET
+rturret|R-TURRET
+silo|SILO
+outpost|OUTPOST
+carryall|CARRYALL
+infantry|INFANTRY
+troopers|TROOPERS
+soldier|SOLDIER
+trooper|TROOPER
+saboteur|SABOTEUR
+launcher|LAUNCHER
+deviator|DEVIATOR
+tank|TANK
+siege|SIEGE
+devast|DEVAST
+sonic|SONIC
+trike|TRIKE
+raider|RAIDER
+quad|QUAD
+harv|HARVEST
+mcv|MCV
+
+# S5 power status bar string (S9 end-modal + Pause strings live in src/ov_end.mac)
+lowpwr|LOW PWR
+upgrade|UPGRADE
+thopter|THOPTER

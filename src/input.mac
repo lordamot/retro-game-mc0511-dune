@@ -1,0 +1,29 @@
+; =========================================================================
+; input.mac - keyboard.  The PPU timer ISR publishes the key bitmap in
+; PP_KEYS_DATA (bits per src/defs.mac KEY_*) and the raw scancode of
+; the last press in PP_KEYCODE; the CPU only reads them.
+; =========================================================================
+
+; KEY_READ - R0 = the current key bitmap.
+KEY_READ:	MOV	PP_KEYS_DATA,R0
+		RETURN
+
+; KEY_FLUSH - wait until every key is released and latched press edges drain,
+; synchronizing on PPU PP_VSYNC_READY (TB_K1_SYNC) so PK_CODE is guaranteed
+; flushed before PP_KEYCODE is cleared.  Clobbers R0.
+KEY_FLUSH:	CALL	TB_K1_SYNC
+		TST	PP_KEYS_DATA
+		BNE	KEY_FLUSH
+		CALL	KEY_EDGE
+		BNE	KEY_FLUSH
+		CLR	PP_KEYCODE
+		RETURN
+
+; KEY_EDGE - R0 = keys that went DOWN since the last call (PPU-latched so
+; short taps during busy ticks are never dropped).  Strict single-owner
+; handoff: CPU only clears PP_KEYS_EDGE when nonzero; PPU only writes when 0.
+KEY_EDGE:	MOV	PP_KEYS_EDGE,R0
+		BEQ	1$
+		CLR	PP_KEYS_EDGE
+		TST	R0
+1$:		RETURN

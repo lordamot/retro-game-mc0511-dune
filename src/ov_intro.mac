@@ -1,0 +1,535 @@
+; =========================================================================
+; ov_intro.mac - Boot intro overlay (runs once at startup before Title):
+;   1. Russian/English credits splash (darkroom pattern) with Cyrillic 8x8
+;      font and real-time text-safe falling snowflakes (FE_STATE = -2).
+;   2. Virgin Interactive Entertainment & Westwood Studios opening screen
+;      in full 8-colour 3-plane art playing cartridge Front Bank Song 0
+;      (SONG_VIRGIN) (FE_STATE = -1).
+;
+; Assembled at .=OVI_BASE (= BATTLE_ARENA) by tools/build_dune.py and
+; streamed from DUNE.DAT (OVI_DAT_BLK) once at boot.  0 B battle RAM cost!
+; =========================================================================
+
+		.ASECT
+		.=OVI_BASE
+
+OI_SPL    = 1				; show greetings splash before the Virgin/Westwood screen
+OI_NSNOW  = 28.				; 12 foreground (1x2) + 16 distant (1x1)
+GB_BUF    = P0_STAGE			; 3,584 B (7-block) disk stream buffer
+GB_BLKS   = 7.
+GB_BYTES  = 3584.
+GB_WORDS  = 1792.
+
+OVI_ENTRY:
+		.IF NE,OI_SPL
+		CALL	OVI_SPLASH
+		.ENDC
+		JMP	OVI_VIRGIN
+
+; =========================================================================
+; 1. RUSSIAN / ENGLISH CREDITS SPLASH WITH FALLING SNOWFLAKES
+; =========================================================================
+OVI_SPLASH:
+		MOV	#-2,FE_STATE		; -2 = Boot Credits Splash
+		CALL	MUSIC_PAUSE
+		CALL	CLS_320
+		CALL	SET_COLORS
+		CLR	R0
+		CLR	R1
+		CALL	SCROLL_SET
+		CALL	PP_WAIT
+		CALL	TEXT_ON_MAP
+
+		; Render all centered Russian + English lines from INTRO_LINES
+		MOV	#INTRO_LINES,R3
+1$:		CLR	R0
+		BISB	(R3)+,R0		; col (255 = end)
+		CMP	R0,#255.
+		BEQ	2$
+		CLR	R1
+		BISB	(R3)+,R1		; y
+		CALL	OI_ADDR			; R5 = PF_BASE + y*PF_STRIDE + col
+		CLR	R2
+		BISB	(R3)+,R2		; color_id (0=sand, 1=white, 2=red)
+		ASL	R2
+		MOV	OI_CLRS(R2),R4
+		CALL	OI_TEXT_CYR		; advances R3 past trailing NUL
+		BR	1$
+2$:		; Draw "PRESS ANY KEY" prompt (pulses white <-> gold below)
+		MOV	#TXT_WHITE,R4
+		CALL	OI_DRAW_PAK
+		; Bottom status bar hint & baked VERSION string
+		CALL	TEXT_ON_BAR
+		MOV	#<BAR_BASE+<12.*BAR_STRIDE>+3>,R5
+		MOV	#T_OI_BAR1,R3
+		MOV	#TXT_SAND,R4
+		CALL	TEXT_AT
+		MOV	#<BAR_BASE+<44.*BAR_STRIDE>>,R5
+		ADD	#INTRO_VER_COL,R5
+		MOV	#INTRO_VER_STR,R3
+		MOV	#TXT_SAND,R4
+		CALL	TEXT_AT
+		CALL	TEXT_ON_MAP
+
+		; Initialize snowflakes & draw initial sky
+		CALL	OI_SNOW_INIT
+		CALL	OI_SNOW_DRAW
+		; Flush any leftover boot key before listening for any key
+		CALL	KEY_FLUSH
+		CLR	OI_TICK
+
+OS_LP:		CALL	OI_POLL_KEY
+		BNE	OS_DONE
+		INC	OI_TICK
+		BIT	#1,OI_TICK		; animate snowfall at 25 Hz (smooth!)
+		BNE	OS_LP
+		CALL	OI_SNOW_ERASE
+		; Pulse "PRESS ANY KEY" white <-> gold every 32 VSYNCs while sky erased
+		MOV	OI_TICK,R0
+		BIT	#37,R0
+		BNE	25$
+		MOV	#TXT_WHITE,R4
+		BIT	#40,R0
+		BEQ	3$
+		MOV	#TXT_SAND,R4
+3$:		CALL	OI_DRAW_PAK
+25$:		CALL	OI_SNOW_ADV
+		CALL	OI_SNOW_DRAW
+		BR	OS_LP
+
+OS_DONE:	RETURN			; OVI_VIRGIN immediately calls SONG_PRELOAD -> MUSIC_PAUSE
+
+; OI_POLL_KEY - wait VSYNC, exit to RT-11 on live/raw/latched STOP, else Z=0 if any key pressed.
+OI_POLL_KEY:	CALL	VSYNC
+		CALL	KEY_READ
+		BIT	#KEY_STOP,R0
+		BNE	9$
+		MOV	PP_KEYCODE,R1
+		BEQ	1$
+		CLR	PP_KEYCODE
+		CMP	R1,#4			; STOP scancode
+		BEQ	9$
+		RETURN				; Z=0 -> advance screen
+1$:		CALL	KEY_EDGE
+		BEQ	2$
+		BIT	#KEY_STOP,R0
+		BNE	9$
+2$:		TST	R0
+		RETURN
+9$:		JMP	RT_EXIT
+
+OI_DRAW_PAK:	MOV	#13.,R0
+		MOV	#198.,R1
+		CALL	OI_ADDR
+		MOV	#T_OI_PAK,R3
+		JMP	TEXT_AT
+
+; ---- Cyrillic + ASCII 8x8 text renderer (R3 -> NUL-term, R5 = VRAM, R4 = clr)
+OI_TEXT_CYR:	MOV	R4,OI_CLR
+		MOV	#176640,R0
+1$:		CLR	R2
+		BISB	(R3)+,R2
+		BEQ	9$
+		CMP	R2,#96.
+		BLO	2$
+		SUB	#96.,R2
+		ASH	#3,R2
+		ADD	#INTRO_CYR_FONT,R2
+		BR	3$
+2$:		SUB	#32.,R2
+		ASH	#3,R2
+		ADD	#FONT8,R2
+3$:		MOV	R5,-(SP)
+		MOV	#8.,R4
+4$:		MOV	R5,@R0
+		CLR	R1
+		BISB	(R2),R1
+		BIT	#400,OI_CLR
+		BEQ	44$			; TXT_SAND: plane 1 only
+		SWAB	R1
+		BIT	#1,OI_CLR
+		BEQ	44$			; TXT_RED: plane 2 only
+		BISB	(R2),R1			; TXT_WHITE: planes 1+2 (0 stack ops)
+44$:		INC	R2
+		MOV	R1,@#176642
+		ADD	#PF_STRIDE,R5
+		SOB	R4,4$
+		MOV	(SP)+,R5
+		INC	R5
+		BR	1$
+9$:		RETURN
+
+; ---- Text-safe falling snowflakes (28 flakes: 12 foreground 1x2, 16 distant 1x1)
+; Record (8 B): +0 x(w), +2 y(w), +4 cfg(lo=speed 1/2, hi=phase), +6 drawn(w)
+OI_SNOW_INIT:	MOV	#OI_SNOW,R4
+		MOV	#OI_SEED,R2
+		CLR	R3			; index 0..OI_NSNOW-1
+1$:		MOV	(R2)+,(R4)+		; x
+		MOV	(R2)+,(R4)+		; y
+		MOV	R3,R0
+		SWAB	R0			; hi byte = phase
+		INC	R0			; lo byte = speed 1 (distant)
+		CMP	R3,#12.
+		BGE	2$
+		INC	R0			; foreground flakes: speed 2 + 1x2 size
+2$:		MOV	R0,(R4)+		; cfg
+		CLR	(R4)+			; drawn = 0
+		INC	R3
+		CMP	R3,#OI_NSNOW
+		BLT	1$
+		RETURN
+
+; Erase previously plotted flake pixels in reverse order (only bits we set!)
+OI_SNOW_ERASE:	MOV	#<OI_SNOW+<<OI_NSNOW-1>*8.>>,R4
+		MOV	#OI_NSNOW,R2
+1$:		MOV	6(R4),R0		; drawn mask
+		BEQ	3$
+		MOV	R2,-(SP)
+		MOV	(R4),R0			; x
+		MOV	2(R4),R1		; y
+		CALL	OI_PX_ADDR		; R5 = VRAM addr, R3 = OI_BMASK[x&7]
+		BIT	#1,6(R4)
+		BEQ	2$
+		MOV	R5,@#176640
+		MOV	@#176642,R1
+		BIC	R3,R1
+		MOV	R1,@#176642
+2$:		BIT	#2,6(R4)
+		BEQ	25$
+		ADD	#PF_STRIDE,R5
+		MOV	R5,@#176640
+		MOV	@#176642,R1
+		BIC	R3,R1
+		MOV	R1,@#176642
+25$:		CLR	6(R4)
+		MOV	(SP)+,R2
+3$:		SUB	#8.,R4
+		SOB	R2,1$
+		RETURN
+
+; Advance snowflake positions with speed + gentle sinusoidal wind sway
+OI_SNOW_ADV:	MOV	#OI_SNOW,R4
+		MOV	#OI_NSNOW,R2
+1$:		CLR	R0
+		BISB	4(R4),R0		; speed (1 or 2)
+		ADD	R0,2(R4)		; y += speed
+		CMP	2(R4),#224.
+		BLT	2$
+		SUB	#224.,2(R4)
+2$:		; Horizontal sway every 2nd step (4 VSYNCs)
+		BIT	#2,OI_TICK
+		BNE	4$
+		MOV	2(R4),R0
+		ASH	#-4,R0			; y >> 4
+		MOVB	5(R4),R1		; phase
+		ADD	R1,R0
+		BIC	#177760,R0		; 0..15
+		MOVB	OI_SWAY(R0),R0		; signed -1, 0, +1
+		ADD	R0,(R4)
+		BPL	3$
+		ADD	#320.,(R4)
+		BR	4$
+3$:		CMP	(R4),#320.
+		BLT	4$
+		SUB	#320.,(R4)
+4$:		ADD	#8.,R4
+		SOB	R2,1$
+		RETURN
+
+; Plot snowflakes onto empty black pixels only (never overwrites text ink!)
+OI_SNOW_DRAW:	MOV	#OI_SNOW,R4
+		CLR	OI_I
+1$:		MOV	(R4),R0			; x
+		MOV	2(R4),R1		; y
+		CALL	OI_PX_ADDR		; R5 = VRAM addr, R3 = OI_BMASK[x&7]
+		CLR	6(R4)
+		MOV	R5,@#176640
+		MOV	@#176642,R1
+		BIT	R3,R1			; pixel empty in both Plane 1 & 2?
+		BNE	2$
+		BIS	R3,R1
+		MOV	R1,@#176642
+		BIS	#1,6(R4)
+2$:		CMP	OI_I,#12.		; foreground flakes get 2nd pixel below
+		BGE	3$
+		CMP	2(R4),#223.
+		BGE	3$
+		ADD	#PF_STRIDE,R5
+		MOV	R5,@#176640
+		MOV	@#176642,R1
+		BIT	R3,R1
+		BNE	3$
+		BIS	R3,R1
+		MOV	R1,@#176642
+		BIS	#2,6(R4)
+3$:		ADD	#8.,R4
+		INC	OI_I
+		CMP	OI_I,#OI_NSNOW
+		BLT	1$
+		RETURN
+
+; OI_PX_ADDR - R0 = x (0..319), R1 = y (0..223) -> R5 = VRAM addr, R3 = bitmask.
+OI_PX_ADDR:	MOV	R0,R3
+		BIC	#177770,R3		; x & 7
+		ASL	R3
+		MOV	OI_BMASK(R3),R3
+		ASH	#-3,R0			; col = x >> 3
+		BIC	#177700,R0
+; OI_ADDR - R0 = col (0..39), R1 = y (0..223) -> R5 = PF_BASE + y*PF_STRIDE + col.
+OI_ADDR:	MOV	R1,R5
+		MUL	#PF_STRIDE,R5
+		ADD	#PF_BASE,R5
+		ADD	R0,R5
+		RETURN
+
+; =========================================================================
+; 2. VIRGIN INTERACTIVE & WESTWOOD STUDIOS OPENING SCREEN (+ SONG_VIRGIN)
+; =========================================================================
+OVI_VIRGIN:
+		MOV	#-1,FE_STATE		; -1 = Virgin & Westwood Intro
+		CALL	MUSIC_PAUSE
+		CALL	CLS_320
+		CALL	SET_COLORS
+		CLR	R0
+		CLR	R1
+		CALL	SCROLL_SET
+		CALL	PP_WAIT
+		MOV	#SONG_VIRGIN,R0
+		CALL	SONG_PRELOAD		; mute + stream Front Bank Song 0
+		CALL	TEXT_ON_MAP
+
+		; Subtle space starfield along left/right margins
+		MOV	#OI_VSTARS,R2
+1$:		MOV	(R2)+,R0
+		BMI	2$
+		MOV	(R2)+,R1
+		CALL	OI_ADDR
+		MOV	R5,@#176640
+		MOV	#401,@#176642
+		BR	1$
+2$:		; Stream & blit 8-colour 3-plane Virgin + Westwood + Copyright IMG3
+		MOV	#VIRGIN_IMG_BLK,R0
+		CALL	OI_BLIT_IMG3
+
+		; Bottom status bar hint
+		CALL	TEXT_ON_BAR
+		MOV	#<BAR_BASE+<12.*BAR_STRIDE>+2>,R5
+		MOV	#T_OI_BAR2,R3
+		MOV	#TXT_SAND,R4
+		CALL	TEXT_AT
+		CALL	TEXT_ON_MAP
+
+		; Flush keys & start Virgin opening song (gated on AY_FOUND & FE_OPT_MUS)
+		CALL	KEY_FLUSH
+		CALL	MUSIC_RESUME
+		MOV	#1200.,OI_TICK		; ~24 s auto-advance (any key skips)
+
+OV_LP:		CALL	OI_POLL_KEY
+		BNE	OV_DONE
+		DEC	OI_TICK
+		BNE	OV_LP
+
+OV_DONE:	CALL	MUSIC_PAUSE
+		JMP	KEY_FLUSH
+
+; =========================================================================
+; Streamed 8-colour 3-plane IMG3 blitter (DUNE.DAT block R0 -> PF_BASE)
+; Format: col0(b), y0(b), w_cols(b, even), h_rows(b), p12 word-RLE, p0 byte-RLE
+; Uses GB_BUF (P0_STAGE) and P0_ROWBUF/P0_ROWBUF2 (SPR_MSCRATCH+0..79).
+; =========================================================================
+OI_BLIT_IMG3:	MOV	R0,GB_BLK
+		MOV	#VIRGIN_IMG_BLKS,GB_REM
+		MOV	#GB_BUF+GB_BYTES,GB_PTR
+		CLR	GB_SYNC
+		CLR	I3_ROW			; guard GB_BYTE latch restore during header read
+		CALL	GB_BYTE
+		MOV	R0,I3_COL0
+		CALL	GB_BYTE
+		MOV	R0,I3_Y0
+		CALL	GB_BYTE
+		MOV	R0,I3_W
+		ASR	R0
+		MOV	R0,I3_W2		; w_cols / 2 words per P0 row
+		CALL	GB_BYTE			; skip h_rows (RLE has end sentinel)
+		MOV	I3_COL0,R0
+		MOV	I3_Y0,R1
+		CALL	OI_ADDR			; R5 = start VRAM addr
+		MOV	R5,I3_BASE
+		MOV	R5,I3_ROW
+		MOV	R5,@#176640		; latch once per row!
+		CLR	I3_CX
+
+		; Pass 1: Planes 1+2 word-RLE -> @#176640/@#176642
+I3_P12:		CALL	GB_BYTE
+		TST	R0
+		BEQ	I3_P0_ST
+		BIT	#200,R0
+		BNE	I3_12LIT
+		MOV	R0,I3_CNT
+		CALL	GB_WORD
+		MOV	R0,I3_VAL
+1$:		MOV	I3_VAL,R1
+		CALL	I3_PUT12
+		DEC	I3_CNT
+		BNE	1$
+		BR	I3_P12
+I3_12LIT:	MOV	#256.,I3_CNT
+		SUB	R0,I3_CNT
+2$:		CALL	GB_WORD
+		MOV	R0,R1
+		CALL	I3_PUT12
+		DEC	I3_CNT
+		BNE	2$
+		BR	I3_P12
+
+I3_PUT12:	MOV	R1,@#176642
+		INC	@#176640
+		INC	I3_CX
+		CMP	I3_CX,I3_W
+		BLT	1$
+		CLR	I3_CX
+		ADD	#PF_STRIDE,I3_ROW
+		MOV	I3_ROW,@#176640
+1$:		RETURN
+
+		; Pass 2: Plane 0 byte-RLE -> ping-pong P0_ROWBUF -> COMMAND_7 -> RAM0
+I3_P0_ST:	MOV	I3_BASE,I3_ROW
+		MOV	#P0_ROWBUF,I3_BUF
+		MOV	#P0_ROWBUF,I3_BP
+		MOV	I3_W,I3_CX
+		MOV	I3_W2,TILESET_WORDS	; hoist invariant word count
+		CLR	I3_OR
+I3_P0:		CALL	GB_BYTE
+		TST	R0
+		BEQ	I3_DONE
+		BIT	#200,R0
+		BNE	I3_0LIT
+		MOV	R0,I3_CNT
+		CALL	GB_BYTE
+		MOV	R0,I3_VAL
+1$:		MOV	I3_VAL,R1
+		CALL	I3_PUT0
+		DEC	I3_CNT
+		BNE	1$
+		BR	I3_P0
+I3_0LIT:	MOV	#256.,I3_CNT
+		SUB	R0,I3_CNT
+2$:		CALL	GB_BYTE
+		MOV	R0,R1
+		CALL	I3_PUT0
+		DEC	I3_CNT
+		BNE	2$
+		BR	I3_P0
+
+I3_PUT0:	MOVB	R1,@I3_BP
+		INC	I3_BP
+		BISB	R1,I3_OR
+		DEC	I3_CX
+		BNE	1$
+		TSTB	I3_OR			; skip all-zero P0 rows (36% of Virgin!)
+		BEQ	2$
+		TST	GB_SYNC			; lazy TB_K1_SYNC once after .READW
+		BEQ	3$
+		CALL	TB_K1_SYNC
+		CLR	GB_SYNC
+3$:		CALL	PP_WAIT			; wait prev row's COMMAND_7 before swap
+		MOV	I3_BUF,R0
+		CLC
+		ROR	R0			; unsigned CPU word addr (safe >= 100000!)
+		MOV	R0,TILESET_SRC
+		MOV	I3_ROW,TILESET_DST
+		CALL	SEND_TILESET		; async upload while CPU decodes next row
+		MOV	#P0_ROWBUF2,R0
+		CMP	I3_BUF,#P0_ROWBUF
+		BEQ	4$
+		MOV	#P0_ROWBUF,R0
+4$:		MOV	R0,I3_BUF
+2$:		ADD	#PF_STRIDE,I3_ROW
+		MOV	I3_BUF,I3_BP
+		MOV	I3_W,I3_CX
+		CLR	I3_OR
+1$:		RETURN
+I3_DONE:	JMP	PP_WAIT			; VSYNC in OI_POLL_KEY re-hooks K1 before any K1 cmd
+
+; Buffered 7-block DUNE.DAT reader (GB_BLK, GB_REM, GB_PTR -> R0 unsigned byte)
+GB_BYTE:	CMP	GB_PTR,#GB_BUF+GB_BYTES
+		BLO	1$
+		MOV	R1,-(SP)
+		MOV	R2,-(SP)
+		MOV	R3,-(SP)
+		MOV	#GB_BLKS,R1
+		CMP	R1,GB_REM
+		BLE	10$
+		MOV	GB_REM,R1		; clamp final chunk to remaining asset blocks!
+10$:		SUB	R1,GB_REM
+		MOV	R1,-(SP)		; blocks read (1..7)
+		SWAB	R1			; * 256 words/block
+		MOV	GB_BLK,R2
+		MOV	#GB_BUF,R3
+		CALL	RT_READ_TO
+		MOV	#1,GB_SYNC		; defer TB_K1_SYNC until Pass 2 P0 upload!
+		ADD	(SP)+,GB_BLK
+		MOV	#GB_BUF,GB_PTR
+		TST	I3_ROW			; restore VRAM latch in case driver touched it
+		BEQ	11$
+		MOV	I3_ROW,R1
+		ADD	I3_CX,R1
+		MOV	R1,@#176640
+11$:		MOV	(SP)+,R3
+		MOV	(SP)+,R2
+		MOV	(SP)+,R1
+1$:		CLR	R0
+		BISB	@GB_PTR,R0
+		INC	GB_PTR
+		RETURN
+
+GB_WORD:	CALL	GB_BYTE
+		MOV	R0,-(SP)
+		CALL	GB_BYTE
+		SWAB	R0
+		BIS	(SP)+,R0
+		RETURN
+
+; ---- static tables & strings --------------------------------------------
+OI_CLRS:	.WORD	TXT_SAND,TXT_WHITE,TXT_RED
+OI_BMASK:	.WORD	000401,001002,002004,004010,010020,020040,040100,100200
+OI_SWAY:	.BYTE	0,1,1,1,0,0,-1,-1,-1,-1,0,0,1,1,0,0
+		.EVEN
+OI_SEED:	.WORD	18.,12.,  52.,88.,  95.,34., 138.,156., 184.,24., 228.,110.
+		.WORD  268.,46., 304.,172., 28.,196.,  74.,142., 162.,78., 250.,204.
+		.WORD   10.,62.,  42.,176.,  66.,18.,  86.,210., 114.,98., 126.,42.
+		.WORD  150.,188., 174.,130., 198.,64., 212.,164., 238.,30., 260.,118.
+		.WORD  282.,84., 296.,200., 312.,52., 104.,168.
+OI_VSTARS:	.WORD	1.,14., 2.,66., 3.,140., 1.,196., 2.,112., 3.,24.
+		.WORD  37.,18., 38.,74., 36.,132., 38.,188., 37.,102., 36.,42.
+		.WORD	2.,214., 37.,210., -1
+
+T_OI_PAK:	.ASCIZ	/PRESS ANY KEY/
+T_OI_BAR1:	.ASCIZ	/ANY KEY: CONTINUE     STOP: EXIT/
+T_OI_BAR2:	.ASCIZ	/PRESS ANY KEY TO CONTINUE  STOP: EXIT/
+		.EVEN
+
+; ---- overlay scratch (all vars alias idle TILE_SCRATCH / SPR_MSCRATCH)
+OI_SNOW    = TILE_SCRATCH+0.		; 28 * 8 = 224 B (0..223)
+OI_CLR     = TILE_SCRATCH+224.
+OI_TICK    = TILE_SCRATCH+226.
+OI_I       = TILE_SCRATCH+228.
+GB_BLK     = TILE_SCRATCH+230.
+GB_REM     = TILE_SCRATCH+232.
+GB_PTR     = TILE_SCRATCH+234.
+GB_SYNC    = TILE_SCRATCH+236.
+I3_COL0    = TILE_SCRATCH+238.
+I3_Y0      = TILE_SCRATCH+240.
+I3_W       = TILE_SCRATCH+242.
+I3_W2      = TILE_SCRATCH+244.
+I3_BASE    = TILE_SCRATCH+246.
+I3_ROW     = TILE_SCRATCH+248.
+I3_BUF     = TILE_SCRATCH+250.
+I3_OR      = TILE_SCRATCH+252.
+I3_CX      = TILE_SCRATCH+254.
+P0_ROWBUF  = SPR_MSCRATCH+0.		; 40 B ping-pong Plane 0 row buf A
+P0_ROWBUF2 = SPR_MSCRATCH+40.		; 40 B ping-pong Plane 0 row buf B
+I3_BP      = SPR_MSCRATCH+88.		; (+80..87 reserved for BANK_STREAM)
+I3_CNT     = SPR_MSCRATCH+90.
+I3_VAL     = SPR_MSCRATCH+92.
+		.EVEN

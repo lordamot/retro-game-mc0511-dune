@@ -1,0 +1,96 @@
+# Dune II (Mega Drive) - Game Song 9: 'Chosen Destiny' (Title / House Select / Options / Password)
+# Extracted from orig/dune2.gen via sega_driver.py (game bank, song 9).
+tempo 143
+bars 20
+
+order 0 0 1 1 0 1 1 1 1 2 3 4 5 6 7 8 9 10 11 2 12
+order 1 1 1 0 2 1 13 14 15 1 16 17 18 19 20 21 22 23 24 25 26
+order 2 1 27 28 29 1 30 31 32 1 33 33 34 35 20 36 22 37 38 39 40
+order 3 41 1 29 0 1 42 43 44 1 45 46 47 48 49 50 51 52 53 54 55
+order 4 56 1 1 57 1 58 59 57 1 60 61 62 63 64 65 66 67 68 69 70
+order 5 1 71 72 1 1 73 74 75 1 76 76 74 77 78 79 80 81 82 83 77
+
+pat 00 @pad C-2:2 W30
+pat 01 W32
+pat 02 OFF W31
+pat 03 @pad D#2:2 W30
+pat 04 @pad F#2:2 W30
+pat 05 @pad F-2:2 W14 G#2:2 W14
+pat 06 @pad A-2:2 W30
+pat 07 @pad B-2:2 W14 D-3:2 W14
+pat 08 @pad G#2:2 W14 OFF W15
+pat 09 @pad C#3:2 W14 E-3:2 W14
+pat 10 @pad A#2:2 W14 OFF W15
+pat 11 @pad D#3:2 W30
+pat 12 @pad D-2:2 W30
+pat 13 @harm D#4:2 W30
+pat 14 @harm C#4:2 W30
+pat 15 @bass_p C-1:2 W30
+pat 16 @synth A#3:2 W30
+pat 17 @synth A-3:2 W30
+pat 18 @synth B-3:2 W30
+pat 19 @synth C-4:2 W30
+pat 20 @synth F#5:2 W14 D-5:2 W14
+pat 21 @synth D#5:2 W14 @pad G#4:2 W14
+pat 22 @synth G#5:2 W14 E-5:2 W14
+pat 23 @synth F-5:2 W14 @pad A#4:2 W14
+pat 24 @arp_ec A#4:2 W30
+pat 25 @arp_ec F#4:2 W30
+pat 26 @harm F-4:2 W30
+pat 27 @pad C-5:2 W14 D#5:2 W14
+pat 28 @pad D-5:2 W30
+pat 29 W16 OFF W15
+pat 30 @arp G-4:2 W30
+pat 31 @arp G#4:2 W30
+pat 32 @harm C-3:2 W30
+pat 33 @pad F#4:2 W30
+pat 34 @pad G#4:2 W30
+pat 35 @pad A-4:2 W30
+pat 36 @synth D#5:2 W30
+pat 37 @synth F-5:2 W30
+pat 38 W4 @arp A#5:2 W10 A-5:2 W6 F-5:2 W6
+pat 39 W8 @arp F#5:2 W6 B-4:2 W6 A#4:2 W6
+pat 40 @arp A-4:2 W30
+pat 41 W8 @pad C-2:2 W22
+pat 42 @pad C-5:2 W14 G-5:2 W14
+pat 43 @pad G#5:2 W30
+pat 44 @harm C-2:2 W30
+pat 45 @synth C-6:2 B-5:2 G-5:2 F#5:2 A-5:2 A#5:2 D-6:2 D#6:2 A#5:2 A-5:2 F-5:2 E-5:2 G#5:2 A-5:2 C#6:2 D-6:2
+pat 46 @synth G#5:2 G-5:2 D#5:2 D-5:2 G-5:2 G#5:2 C-6:2 C#6:2 F#5:2 F-5:2 C#5:2 C-5:2 F#5:2 G-5:2 B-5:2 C-6:2
+pat 47 @synth D-4:2 W30
+pat 48 @synth E-4:2 W30
+pat 49 @pad D-4:2 W6 C#4:2 W2 B-3:2 W2 F#3:2 W14
+pat 50 @pad G#3:2 W14 OFF W15
+pat 51 @pad E-4:2 W6 D#4:2 W2 C#4:2 W2 G#3:2 W14
+pat 52 @pad A#3:2 W14 OFF W15
+pat 53 @arp D#2:2 W30
+pat 54 @arp D#2:2 W22 D#2:2 W6
+pat 55 @arp D-2:2 W30
+pat 56 W10 @arp_ec C-2:2 W20
+pat 57 W2 @arp_ec C-2:2 W28
+pat 58 W2 @arp_ec C-5:2 W14 G-5:2 W12
+pat 59 W2 @arp_ec G#5:2 W28
+pat 60 W2 @arp_ec C-6:2 B-5:2 G-5:2 F#5:2 A-5:2 A#5:2 D-6:2 D#6:2 A#5:2 A-5:2 F-5:2 E-5:2 G#5:2 A-5:2 C#6:2
+pat 61 @arp_ec D-6:2 G#5:2 G-5:2 D#5:2 D-5:2 G-5:2 G#5:2 C-6:2 C#6:2 F#5:2 F-5:2 C#5:2 C-5:2 F#5:2 G-5:2 B-5:2
+pat 62 @arp_ec C-6:2 D-4:2 W28
+pat 63 W2 @arp_ec E-4:2 W28
+pat 64 W2 @arp_ec D-4:2 W6 C#4:2 W2 B-3:2 W2 F#3:2 W12
+pat 65 W2 @arp_ec G#3:2 W28
+pat 66 W2 @arp_ec E-4:2 W6 D#4:2 W2 C#4:2 W2 G#3:2 W12
+pat 67 W2 @arp_ec A#3:2 W28
+pat 68 W2 @arp_ec D#2:2 W28
+pat 69 W2 @arp_ec D#2:2 W22 D#2:2 W4
+pat 70 W2 @arp_ec D-2:2 W28
+pat 71 W4 @lead_ec C-4:2 W14 D#4:2 W10
+pat 72 W4 @lead_ec D-4:2 W26
+pat 73 W4 @lead_ec G-5:2 W26
+pat 74 W4 @lead_ec G#5:2 W26
+pat 75 W4 @lead_ec C-4:2 W26
+pat 76 W4 @lead_ec F#5:2 W26
+pat 77 W4 @lead_ec A-5:2 W26
+pat 78 W4 @lead_ec F#4:2 W14 D-4:2 W10
+pat 79 W4 @lead_ec D#4:2 W26
+pat 80 W4 @lead_ec G#4:2 W14 E-4:2 W10
+pat 81 W4 @lead_ec F-4:2 W26
+pat 82 W8 @lead_ec A#4:2 W10 A-4:2 W6 F-4:2 W2
+pat 83 W12 @lead_ec F#4:2 W6 B-5:2 W6 A#5:2 W2

@@ -1,0 +1,627 @@
+; =========================================================================
+; move.mac - S3 ground movement (battle slice).
+;
+; Faithful to the cartridge's movement rules (spec S3), mirrored by the
+; host model tools/s3_model.py which verify cross-checks against:
+;   * a movement tick every 3 frames (S1's unit_move_tick timer);
+;   * plan -> turn on the spot -> start step -> accumulator carries;
+;   * tile_direction_packed (the rom $0115A2 table + bit tests);
+;   * unit_set_speed with the +$50 rounding and v>=16 saturation;
+;   * fixed 32/28 per-carry offsets (West 31), arrival snap at d<=12;
+;   * speed by terrain: LAND_OF[tile] -> MOV_LAND[type].movementType.
+;
+; Routing is straight-at-goal this slice (re-planned each square); an
+; impassable square ahead gives the route up.  The obstacle path finder
+; (path_find / follow_edge / smooth) is the next increment.
+;
+; Change-only rendering: the old footprint is repaired and the unit
+; re-flagged only when its draw position (8px-snapped x, exact y) or its
+; facing changes.
+; =========================================================================
+
+MV_DIV = 3.			; frames per movement tick (S1)
+
+; GIVE_ORDER - the selected unit moves to the cursor's square, then deselects.
+GIVE_ORDER:
+	MOV	SELECTED,R0
+	BMI	GO_RT
+	MOV	#-1,SELECTED
+	CALL	UNIT_AT			; R0 = unit record
+	CLR	U_REFINE(R0)
+	MOV	R0,-(SP)
+	CALL	SFX_CLK			; R0 dead before CUR_CELL
+	CALL	CUR_CELL		; R0=gx, R1=gy
+	MOV	R1,R2
+	MOV	R0,R1
+	MOV	(SP)+,R0
+; UNIT_MOVE_TO - R0 = unit, R1 = gx, R2 = gy: clear harvest dust/orders & plan move.
+UNIT_MOVE_TO:
+	MOV	R1,U_GOALX(R0)
+	MOV	R2,U_GOALY(R0)
+	CALL	HARV_CLEAR_DUST		; preserves R0, never reads U_GOALX/Y!
+	MOVB	#ACT_MOVE,U_ACTION(R0)
+	CLR	U_TARGATK(R0)
+	CLR	U_TARGMOV(R0)
+	CLR	U_DELAY(R0)
+	BIS	#4,O_FLAGS(R0)
+	TSTB	U_SPEED(R0)		; mid-step? finish current cell, then PLAN re-plans
+	BEQ	1$
+	CLR	U_ROUTEI(R0)		; clears both U_ROUTEI (58) & U_ROUTEN (59)
+	RETURN
+1$:	CLR	U_DESTX(R0)
+	CLR	U_DESTY(R0)
+	CLRB	U_SPDREM(R0)
+	MOVB	U_FACE(R0),U_TFACE(R0)
+	CLRB	U_TSPD(R0)
+	CALL	PATH_FIND		; plan U_ROUTE towards the goal (preserves R0)
+	TSTB	U_ROUTEN(R0)
+	BNE	GO_RT
+SET_IDLE_ACT:				; unreachable/arrived: Harvester->STOP, else GUARD
+	MOVB	#ACT_GUARD,R1
+	CMPB	O_TYPE(R0),#HARV_TYPE
+	BNE	2$
+	MOVB	#ACT_STOP,R1
+2$:	MOVB	R1,U_ACTION(R0)
+GO_RT:	RETURN
+
+; MOVE_TICK - called every MV_DIV frames by BATTLE_SCHED.
+MOVE_TICK:
+	JSR	R5,FOR_UNITS
+	.WORD	MV_ONE
+	RETURN
+MV_ONE:	BIT	#10,O_FLAGS(R0)
+	BNE	MV_RT			; docked Harvester: hidden, not stepped
+	TSTB	U_FIREDEL(R0)
+	BEQ	10$
+	DECB	U_FIREDEL(R0)
+10$:	MOVB	O_TYPE(R0),R1		; 0..1 flyers, 18..24 projectiles, rest ground
+	CMP	R1,#1
+	BGT	101$
+	JMP	CARRY_TICK
+101$:	CMP	R1,#18.
+	BLT	105$
+	CMP	R1,#24.
+	BLE	11$
+105$:	TSTB	U_TSPD(R0)
+	BEQ	106$
+	JMP	COMBAT_TURN
+106$:	; Any mid-step ground unit (U_SPEED != 0) always finishes its current
+	; cell cleanly; otherwise step ACT_MOVE or mobile orders with a route.
+	TSTB	U_SPEED(R0)
+	BNE	STEP_UNIT3
+	MOVB	U_ACTION(R0),R1
+	CMP	R1,#ACT_MOVE
+	BEQ	STEP_UNIT3
+	CMP	R1,#ACT_ATTACK
+	BEQ	125$
+	CMP	R1,#ACT_HUNT
+	BEQ	125$
+	CMP	R1,#ACT_AREAGUARD
+	BNE	MV_RT
+125$:	CMPB	U_ROUTEI(R0),U_ROUTEN(R0)
+	BGE	MV_RT
+	BR	STEP_UNIT3
+11$:	JMP	BULLET_TICK
+MV_RT:	RETURN
+MV_CLK:	.WORD	0
+
+; STEP_UNIT3 - R0 = unit record.  One movement tick of plan/turn/step/move.
+; Fast-exits PLAN and non-carry mid-step ticks BEFORE SAVE_MOX/SPR_FOOT.
+; The record stays at (SP) throughout; helpers reload it from there.
+STEP_UNIT3:
+	TSTB	U_SPEED(R0)
+	BEQ	PLAN
+	CLR	R1
+	BISB	U_SPDREM(R0),R1
+	CLR	R2
+	BISB	U_SPDPT(R0),R2
+	ADD	R2,R1
+	MOVB	R1,U_SPDREM(R0)
+	CMP	R1,#256.
+	BLT	MV_RT
+	MOV	R0,-(SP)
+	MOVB	O_TYPE(R0),MV_TY	; mover identity across slot reuse
+	CALL	OBJ_XY
+	MOV	R1,MO_CX		; track cell for S8 unfog-on-enter
+	MOV	R2,MO_CY
+	CALL	SAVE_MOX		; old footprint
+	MOV	(SP),R0
+	JMP	MOVE_PHASE
+
+	; ---- plan: follow the planned route (path.mac), re-planning
+	;      when the 16-step buffer runs out before reaching the goal ---
+PLAN:
+	MOV	R0,-(SP)
+	MOVB	U_ROUTEI(R0),R1
+	CMPB	R1,U_ROUTEN(R0)
+	BLT	PLAN_STEP
+	; route exhausted: check whether we reached (U_GOALX, U_GOALY)
+	MOVB	O_POSX+1(R0),R1
+	CMP	R1,U_GOALX(R0)
+	BNE	5$
+	MOVB	O_POSY+1(R0),R1
+	CMP	R1,U_GOALY(R0)
+	BEQ	PLAN_DONE		; arrived at goal
+5$:	CALL	PATH_FIND		; >16-step order: plan next 16 steps
+	MOV	(SP),R0
+	TSTB	U_ROUTEN(R0)
+	BEQ	PLAN_DONE		; truly unreachable: stop
+	CLR	R1			; U_ROUTEI is 0 after PATH_FIND
+	BR	PLAN_STEP
+PLAN_DONE:
+	CMPB	U_ACTION(R0),#ACT_MOVE	; persistent orders (Hunt/AreaGuard/Attack) keep order
+	BNE	65$
+	TST	U_TARGATK(R0)		; attacking a moving enemy?
+	BEQ	7$
+	CLRB	U_ACTION(R0)		; ACT_ATTACK (0): let COMBAT_UNIT re-check range
+	JMP	DONE
+7$:	CALL	SET_IDLE_ACT		; Harvesters -> STOP, fighters -> GUARD
+65$:	JMP	DONE
+PLAN_STEP:
+	MOV	R0,R3
+	ADD	#U_ROUTE,R3
+	ADD	R1,R3
+	MOVB	(R3),R0
+	ASH	#5,R0			; heading = d*32
+	MOV	(SP),R1
+	MOVB	R0,U_TFACE(R1)
+	MOVB	U_FACE(R1),R2
+	CMPB	R0,R2			; already facing step dir (~75% of steps)?
+	BNE	10$
+	CLRB	U_TSPD(R1)
+	BR	START_STEP
+10$:	MOV	R0,R3
+	CALL	ANG_DIFF		; R3 = signed diff (nonzero!)
+	MOVB	O_TYPE(R1),R2
+	ASH	#3,R2
+	MOVB	MOV_UNIT+1(R2),R2	; turningSpeed
+	ASL	R2			; *4
+	ASL	R2
+	TST	R3
+	BPL	12$
+	NEG	R2
+12$:	MOVB	R2,U_TSPD(R1)
+
+	; ---- turn on the spot via COMBAT_TURN (octant-only redraw) --
+	MOV	(SP)+,R0
+	JMP	COMBAT_TURN
+
+	; ---- start a step into the next square ---------------------
+START_STEP:
+	MOV	(SP),R0
+	CLR	R4
+	BISB	U_TFACE(R0),R4
+	ASH	#-5,R4			; direction octant
+	CALL	OBJ_XY			; R1=cx, R2=cy
+	MOVB	STEP8X(R4),R3
+	ADD	R3,R1			; next square x
+	MOVB	STEP8Y(R4),R3
+	ADD	R3,R2			; next square y
+	CMP	R1,MIS_MAP_W		; unsigned: rejects <0 and >=W
+	BHIS	GIVEUP
+	CMP	R2,MIS_MAP_W
+	BHIS	GIVEUP
+	MOV	R2,R4
+	ASH	#6,R4
+	ADD	R1,R4			; square index (64-wide)
+	MOV	R4,-(SP)		; save next_sq across terrain/occ check
+	MOV	R4,R1
+	CALL	LAND_AT_SQ		; R1 = landscape type
+	CMP	R1,#377
+	BEQ	GIVEUP_P		; not ground
+	MOV	R1,R4
+	ASH	#3,R4
+	CALL	MOV_OF_U		; R3 = &MOV_UNIT[type] (preserves R0,R4)
+	MOVB	(R3),R5			; movementType
+	ADD	R5,R4
+	CLR	R1
+	BISB	MOV_LAND(R4),R1		; landscape speed s
+	BEQ	GIVEUP_P		; impassable
+	; ground-unit collision check on next_sq
+	MOV	(SP),R4			; R4 = next_sq (keep on stack for U_DESTX/Y!)
+	MOV	R1,-(SP)		; save terrain speed s
+	MOV	R4,R0
+	MOV	4(SP),R1		; self unit record
+	CALL	UNIT_OCC
+	BEQ	SS_FREE
+	ADD	#4,SP			; discard speed & next_sq
+SS_BLK:	MOV	(SP),R0
+	MOV	U_GOALY(R0),R2
+	ASH	#6,R2
+	ADD	U_GOALX(R0),R2
+	CMP	R4,R2			; blocked right at goal -> stop beside it (no delay!)
+	BEQ	GIVEUP_G
+	CALL	PATH_FIND		; dynamic obstacle (unit or new struct/wall): replan!
+	MOV	(SP),R0
+	TSTB	U_ROUTEN(R0)
+	BEQ	GIVEUP
+	JMP	DONE
+GIVEUP_P:
+	MOV	(SP)+,R4		; pop saved next_sq -> stop at goal or replan around!
+	BR	SS_BLK
+SS_FREE:
+	MOV	(SP)+,R5		; restore terrain speed s
+	MOV	(SP)+,R4		; restore next_sq (y<<6|x)
+	MOV	(SP),R0
+	; B3-9 S3: wear deviation by 10 on confirmed step; if it expires & reverts,
+	; abort BEFORE entering next_sq (preserves terrain speed R5 & prevents allied crush!)
+	TSTB	U_DEV(R0)
+	BEQ	135$
+	MOV	#10.,R1
+	CALL	DEV_WEAR		; preserves R0,R3,R4,R5 when U_DEV > 10!
+	MOV	(SP),R0
+	TSTB	U_DEV(R0)
+	BNE	135$
+	JMP	DONE
+135$:	INCB	U_ROUTEI(R0)		; consume this route direction now!
+	; R3 already holds &MOV_UNIT[type] (preserved by UNIT_OCC!)
+	MOV	4(R3),R2		; type hitpoints
+	ASR	R2			; half
+	CMP	O_HP(R0),R2
+	BGE	14$
+	MOV	R5,R2
+	ASR	R2
+	ASR	R2
+	SUB	R2,R5			; s -= s>>2 below half health
+14$:	MOV	R4,-(SP)		; save next_sq across SET_SPEED
+	MOV	R5,R1			; terrain speed s for SET_SPEED
+	MOV	2(R3),R0		; movingSpeedFactor
+	CALL	SET_SPEED		; R2 = speed, R3 = speedPerTick
+	MOV	(SP)+,R1		; next_sq
+	MOV	(SP),R0
+	MOVB	R2,U_SPEED(R0)
+	MOV	R3,U_SPDPT(R0)		; aligned word write: U_SPDPT=R3(lo), U_SPDREM=0(hi)
+	CLR	R2
+	BISB	U_TFACE(R0),R2
+	ASH	#-5,R2
+	MOVB	STEPTX(R2),R3
+	MOV	R3,U_STEPX(R0)
+	MOVB	STEPTY(R2),R3
+	MOV	R3,U_STEPY(R0)
+	CALL	SQ_TO_POS		; R2 = (x<<8)|128, R3 = (y<<8)|128 (preserves R0)
+	MOV	R2,U_DESTX(R0)
+	MOV	R3,U_DESTY(R0)
+	MOV	#77777,U_DIST(R0)	; $7FFF
+	JMP	DONE
+GIVEUP:	MOV	(SP),R0
+	CMPB	U_ACTION(R0),#ACT_MOVE
+	BEQ	GIVEUP_G
+	MOV	#24.,U_DELAY(R0)	; back off 120 ticks on blocked AI pursue
+GIVEUP_G:
+	CLR	U_ROUTEI(R0)
+	JMP	PLAN_DONE		; keep Hunt/AreaGuard; fighters -> Guard!
+
+	; ---- move: accumulator carry (non-carry fast-exited in STEP_UNIT3) ----
+MOVE_PHASE:
+	MOV	O_POSX(R0),R2
+	ADD	U_STEPX(R0),R2		; in-bounds ground steps stay < 16384
+	MOV	O_POSY(R0),R3
+	ADD	U_STEPY(R0),R3
+	MOV	R2,-(SP)
+	MOV	R3,-(SP)
+	SUB	U_DESTX(R0),R2
+	SUB	U_DESTY(R0),R3
+	CALL	AI_PACK_DIST		; R4 = tile_distance
+	MOV	(SP)+,R3
+	MOV	(SP)+,R2
+	MOV	(SP),R0
+	CMP	R4,U_DIST(R0)
+	BGT	ARRIVED
+	CMP	R4,#12.
+	BLE	ARRIVED
+	MOV	R2,O_POSX(R0)
+	MOV	R3,O_POSY(R0)
+	MOV	R4,U_DIST(R0)
+	CMP	R4,#48.			; M7-3 S3: crush check when dist < 48
+	BGE	SU_EXIT
+	CALL	CRUSH_CHECK
+	BR	SU_EXIT
+ARRIVED:
+	MOV	U_DESTX(R0),O_POSX(R0)
+	MOV	U_DESTY(R0),O_POSY(R0)
+	CLR	U_DESTX(R0)
+	CLR	U_DESTY(R0)
+	CLRB	U_SPEED(R0)
+	CALL	CRUSH_CHECK
+
+	; ---- change-only repair / redraw flag ----------------------
+SU_EXIT:
+	MOV	(SP),R0
+	BIT	#1,O_FLAGS(R0)		; H2: Saboteur crush blast may have killed mover
+	BEQ	SU_DEAD
+	CMPB	O_TYPE(R0),MV_TY	; slot reused by survivor Soldier?
+	BEQ	SU_ALIVE
+SU_DEAD:
+	CALL	DIRTY_MOX		; repair pre-step footprint before exit
+	BR	DONE
+SU_ALIVE: ; S8: if unit entered a new map cell, unveil its sight circle (player)
+	MOVB	O_POSX+1(R0),R1
+	CMP	R1,MO_CX
+	BNE	SU_UF
+	MOVB	O_POSY+1(R0),R1
+	CMP	R1,MO_CY
+	BEQ	SU_BL
+SU_UF:	; S8/S7: unveil player sight BEFORE bloom check (so sight=1 units see the pop!)
+	CALL	OBJ_IS_PL		; allied Fremen (3) also unveil fog
+	BNE	SU_ES
+	CALL	UNFOG_UNIT
+	BR	SU_BL
+SU_ES:	CMPB	O_TYPE(R0),#25.		; MD S7: Sandworms never wake HF_ACTIVE on sight
+	BEQ	SU_BL
+	CALL	FOG_TEST_OBJ
+	BEQ	SU_BL
+	CALL	UNIT_SEEN_BY_HOUSE
+SU_BL:	; S3/S5/S8: pop Spice Bloom on ARRIVED (tile-centre snap, U_SPEED==0)
+	MOV	(SP),R0
+	TSTB	U_SPEED(R0)
+	BNE	SU_FT
+	CALL	BLOOM_CHECK
+	MOV	(SP),R0
+	BIT	#1,O_FLAGS(R0)		; B3-5: bloom killed stepping unit?
+	BEQ	DONE
+SU_FT:	CALL	SPR_FOOT		; new footprint
+	MOV	MOX0,R1
+	MOV	FX0,R2
+	XOR	R2,R1
+	BIT	#177770,R1		; byte column (x>>3) changed?
+	BNE	REPAIR
+	CMP	FY0,MOY0
+	BEQ	DONE
+REPAIR:	CALL	DIRTY_MOX
+	MOV	(SP),R0
+	BIS	#4,O_FLAGS(R0)
+DONE:	TST	(SP)+
+	RETURN
+; Scratch aliases TILE_SCRATCH+126..139
+MV_TY = TILE_SCRATCH+26.		; mover type across STEP_UNIT3
+MOX0  = TILE_SCRATCH+126.
+MOY0  = TILE_SCRATCH+128.
+MOX1  = TILE_SCRATCH+130.
+MOY1  = TILE_SCRATCH+132.
+MO_CX = TILE_SCRATCH+136.
+MO_CY = TILE_SCRATCH+138.
+
+; SET_SPEED - R0 = movingSpeedFactor, R1 = ground speed -> R2 = speed,
+; R3 = speedPerTick.  v = (factor*s + $50) >> 8; saturates at v >= 16.
+SET_SPEED:
+	MUL	R0,R1			; odd dest: low product (factor * s) in R1
+	ADD	#80.,R1
+	SWAB	R1
+	BIC	#177400,R1		; R1 = v
+	CMP	R1,#16.
+	BLT	1$
+	MOV	R1,R2
+	ASH	#-4,R2			; speed = v >> 4
+	MOV	#377,R3			; speedPerTick = 255
+	RETURN
+1$:	ASH	#4,R1
+	MOV	R1,R3			; speedPerTick = (v << 4) (0..240)
+	MOV	#1,R2			; speed = 1
+	RETURN
+
+; TURN_STEP - R0 = unit record.  Advance the hull facing towards U_TFACE
+; by U_TSPD, snapping when the step reaches it (unit_turn_step).
+TURN_STEP:
+	MOVB	U_FACE(R0),R2
+	MOVB	U_TFACE(R0),R3
+	CALL	ANG_DIFF		; R4 = |diff| (preserves R0, R2)
+	MOVB	U_TSPD(R0),R1
+	MOV	R1,R5
+	BPL	2$
+	NEG	R5
+2$:	CMP	R5,R4			; |spd| - |diff|
+	BLT	4$
+	MOVB	U_TFACE(R0),R2
+	MOVB	R2,U_FACE(R0)
+	CLRB	U_TSPD(R0)
+	RETURN
+4$:	ADD	R1,R2			; R1 already sign-extended by MOVB U_TSPD
+	MOVB	R2,U_FACE(R0)
+	RETURN
+
+; square deltas N NE E SE S SW W NW
+STEP8X:		.BYTE	0,1,1,1,0,-1,-1,-1
+STEP8Y:		.BYTE	-1,-1,0,1,1,1,0,-1
+; per-carry offsets (1/256 square); West x is -31 (sine table quirk)
+STEPTX:		.BYTE	0,28.,32.,28.,0,-28.,-31.,-28.
+STEPTY:		.BYTE	-32.,-28.,0,28.,32.,28.,0,-28.
+		.EVEN
+
+; BLOOM_CHECK - R0 = unit record that just entered a square: if that cell's
+; landscape is 14 (SpiceBloom), convert the bloom + adjacent sand (land 0)
+; in the 3x3 neighborhood to SPICE_SPICE and dirty the rect.  Clobbers R0-R5.
+BC_RT:	RETURN
+BLOOM_CHECK:
+	CMPB	O_TYPE(R0),#25.		; B3-5 S5: Sandworm never triggers Spice Blooms!
+	BEQ	BC_RT
+	CALL	OBJ_CELL		; R1 = cy<<6 | cx
+	MOV	R1,R2
+	CALL	LAND_AT_SQ
+	CMP	R1,#14.			; SpiceBloom?
+	BNE	BC_RT
+	TST	SPICE_SPICE
+	BEQ	BC_RT
+	MOV	R2,-(SP)		; save bloom sq
+	CALL	UNIT_REMOVE_SILENT	; B3-5 S5: stepping unit killed before overlay!
+	MOV	(SP)+,R0		; packed bloom square cy<<6 | cx
+	; fall through into BLOOM_POP!
+
+; BLOOM_POP - B3-5 S5/S8 cartridge radius-5 circle Spice Bloom pop.
+; R0 = packed square cy<<6 | cx.  Resident (Phase 1).
+BLOOM_POP:
+	TST	SPICE_SPICE
+	BEQ	BC_RT
+	MOV	R0,-(SP)		; save centre sq
+	MOV	R0,R3
+	BIC	#177700,R3		; cx
+	MOV	R3,BC_X0
+	MOV	R0,R4
+	ASH	#-6,R4			; cy
+	MOV	R4,BC_Y0
+	; Remove any non-Sandworm ground unit standing on (cx, cy) (bullet/blast trigger)
+	JSR	R5,FOR_U32
+	.WORD	BP_KILLU
+	MOV	(SP),R1			; centre sq
+	MOV	#5.,R2			; radius 5 spice circle + MM_DIRTY_RECT
+	CALL	SPICE_SPREAD
+	; Upgrade centre square to SPICE_THICK (exact MD: 0 -> 8 -> 9)
+	MOV	(SP)+,R2		; centre sq
+	MOVB	SPICE_THICK,R1
+	BNE	1$
+	MOVB	SPICE_SPICE,R1
+1$:	MOVB	R1,MAP_ICON(R2)
+	; SFX + FX at centre
+	JSR	R5,SFX_I
+	.WORD	SFX_EXPLODE
+	MOV	R2,R1
+	CALL	SQ_TO_POS		; R2 = cx<<8|128, R3 = cy<<8|128
+	MOV	R2,R1
+	MOV	R3,R2
+	MOV	#1,R0
+	JMP	FX_START
+
+; SPICE_SPREAD - R1 = centre sq, R2 = radius (0..5): convert Sand (0) in circle
+; of radius R2 (50% scatter on outer rim when R2 > 0) to SPICE_SPICE & dirty rect.
+; Shared by BLOOM_POP (r=5) and Harvester death spice spill (r=amount>>5).
+SPICE_SPREAD:
+	MOV	R1,R3
+	BIC	#177700,R3
+	MOV	R3,BC_X0
+	ASH	#-6,R1
+	MOV	R1,BC_Y0
+	MOV	R2,BC_RAD
+	NEG	R2			; dy = -r
+	MOV	R2,BC_Y1
+SS_YL:	MOV	BC_Y0,R4
+	ADD	BC_Y1,R4		; ny
+	BMI	SS_YN
+	CMP	R4,MIS_MAP_M1
+	BGT	SS_YN
+	MOV	BC_RAD,R2
+	NEG	R2
+	MOV	R2,BC_X1		; dx = -r
+SS_XL:	MOV	BC_X0,R3
+	ADD	BC_X1,R3		; nx
+	BMI	SS_XN
+	CMP	R3,MIS_MAP_M1
+	BGT	SS_XN
+	TST	BC_RAD			; r == 0: always spill centre cell
+	BEQ	SS_OK
+	MOV	BC_X1,R2
+	MOV	R3,-(SP)
+	MOV	R4,-(SP)
+	MOV	BC_Y1,R3
+	CALL	AI_PACK_DIST		; R4 = max(|dx|,|dy|) + min/2
+	MOV	R4,R1
+	MOV	(SP)+,R4
+	MOV	(SP)+,R3
+	CMP	R1,BC_RAD
+	BGT	SS_XN
+	BLT	SS_OK
+	CALL	RND
+	BIT	#1,R0			; d == r -> 50% edge scatter
+	BEQ	SS_XN
+SS_OK:	MOV	R4,R1
+	ASH	#6,R1
+	ADD	R3,R1			; sq = ny*64 + nx
+	MOV	R1,R2
+	CALL	LAND_AT_SQ
+	TST	R1			; MD rule: sand (0) -> spice (8)
+	BNE	SS_XN
+	MOVB	SPICE_SPICE,MAP_ICON(R2)
+SS_XN:	INC	BC_X1
+	CMP	BC_X1,BC_RAD
+	BLE	SS_XL
+SS_YN:	INC	BC_Y1
+	CMP	BC_Y1,BC_RAD
+	BLE	SS_YL
+	MOV	BC_RAD,R1
+	MOV	BC_Y0,R0
+	CALL	CLAMP_R
+	MOV	R0,R4			; y0
+	MOV	R2,R3			; y1
+	MOV	BC_X0,R0
+	CALL	CLAMP_R			; R0=x0, R2=x1
+	MOV	R4,R1
+	JMP	MM_DIRTY_RECT
+BC_RAD  = TILE_SCRATCH+148.
+
+BP_KILLU:
+	BIT	#10,O_FLAGS(R0)
+	BNE	9$
+	MOVB	O_TYPE(R0),R1
+	CMP	R1,#1			; skip Carryall/Thopter
+	BLE	9$
+	CMP	R1,#18.			; skip bullets & Sandworm (25)
+	BGE	9$
+	CALL	OBJ_XY
+	CMP	R1,BC_X0
+	BNE	9$
+	CMP	R2,BC_Y0
+	BNE	9$
+	JMP	UNIT_REMOVE_SILENT
+9$:	RETURN
+
+; CRUSH_CHECK - M7-3 S3 tracked/Harvester infantry crushing: R0 = mover.
+; Uses stack slots (2(SP)=mover, (SP)=side) so nested Saboteur blasts
+; cannot alias scratch.  Clobbers R0-R5.
+CRUSH_CHECK:
+	MOV	R0,-(SP)		; save mover ptr on stack
+	CALL	MOV_OF_U
+	MOVB	(R3),R2
+	DEC	R2			; mt 1 (tracked) or 2 (Harvester) -> 0 or 1
+	CMP	R2,#1
+	BHI	CR_RT1
+1$:	CALL	OBJ_IS_PL		; R1 = mover side
+	MOV	R1,-(SP)		; (SP)=mover side, 2(SP)=mover ptr
+	MOV	POOL_BASE,R0
+	MOV	#U_CAP,R5
+CR_LP:	MOV	O_FLAGS(R0),R4
+	BIC	#177766,R4		; active (bit 0) and not hidden/docked/carried (bit 3)
+	DEC	R4
+	BNE	CR_NX
+	CMP	R0,2(SP)
+	BEQ	CR_NX
+	CALL	MOV_OF_U
+	TSTB	(R3)			; foot unit (mt == 0)?
+	BNE	CR_NX
+	CALL	OBJ_IS_PL
+	CMP	R1,(SP)			; MD: never crush allied foot units
+	BEQ	CR_NX
+	MOV	2(SP),R2
+	MOV	O_POSX(R0),R4
+	SUB	O_POSX(R2),R4
+	BPL	2$
+	NEG	R4
+2$:	CMP	R4,#128.		; tighten to 0.5-cell so diagonal moves don't crush off-path
+	BGE	CR_NX
+	MOV	O_POSY(R0),R4
+	SUB	O_POSY(R2),R4
+	BPL	3$
+	NEG	R4
+3$:	CMP	R4,#128.
+	BGE	CR_NX
+	MOV	R0,-(SP)
+	MOV	R5,-(SP)
+	MOV	#999.,R1		; lethal crush (updates score/kills/Saboteur)
+	CLR	R2
+	CALL	UNIT_DAMAGE
+	JSR	R5,SFX_I
+	.WORD	SFX_WORM		; squish/crunch SFX
+	MOV	(SP)+,R5
+	MOV	(SP)+,R0
+	MOV	2(SP),R2
+	BIT	#1,O_FLAGS(R2)		; Saboteur blast may have killed mover
+	BEQ	CR_RT
+	CMPB	O_TYPE(R2),MV_TY	; or slot reused by survivor Soldier
+	BNE	CR_RT
+CR_NX:	ADD	#U_STRIDE,R0
+	SOB	R5,CR_LP
+CR_RT:	TST	(SP)+			; pop mover side
+CR_RT1:	TST	(SP)+			; pop mover ptr
+	RETURN
+; Scratch aliases TILE_SCRATCH+140..147
+BC_X0 = TILE_SCRATCH+140.
+BC_X1 = TILE_SCRATCH+142.
+BC_Y0 = TILE_SCRATCH+144.
+BC_Y1 = TILE_SCRATCH+146.

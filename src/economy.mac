@@ -1,0 +1,1056 @@
+; =========================================================================
+; economy.mac - the S5 money loop: the harvester's harvest/return/dock/
+; refine cycle, driven by a real Harvester unit.
+;
+; Faithful to the cartridge's harvest/refine formulas (spec S5), mirrored
+; by tools/s5_model.py which verify cross-checks:
+;   * harvest: amount += random&1 (cap 100); 1 call in 32 takes a step of
+;     spice off the square (thick 9 -> spice 8 -> sand 0);
+;   * refine: step = min((3*ratio + $50)>>8, amount), at least 1 while the
+;     load is nonempty; ratio = hp*256/typehp (math_div_shl8 halving);
+;     pays 7 a spice (player), credits capped by storage;
+;   * a Harvester fills, walks back to a Refinery (map_find_spice / the
+;     return drive), docks (the unit leaves the map, unit_enter_structure),
+;     refines to empty, is released to harvest again.
+;
+; The job loop (EH_JOB) keeps NO new record fields: U_ACTION says moving
+; (ACT_MOVE) or idle, U_REFINE the linked Refinery (0 = on a spice job),
+; O_FLAGS bit 3 the docked/hidden state.  A player move order overrides the
+; job until the unit arrives (ACT_STOP).  Deviations (gamedesign.md): the
+; harvest call also runs mid-step, find_spice is a ring scan (radius 0..32,
+; the unit's own square first), docking is from the first passable square
+; beside the Refinery, delivery is instant.  Blooms, power, quota and the
+; Carryall arrive later.  Damaged-Refinery ratio uses the type hp constant.
+; =========================================================================
+
+REF_TYPE  = 12.			; Refinery structure type
+REF_HP    = 900.		; Refinery type hitpoints (structures.txt)
+HARV_TYPE = 16.			; Harvester unit type
+HARV_DIV  = 25.			; game ticks per harvest call
+HARV_ADIV = 10.			; game ticks per harvest dust anim frame (5 fps)
+REF_DIV   = 44.			; game ticks per refine call
+PWR_DIV   = 900.		; game ticks per S5 power maintenance pass
+
+; (ECON_INIT lives in disk-streamed src/ov_mis.mac for M6-0 RAM headroom.)
+
+; MAP_CHANGE_SPICE - R0 = square.  Take a step off it (9->8->0), swap the
+; ground icon and mark the tile dirty.  Slice: a representative icon, not
+; the cartridge's edge-masked one.
+MAP_CHANGE_SPICE:
+	MOV	R0,R1
+	CALL	LAND_AT_SQ
+	CMP	R1,#9.
+	BNE	1$
+	MOV	SPICE_SPICE,R3
+	BR	3$
+1$:	CMP	R1,#8.
+	BNE	MCS_R
+	MOV	SPICE_SAND,R3
+3$:	MOVB	R3,MAP_ICON(R0)
+DIRTY_SQ_R0:
+	MOV	R0,R1
+	BIC	#177700,R0		; tx
+	ASH	#-6,R1			; ty
+	JMP	MM_DIRTY_TILE
+MCS_R:	RETURN
+
+; HARVEST_CALL - R0 = Harvester record (caller verified O_TYPE == HARV_TYPE).
+; Returns R0 = 1 if still harvesting non-depleted spice with load < 100,
+; else R0 = 0 (full, off-spice, or 1/32 depletion step -> caller runs EH_JOB).
+HARVEST_CALL:
+	CMPB	U_AMOUNT(R0),#100.
+	BGE	HC_NO
+	CALL	OBJ_CELL		; R1 = square under it
+	MOV	R1,R4
+	CALL	LAND_AT_SQ
+	SUB	#8.,R1
+	CMP	R1,#1
+	BHI	HC_NO
+HC_GO:	MOV	R4,U_ORIGIN(R0)		; remember spice cell for Carryall return
+	MOV	R0,R2			; unit (RND clobbers R0 only)
+	CALL	RND
+	BIT	#1,R0
+	BEQ	1$
+	INCB	U_AMOUNT(R2)		; was < 100, so <= 100
+1$:	CALL	RND
+	BIT	#37,R0			; & 31
+	BNE	HC_CHK
+	MOV	R4,R0			; square (R4 survives RND)
+	CALL	MAP_CHANGE_SPICE
+HC_NO:	CLR	R0
+	RETURN
+HC_CHK:	CMPB	U_AMOUNT(R2),#100.
+	BGE	HC_NO
+	MOV	#1,R0
+	RETURN
+
+; DIV_SHL8 - R2 = b (hp), R3 = a (type hp) -> R0 = b*256/a, halving both
+; (round up) while b*256 would overflow a word (math_div_shl8).
+DIV_SHL8:
+	CMP	R2,#255.
+	BLE	2$
+	INC	R2
+	ASR	R2
+	INC	R3
+	ASR	R3
+	BR	DIV_SHL8
+2$:	MOV	R2,R1
+	ASH	#8.,R1			; b*256 (low word)
+	CLR	R0			; high word
+	DIV	R3,R0			; quotient R0 = ratio
+	RETURN
+
+; REFINE_CALL - R0 = Refinery record, R1 = Harvester record.  Takes a step
+; of the load, pays 7 a spice into the house credits (capped by storage).
+REFINE_CALL:
+	MOV	R0,RC_REF
+	MOV	R1,RC_HARV
+	MOVB	U_AMOUNT(R1),R4
+	BEQ	RC_EMPTY
+	MOV	O_HP(R0),R2		; refinery hp
+	MOV	#REF_HP,R3
+	CALL	DIV_SHL8		; R0 = ratio
+	MOV	R0,R1
+	ASL	R1			; 2*ratio
+	ADD	R0,R1			; 3*ratio (no MUL: pair convention)
+	ADD	#80.,R1
+	CLRB	R1
+	SWAB	R1			; step
+	CMP	R1,R4			; min(step, amount)
+	BLE	1$
+	MOV	R4,R1
+1$:	TST	R1
+	BNE	2$
+	MOV	#1,R1			; at least 1 while loaded
+2$:	MOV	R1,RC_STEP
+	MOV	R1,R0
+	ASH	#3,R0			; 8*step
+	SUB	R1,R0			; paid = 7*step
+	MOV	RC_REF,R2
+	MOVB	O_HOUSE(R2),R1
+	CALL	HOUSE_OF		; R4 = house (preserves R0,R1)
+	MOV	R1,R2
+	MOV	H_CREDITS(R4),R5
+	ADD	R0,R5
+	CMP	R5,#32000.		; H4: cap below 32768 (16-bit signed safe)
+	BLOS	50$
+	MOV	#32000.,R5
+50$:	MOV	H_STORAGE(R4),R0	; the cap candidate: storage
+	MOV	MIS_HEADER+10.,R1	; the player's house
+	CMP	R1,R2
+	BNE	5$
+	MOV	NO_SILO,R1
+	CMP	R0,R1			; storage >= the allowance?
+	BGE	5$
+	MOV	R1,R0			; no: cap at noSilo
+5$:	CMP	R5,R0			; credits + paid <= cap?
+	BLE	3$
+	MOV	R0,R5
+3$:	MOV	R5,H_CREDITS(R4)
+	MOV	RC_HARV,R1
+	MOVB	U_AMOUNT(R1),R2
+	SUB	RC_STEP,R2
+	MOVB	R2,U_AMOUNT(R1)
+	BEQ	RC_EMPTY
+	RETURN
+RC_EMPTY:
+; RC_RELEASE - the docked Harvester (RC_HARV) leaves the Refinery (RC_REF).
+; Verifies Carryall or free FIND_PARK cell BEFORE releasing the pad.  When a
+; Carryall is summoned, sets S_STATE=3 (awaiting pickup) keeping the Harvester
+; visibly parked & linked until CA_A_PR actually lifts it off the pad.
+RC_RELEASE:
+	MOV	RC_REF,R0
+	MOV	RC_HARV,R1
+	CALL	CARRY_SUMMON_RELEASE
+	TST	R0
+	BEQ	10$
+	MOV	RC_REF,R0
+	MOV	#3.,S_STATE(R0)		; awaiting Carryall pickup (CA_A_PR releases!)
+	JMP	HOV_INV
+10$:	CLR	EH_H			; no occupied-cell fallback or crush exemption
+	MOV	RC_REF,R0
+	CALL	FIND_PARK		; free passable cell beside Refinery (or -1)
+	TST	R0
+	BMI	RCR_END			; boxed in & no Carryall: stay docked & retry!
+	MOV	R0,-(SP)		; save park sq
+	MOV	RC_HARV,R0
+	MOV	RC_REF,R1
+	CALL	PAD_RELEASE
+	MOV	RC_HARV,R1
+	MOV	(SP)+,R0		; park sq
+	JMP	RR_POS			; shared UNIT_SQ_XY + unhide + ACT_STOP + redraw
+RCR_END:
+	RETURN
+
+; PAD_RELEASE - R0 = unit on pad, R1 = struct (or 0): dirty pad, clear
+; U_REFINE(unit) & S_STATE/S_LINKED(struct), and invalidate hover bar.
+; Clobbers R0-R5.
+PAD_RELEASE:
+	MOV	R1,-(SP)
+	MOV	R0,-(SP)
+	CALL	SPR_FOOT
+	CALL	CA_DIRTY_BOX
+	MOV	(SP)+,R0
+	CLR	U_REFINE(R0)
+	MOV	(SP)+,R1
+	BEQ	1$
+	CLR	S_STATE(R1)
+	CLRB	S_LINKED(R1)
+	JMP	HOV_INV
+1$:	RETURN
+
+; STORAGE_RECOUNT / POWER_TICK - recompute every house's H_STORAGE,
+; H_POWERPROD and H_POWERUSE from the live STRUCTS pool (S5 house_calc_power),
+; drop player NO_SILO once storage >= NO_SILO, and update every structure's
+; S_HPMAX via POWER_TO_HEALTH.  STORAGE_RECOUNT updates S_HPMAX without
+; damaging; POWER_TICK (every 900 ticks) also applies over-max decay damage.
+; Clobbers R0-R5.
+POWER_TICK:
+	MOV	#1,PTH_DMG
+	BR	SR_GO
+STORAGE_RECOUNT:
+	CLR	PTH_DMG
+SR_GO:	CLR	SR_REFM			; bitmask of houses owning an active Refinery
+	MOV	#HOUSES,R0
+	MOV	#6,R1
+SR_CLR:	CLR	H_STORAGE(R0)
+	CLR	H_POWERPROD(R0)
+	CLR	H_POWERUSE(R0)
+	ADD	#H_STRIDE,R0
+	SOB	R1,SR_CLR
+	JSR	R5,FOR_STRUCTS
+	.WORD	SR_ONE
+	BR	SR_POST
+SR_ONE:	CALL	OBJ_HOUSE_OF		; R1=house, R4=&HOUSES[R1]
+	CMPB	O_TYPE(R0),#12.		; Refinery (type 12)?
+	BNE	3$
+	BISB	FOG_BIT(R1),SR_REFM	; mark house as owning a Refinery
+3$:	CALL	CMB_ST_OF		; R1 = &CMB_STRUCT[type] (preserves R0,R4)
+	ADD	12.(R1),H_STORAGE(R4)	; creditsStorage (decimal dot!)
+	CMP	H_STORAGE(R4),#32000.	; H4: cap below 32768 (16-bit signed safe)
+	BLOS	35$
+	MOV	#32000.,H_STORAGE(R4)
+35$:	MOV	4(R1),R5		; powerUsage (signed word)
+	BMI	SR_PROD
+	ADD	R5,H_POWERUSE(R4)
+	RETURN
+SR_PROD:
+	NEG	R5			; prod = -powerUsage
+	MOV	(R1),R3			; type_hp
+	MOV	O_HP(R0),R2
+	CMP	R2,R3			; hp >= type_hp -> full output
+	BGE	SR_PFUL
+	MOV	R4,-(SP)
+	MOV	R5,-(SP)
+	CALL	DIV_SHL8		; R0 = ratio = hp*256/type_hp
+	CMP	R0,#128.
+	BGE	1$
+	MOV	#128.,R0
+1$:	CMP	R0,#255.
+	BLE	2$
+	MOV	#255.,R0
+2$:	MOV	(SP)+,R2		; prod
+	CALL	MUL_SHR8		; R1 = (prod * ratio + 80) >> 8
+	MOV	R1,R5
+	MOV	(SP)+,R4
+SR_PFUL:
+	ADD	R5,H_POWERPROD(R4)
+	RETURN
+SR_POST:
+	; player's no-silo allowance drops to 0 once storage >= NO_SILO
+	MOV	MIS_HEADER+10.,R1
+	CALL	HOUSE_OF
+	MOV	H_STORAGE(R4),R0
+	CMP	R0,NO_SILO
+	BLT	SR_CHK			; keep NO_SILO, still run 900-tick credit clamp!
+	CLR	NO_SILO
+SR_CHK:	; B3-14 S5: periodic credit clamp to storage cap on 900-tick POWER_TICK pass
+	TST	PTH_DMG
+	BEQ	POWER_TO_HEALTH
+	MOV	#HOUSES,R4
+	CLR	R2
+SR_CL:	MOV	H_STORAGE(R4),R0
+	CMP	R2,MIS_HEADER+10.
+	BNE	SR_CL1
+	TST	R0			; player with 0 storage keeps 1000-cr floor
+	BNE	1$
+	MOV	#1000.,R0
+1$:	CMP	NO_SILO,R0
+	BLE	SR_CL1
+	MOV	NO_SILO,R0
+SR_CL1:	CMP	H_CREDITS(R4),R0
+	BLOS	SR_CLN
+	MOV	R0,H_CREDITS(R4)
+SR_CLN:	ADD	#H_STRIDE,R4
+	INC	R2
+	CMP	R2,#6.
+	BLT	SR_CL
+
+; POWER_TO_HEALTH - S5 house_power_to_health: precompute 6-house ratio table
+; (1-2 DIV_SHL8 calls instead of 44!), set S_HPMAX for every active structure,
+; and when PTH_DMG != 0 apply ((hp - hpMax) >> 3) + 1 decay damage.
+POWER_TO_HEALTH:
+	MOV	#HOUSES,R4
+	MOV	#PTH_HRAT,R5
+	MOV	#6.,R1
+PTH_HL:	MOV	#256.,R0		; full power default
+	MOV	H_POWERUSE(R4),R3
+	BEQ	1$
+	MOV	H_POWERPROD(R4),R2
+	CMP	R2,R3
+	BGE	1$
+	MOV	R1,-(SP)
+	CALL	DIV_SHL8		; R0 = ratio (0..255); preserves R4, R5
+	MOV	(SP)+,R1
+1$:	MOV	R0,(R5)+
+	ADD	#H_STRIDE,R4
+	SOB	R1,PTH_HL
+	JSR	R5,FOR_STRUCTS
+	.WORD	PTH_ONE
+	RETURN
+PTH_ONE:
+	MOV	R0,PTH_ST
+	MOVB	O_HOUSE(R0),R1
+	ASL	R1
+	MOV	PTH_HRAT(R1),PTH_RAT
+	CALL	CMB_ST_OF
+	MOV	(R1),R2			; type_hp
+	MOV	PTH_RAT,R0
+	CMP	R0,#256.
+	BLT	1$
+	MOV	R2,R1			; full power -> hpMax = type_hp
+	BR	2$
+1$:	MOV	R2,-(SP)
+	CALL	MUL_SHR8		; R1 = (ratio * type_hp + 80) >> 8
+	MOV	(SP)+,R2
+	ASR	R2			; type_hp >> 1
+	CMP	R1,R2
+	BGE	2$
+	MOV	R2,R1
+2$:	MOV	PTH_ST,R0
+	MOV	R1,S_HPMAX(R0)
+	TST	PTH_DMG
+	BEQ	PTH_RT
+	MOV	O_HP(R0),R2
+	SUB	R1,R2			; hp - hpMax
+	BLE	PTH_RT
+	ASH	#-3,R2
+	INC	R2			; ((hp - hpMax) >> 3) + 1
+	MOV	R2,R1
+	JMP	STRUCT_DAMAGE
+PTH_RT:	RETURN
+
+; MUL_SHR8 - R0 = ratio (0..256), R2 = val -> R1 = (R0 * R2 + 80) >> 8.
+; Clobbers R0,R1.
+MUL_SHR8:
+	MUL	R2,R0
+	ADD	#80.,R1
+	ADC	R0
+	CLRB	R1
+	SWAB	R1
+	SWAB	R0
+	CLRB	R0
+	BIS	R0,R1
+	RETURN
+
+; ECON_HARV_STEP - called every HARV_DIV (25) ticks by BATTLE_SCHED.
+ECON_HARV_STEP:
+	CALL	ECON_HARVEST
+	; B3-14 S5 (MD): force NO_SILO = 1000 whenever player credits <= 1000
+	; (also drops high starting-credit NO_SILO latches from M6-M9 / SPLURGEOLA)
+	MOV	MIS_HEADER+10.,R1
+	CALL	HOUSE_OF
+	CMP	H_CREDITS(R4),#1000.
+	BGT	1$
+	MOV	#1000.,NO_SILO
+1$:	RETURN
+
+; ECON_PWR_STEP - called every PWR_DIV (900) ticks by BATTLE_SCHED.
+ECON_PWR_STEP:
+	CALL	POWER_TICK
+	; S6 house_ensure_harvester: deliver free Harvester if Refinery house has 0
+	TST	SR_REFM
+	BEQ	3$
+	JSR	R5,FOR_U32
+	.WORD	EPS_H
+	MOV	SR_REFM,R0
+	BEQ	3$
+	JMP	CHECK_HARV
+3$:	RETURN
+EPS_H:	CMPB	O_TYPE(R0),#HARV_TYPE
+	BNE	1$
+	MOVB	O_HOUSE(R0),R1
+	BICB	FOG_BIT(R1),SR_REFM
+1$:	RETURN
+
+; HARV_ANIM_TICK - every HARV_ADIV (10) ticks (cartridge tickUnitAnimation
+; 5 x animationTimer 1 = 5 fps at 50 Hz): step Harvester spice dust overlay
+; (U_HF cycles 1 -> 2 -> 3 -> 1, mapping to frames 282..284) while stationary
+; on spice with load < 100; hide & repair cleanly as soon as harvesting stops.
+; Clobbers R0-R5.
+HARV_ANIM_TICK:
+	JSR	R5,FOR_U32
+	.WORD	HA_ONE
+	RETURN
+HA_ONE:	CMPB	O_TYPE(R0),#HARV_TYPE
+	BNE	HA_RET
+	BIT	#10,O_FLAGS(R0)		; docked / carried: must be off
+	BNE	HA_OFF
+	TST	U_TARGMOV(R0)		; convoy follow: paused, not harvesting
+	BNE	HA_OFF
+	CMPB	U_ACTION(R0),#ACT_MOVE
+	BEQ	HA_OFF
+	TSTB	U_SPEED(R0)
+	BNE	HA_OFF
+	TST	U_REFINE(R0)		; returning / awaiting Carryall or busy bay: not harvesting
+	BNE	HA_OFF
+	CMPB	U_AMOUNT(R0),#100.
+	BGE	HA_OFF
+	CALL	OBJ_CELL
+	CALL	LAND_AT_SQ
+	SUB	#8.,R1
+	CMP	R1,#1
+	BHI	HA_OFF
+HA_ON:	MOVB	U_HF(R0),R1
+	INC	R1
+	CMP	R1,#3.
+	BLE	1$
+	MOV	#1,R1
+1$:	MOVB	R1,U_HF(R0)
+	CALL	FOG_TEST_OBJ		; Z=1 fogged (preserves R0)
+	BEQ	HA_RET
+	BIS	#20,O_FLAGS(R0)		; dust-only redraw (never erases Harvester!)
+HA_RET:	RETURN
+HA_OFF:	; fall through to HARV_CLEAR_DUST
+
+; HARV_CLEAR_DUST - R0 = Harvester: repair union footprint (incl. old dust),
+; clear U_HF = 0, and re-flag Harvester if visible on map.  Clobbers R0-R5.
+HARV_CLEAR_DUST:
+	CMPB	O_TYPE(R0),#HARV_TYPE
+	BNE	HCD_R
+	TSTB	U_HF(R0)
+	BEQ	HCD_R
+	MOV	R0,-(SP)
+	CALL	SPR_FOOT		; old union footprint with dust
+	MOV	(SP),R0
+	CLRB	U_HF(R0)
+	BIC	#20,O_FLAGS(R0)
+	CALL	CA_DIRTY_BOX
+	MOV	(SP)+,R0
+	BIT	#10,O_FLAGS(R0)
+	BNE	HCD_R
+	BIS	#4,O_FLAGS(R0)
+HCD_R:	RETURN
+
+; ECON_HARVEST - every Harvester: the harvest call (gated inside
+; HARVEST_CALL - it only spends RND on a spice square while the load is
+; below 100, so the stream is position-independent), then the job loop.
+ECON_HARVEST:
+	JSR	R5,FOR_U32
+	.WORD	EH_ONE
+	RETURN
+EH_ONE:	BIT	#10,O_FLAGS(R0)
+	BNE	EH_RT			; docked/carried
+	TSTB	O_TYPE(R0)		; Carryall/Frigate uses U_REFINE as cargo ptr!
+	BEQ	EH_RT
+	MOV	U_REFINE(R0),R1		; M6-2: vehicle heading to Repair Facility?
+	BEQ	EH_CHK_H
+	CMPB	O_TYPE(R1),#REPAIR_TYPE
+	BNE	EH_CHK_H
+	BIT	#1,O_FLAGS(R1)
+	BEQ	EH_RCL
+	MOV	R1,EH_JREF
+	CALL	EH_DOCKCHK		; sets EH_H=R0; returns R0=1 docked
+	TST	R0
+	BNE	EH_RT
+	MOV	EH_H,R0
+	CMPB	U_ACTION(R0),#ACT_MOVE
+	BEQ	EH_RT
+	TSTB	U_SPEED(R0)
+	BNE	EH_RT
+	CALL	EH_IN_BOX		; Z=0 waiting beside busy Repair bay
+	BNE	EH_RT
+	MOV	EH_H,R0
+	MOV	EH_JREF,R1
+	CALL	CA_INBOUND		; Z=0 Carryall en route for (R0, R1)
+	BNE	EH_RT
+EH_RCL:	CLR	U_REFINE(R0)		; blocked/dead Repair order: unstick vehicle/Harv!
+	BR	EH_CHK_H
+EH_DCK:	JMP	EH_DOCKCHK		; dock if adjacent and Refinery idle
+EH_CHK_H:
+	CMPB	O_TYPE(R0),#HARV_TYPE
+	BNE	EH_RT
+	TST	U_TARGMOV(R0)		; following in caravan: do not override with spice job!
+	BNE	EH_RT
+	MOV	R0,EH_H
+	; --- while moving/mid-step: never harvest spice while driving! ---
+	CMPB	U_ACTION(R0),#ACT_MOVE
+	BNE	1$
+	TST	U_REFINE(R0)
+	BNE	EH_DCK
+	RETURN
+1$:	TSTB	U_SPEED(R0)		; finishing mid-step cell? wait until tile centre
+	BNE	EH_RT
+	TST	U_REFINE(R0)		; halted/returning to Refinery? skip harvesting
+	BNE	EH_JOB
+	CALL	HARVEST_CALL		; R0=1 if still harvesting non-depleted spice
+	TST	R0
+	BEQ	2$
+	MOV	EH_H,R0			; stay ACT_HARVEST (skips EH_FINDSP on 31/32 ticks!)
+	MOVB	#ACT_HARVEST,U_ACTION(R0)
+	RETURN
+2$:	MOV	EH_H,R0
+	BR	EH_JOB
+EH_RT:	RETURN
+
+; HARV_ORDER_REF - R0 = friendly Refinery, R1 = selected Harvester:
+; manual click-on-Refinery order.  Links U_REFINE and docks immediately if
+; adjacent and idle, else walks to a free park cell beside it.
+HARV_ORDER_REF:
+	MOV	R1,EH_H
+	CLR	U_TARGMOV(R1)		; H3: Refinery/Repair click breaks follow chain
+	CLR	U_DELAY(R1)		; respond immediately (both idle dock & busy wait)
+	MOV	R0,U_REFINE(R1)
+	MOV	R0,EH_JREF
+	MOV	R1,R0
+	CALL	EH_DOCKCHK
+	TST	R0
+	BNE	HOR_RET
+	; M7-3 S5/S6: if idle Refinery/Repair & owned idle Carryall, airlift!
+	MOV	EH_JREF,R1
+	TST	S_STATE(R1)
+	BNE	1$
+	MOV	EH_H,R0
+	CALL	CA_INBOUND		; skip if Carryall already inbound for this pair
+	BNE	HOR_RET
+	CALL	CARRY_SUMMON_PICK
+	TST	R0
+	BNE	HOR_RET
+1$:	MOV	EH_H,R0			; already adjacent to busy Ref/Repair? wait here!
+	TSTB	U_SPEED(R0)		; mid-step leaving perimeter: re-route via FIND_PARK!
+	BNE	15$
+	CALL	EH_IN_BOX
+	BEQ	15$
+	MOV	EH_H,R0			; halt moving/attacking unit beside busy bay
+	CLR	U_TARGATK(R0)
+	CLR	U_ROUTEI(R0)		; clears U_ROUTEI + U_ROUTEN
+	CALL	SET_IDLE_ACT
+	JMP	HARV_CLEAR_DUST
+15$:	MOV	EH_JREF,R0
+	CALL	FIND_PARK
+	TST	R0
+	BPL	EH_JSET
+	MOV	EH_H,R1			; boxed-in Repair/Refinery: don't leave stale U_REFINE!
+	CLR	U_REFINE(R1)
+HOR_RET:
+	RETURN
+
+; EH_JOB - R0 = Harvester, idle and not docked: issue the next job.
+; Returning (U_REFINE set) always runs first so manual return orders work
+; on partial loads; full (amount >= 100) links the nearest idle unclaimed
+; Refinery and walks to a free park cell; otherwise walks to spice.
+EH_JOB:
+	TST	U_DELAY(R0)
+	BEQ	1$
+	DEC	U_DELAY(R0)
+	RETURN
+1$:	MOV	R0,EH_H
+	TST	U_REFINE(R0)
+	BNE	EH_JRET
+	CMPB	U_AMOUNT(R0),#100.
+	BGE	EH_JFULL
+	; ---- not full: a spice run ----
+	CALL	EH_FINDSP		; R0 = the square or -1
+	TST	R0
+	BPL	15$
+	MOV	EH_H,R0			; no spice in radius 32:
+	TSTB	U_AMOUNT(R0)		; MD S5 (UNIT.EMC w751): partial load -> return!
+	BNE	EH_JFULL
+	MOV	#8.,U_DELAY(R0)		; empty & no spice -> back off 200 ticks (~5s)
+	RETURN
+15$:	; already standing on the target spice square? stay in ACT_HARVEST!
+	MOV	R0,R3
+	MOV	EH_H,R0
+	CALL	OBJ_CELL
+	CMP	R3,R1
+	BNE	2$
+	MOVB	#ACT_HARVEST,U_ACTION(R0)
+	RETURN
+2$:	MOV	R3,R0
+	BR	EH_JSET
+EH_JFULL:
+	; ---- full and unlinked: nearest idle (or busy fallback) Refinery ----
+	CALL	EH_FINDREF		; R0 = the record or 0
+	TST	R0
+	BEQ	EH_JEND			; house has no Refinery at all
+EH_LNK:	MOV	EH_H,R1
+	MOV	R0,U_REFINE(R1)
+	MOV	R0,EH_JREF
+	BR	EH_RGO
+EH_JRET:
+	; ---- returning: verify target Refinery is alive; retarget if busy ----
+	MOV	U_REFINE(R0),R1
+	BIT	#1,O_FLAGS(R1)
+	BEQ	EH_RDR
+	TST	S_STATE(R1)
+	BEQ	EH_ROK
+	; Refinery alive but busy: switch to idle Refinery if any, else queue beside it
+	CALL	EH_FINDREF
+	TST	R0
+	BEQ	EH_JEND
+	BR	EH_LNK
+EH_RDR:	CLR	U_REFINE(R0)		; Refinery dead -> pick another!
+	BR	EH_JFULL
+EH_ROK:	MOV	R1,EH_JREF
+	CALL	CA_INBOUND		; Z=0 if CA_PICK_FIELD Carryall already inbound
+	BNE	EH_JEND
+EH_RGO:	MOV	EH_H,R0
+	CALL	EH_DOCKCHK		; R0 = 1 docked / 0 not yet
+	TST	R0
+	BNE	EH_JEND
+	MOV	EH_JREF,R1
+	TST	S_STATE(R1)		; idle Refinery & not adjacent? try Carryall!
+	BNE	2$
+	MOV	EH_H,R0
+	CALL	CARRY_SUMMON_PICK
+	TST	R0
+	BNE	EH_JEND
+	BR	3$
+2$:	; Target Refinery is busy: if already adjacent, wait right here!
+	MOV	EH_H,R0
+	CALL	EH_IN_BOX		; Z=0 already adjacent
+	BNE	EH_JEND
+3$:	MOV	EH_JREF,R0
+	CALL	FIND_PARK
+	TST	R0
+	BMI	EH_JEND
+	; fall through: order the walk
+EH_JSET:
+	; R0 = the goal square; the record lives in EH_H
+	MOV	R0,R1
+	BIC	#177700,R1		; x = sq & 63
+	MOV	R0,R2
+	ASH	#-6,R2			; y = sq >> 6 (R0 in 0..4095)
+	MOV	EH_H,R0
+	CALL	UNIT_MOVE_TO
+	CMPB	U_ACTION(R0),#ACT_MOVE
+	BEQ	EH_JEND
+	MOV	#8.,U_DELAY(R0)		; unreachable spice/park -> back off 200 ticks (~5s)
+EH_JEND:
+	RETURN
+
+; CA_INBOUND - R0 = unit, R1 = struct -> Z=0 if an active Carryall is en route
+; to pick up R0 for R1, else Z=1.  Preserves R0,R1,R2,R5.  Clobbers R3,R4.
+CA_INBOUND:
+	MOV	POOL_BASE,R3
+	MOV	#U_CAP,R4
+1$:	BIT	#1,O_FLAGS(R3)
+	BEQ	2$
+	TSTB	O_TYPE(R3)
+	BNE	2$
+	CMP	U_TARGMOV(R3),R0
+	BNE	2$
+	CMP	U_TARGATK(R3),R1
+	BEQ	3$
+2$:	ADD	#U_STRIDE,R3
+	SOB	R4,1$
+	CLR	R4			; Z=1 none
+	RETURN
+3$:	TST	R3			; R3 != 0 -> Z=0 inbound!
+	RETURN
+
+; EH_FINDSP - R0 = Harvester -> R0 = the first spice/thick square in ring
+; order (radius 0..32, the unit's own square first - a Harvester that stands
+; on spice keeps working there), -1 when the radius holds none.  Same ring
+; walk as the placement scan: dy then dx ascending, the shell |dx|==r or
+; |dy|==r.  Clobbers R0-R5.
+EH_FINDSP:
+	MOV	R0,EH_H			; M7: keep EH_H valid for UNIT_OCC self-skip
+	CALL	OBJ_XY
+	MOV	R1,FS_AX
+	MOV	R2,FS_AY
+	CLR	FS_R
+FS_RL:	CLR	R1
+	SUB	FS_R,R1
+	MOV	R1,FS_NM		; -r
+	MOV	R1,FS_DY		; dy = -r
+FS_DYL:	MOV	FS_DY,R1
+	CMP	R1,FS_R			; dy > r -> next ring
+	BGT	FS_RI
+	MOV	FS_AY,R2		; bounds-check cy = ay + dy ONCE per row!
+	ADD	R1,R2
+	CMP	R2,MIS_MAP_W		; unsigned: rejects <0 and >=W
+	BHIS	FS_NY
+	ASH	#6,R2			; row base = cy * 64
+	MOV	R2,FS_CYB
+	MOV	FS_NM,FS_DX		; dx = -r
+FS_DXL:	MOV	FS_DX,R2
+	CMP	R2,FS_R			; dx > r -> next row
+	BGT	FS_NY
+	MOV	FS_AX,R1
+	ADD	R2,R1
+	CMP	R1,MIS_MAP_W		; unsigned: rejects <0 and >=W
+	BHIS	FS_NX
+	MOV	FS_CYB,R5
+	ADD	R1,R5			; sq = cy*64 + cx
+	CLR	R1
+	BISB	MAP_ICON(R5),R1		; inline LAND_OF lookup (0 JSR/RTS!)
+	MOVB	LAND_OF(R1),R1		; 0..14 or -1; only 8 & 9 -> 0..1 after SUB #8
+	SUB	#8.,R1
+	CMP	R1,#1
+	BHI	FS_NX
+FS_HIT:	MOV	R5,R0
+	MOV	EH_H,R1
+	BIT	#10,O_FLAGS(R1)		; carried Harvester cannot crush enemy foot on drop
+	BEQ	2$
+	CLR	R1
+2$:	CALL	UNIT_OCC		; skip spice occupied by another unit
+	BNE	FS_NX
+	; Skip spice already targeted by another active moving Harvester
+	MOV	POOL_BASE,R4
+	MOV	#U_CAP,R3
+FS_HL:	MOV	O_FLAGS(R4),R1
+	BIC	#177766,R1		; active & not docked/carried
+	DEC	R1
+	BNE	FS_HN
+	CMP	R4,EH_H
+	BEQ	FS_HN
+	CMPB	O_TYPE(R4),#HARV_TYPE
+	BNE	FS_HN
+	TST	U_REFINE(R4)
+	BNE	FS_HN
+	CMPB	U_ACTION(R4),#ACT_MOVE
+	BNE	FS_HN
+	MOV	U_GOALY(R4),R1
+	ASH	#6,R1
+	ADD	U_GOALX(R4),R1
+	CMP	R1,R5
+	BEQ	FS_NX
+FS_HN:	ADD	#U_STRIDE,R4
+	SOB	R3,FS_HL
+	MOV	R5,R0
+	RETURN
+FS_NX:	; On top/bottom ring rows (|dy|==r) step dx+=1; on interior rows jump -r -> +r!
+	MOV	FS_DY,R1
+	CMP	R1,FS_NM
+	BEQ	1$
+	CMP	R1,FS_R
+	BEQ	1$
+	CMP	FS_DX,FS_R		; interior row: if dx < +r, jump straight to +r!
+	BGE	FS_NY
+	MOV	FS_R,FS_DX
+	BR	FS_DXL
+1$:	INC	FS_DX
+	BR	FS_DXL
+FS_NY:	INC	FS_DY
+	BR	FS_DYL
+FS_RI:	INC	FS_R
+	CMP	FS_R,#32.		; MD spec: radius 0..31 (32 rings)
+	BGE	FS_NO
+	CMP	FS_R,MIS_MAP_W
+	BGE	FS_NO
+	JMP	FS_RL
+FS_NO:	MOV	#-1,R0
+	RETURN
+FS_CYB	= TILE_SCRATCH+194.		; row base = cy * 64 in EH_FINDSP
+
+; EH_FINDREF - R0 = Harvester -> R0 = nearest idle (S_STATE == 0) Refinery
+; of its house, preferring one NOT already claimed by another active
+; Harvester's U_REFINE (adds +1000 penalty to claimed Refineries so an
+; unclaimed 2nd Refinery always wins).  Returns 0 when none idle.
+EH_FINDREF:
+	MOV	R0,EFR_HV
+	MOVB	O_HOUSE(R0),R3
+	MOV	R3,EFR_HO
+	CLR	EFR_BEST
+	MOV	#77777,EFR_BD
+	JSR	R5,FOR_STRUCTS
+	.WORD	EFR_ONE
+	MOV	EFR_BEST,R0
+	RETURN
+EFR_ONE:
+	CMPB	O_TYPE(R0),#REF_TYPE
+	BNE	9$
+	MOVB	O_HOUSE(R0),R4
+	CMP	R4,EFR_HO
+	BNE	9$
+	; Manhattan cell distance from Harvester to Refinery
+	MOV	EFR_HV,R5
+	MOV	O_POSX(R0),R2
+	SUB	O_POSX(R5),R2
+	BPL	1$
+	NEG	R2
+1$:	ASH	#-8.,R2
+	MOV	O_POSY(R0),R3
+	SUB	O_POSY(R5),R3
+	BPL	2$
+	NEG	R3
+2$:	ASH	#-8.,R3
+	ADD	R3,R2			; R2 = cell distance
+	TST	S_STATE(R0)		; busy Refinery: +2000 fallback so idle always wins
+	BEQ	25$
+	ADD	#2000.,R2
+25$:	; Penalize per claiming Harvester AND inbound Carryall (load-balances multi-Ref!)
+	MOV	POOL_BASE,R4
+	MOV	#U_CAP,R5
+3$:	BIT	#1,O_FLAGS(R4)
+	BEQ	4$
+	CMP	R4,EFR_HV
+	BEQ	4$
+	CMPB	O_TYPE(R4),#HARV_TYPE
+	BNE	35$
+	CMP	U_REFINE(R4),R0
+	BEQ	38$
+	BR	4$
+35$:	TSTB	O_TYPE(R4)		; Carryall in CA_DELIV_DOCK heading to this Ref?
+	BNE	4$
+	CMP	U_TARGMOV(R4),R0
+	BNE	4$
+38$:	ADD	#500.,R2		; cumulative load balancing (max 32*500+2000 < 32767)
+4$:	ADD	#U_STRIDE,R4
+	SOB	R5,3$
+5$:	CMP	R2,EFR_BD
+	BGE	9$
+	MOV	R2,EFR_BD
+	MOV	R0,EFR_BEST
+9$:	RETURN
+
+; EH_DOCKCHK - R0 = returning Harvester (U_REFINE set): dock when the
+; Refinery is alive & idle (S_STATE == 0) and Harvester is inside the
+; expanded box [ax-1..ax+w]x[ay-1..ay+h].  Repairs the old ground footprint,
+; places the Harvester visibly on the Refinery docking pad (ax+2, ay+1)
+; facing North (O_FLAGS |= 0o14), and claims the Refinery (S_STATE=2).
+EH_DOCKCHK:
+	MOV	R0,EH_H
+	MOV	U_REFINE(R0),R1
+	BEQ	EH_ND
+	BIT	#1,O_FLAGS(R1)
+	BEQ	EH_ND
+	TST	S_STATE(R1)		; must be idle! never overwrite docked!
+	BNE	EH_ND
+	MOV	R1,EH_JREF
+	CALL	EH_IN_BOX
+	BEQ	EH_ND
+	; ---- dock: repair old ground cell FIRST, then park visibly on pad ----
+	MOV	EH_H,R0
+	CALL	SPR_FOOT		; old ground footprint (pixels)
+	MOV	EH_H,R0
+	CLRB	U_HF(R0)		; clear dust on dock
+	CALL	CA_DIRTY_BOX		; erase old ground Harvester sprite
+	MOV	EH_H,R0
+	MOV	EH_JREF,R1
+	CALL	DOCK_ON_PAD
+	MOV	#1,R0
+	RETURN
+; EH_IN_BOX - R0 = unit, EH_JREF = structure -> R0 = 1 (Z=0) if unit cell is
+; inside [ax-1..ax+w]x[ay-1..ay+h], else 0 (Z=1).  Clobbers R0-R4.
+EH_IN_BOX:
+	CALL	OBJ_XY
+	MOV	R1,EH_UX
+	MOV	R2,EH_UY
+	MOV	EH_JREF,R0
+	CALL	OBJ_XY			; R1=ax, R2=ay
+	MOV	R1,R3
+	MOV	R2,R4
+	DEC	R1			; check ax-1 / ay-1 BEFORE ST_ADD_DIM!
+	CMP	EH_UX,R1
+	BLT	EH_ND
+	DEC	R2
+	CMP	EH_UY,R2
+	BLT	EH_ND
+	CALL	ST_ADD_DIM		; R3=ax+w, R4=ay+h (preserves R0)
+	CMP	EH_UX,R3
+	BGT	EH_ND
+	CMP	EH_UY,R4
+	BGT	EH_ND
+	MOV	#1,R0
+	RETURN
+EH_ND:	CLR	R0
+	RETURN
+
+; DOCK_ON_PAD - park unit R0 visibly on Refinery/Repair Facility R1 pad
+; facing North, set S_STATE=2/S_LINKED=slot+1, clear SELECTED if needed.
+; Preserves R0,R1.  Clobbers R2,R4.
+DOCK_ON_PAD:
+	MOV	R1,U_REFINE(R0)
+	MOV	#640.,R2		; Refinery pad centre: (ax+2.5, ay+1.375)
+	MOV	#352.,R4		; px=ax*32+80 (slot 64..95), py=ay*32+44 (29..59)
+	CMPB	O_TYPE(R1),#REPAIR_TYPE
+	BNE	1$
+	MOV	#384.,R2		; Repair bay centre: (ax+1.5, ay+1.5)
+	MOV	R2,R4
+1$:	ADD	O_POSX(R1),R2
+	MOV	R2,O_POSX(R0)
+	ADD	O_POSY(R1),R4
+	MOV	R4,O_POSY(R0)
+	CALL	AI_HALT			; preserves R0, R1 (clears mid-step move state)
+	CLRB	U_TSPD(R0)
+	CLRB	U_FACE(R0)		; face North into bay
+	CLRB	U_TFACE(R0)
+	MOVB	#ACT_STOP,U_ACTION(R0)
+	BIS	#14,O_FLAGS(R0)		; docked (bit 3) + redraw (bit 2)
+	MOV	#2,S_STATE(R1)
+	MOV	R0,-(SP)
+	CALL	UNIT_DESEL		; R4 = slot + 1, clear SELECTED if needed
+	MOV	(SP)+,R0
+	MOVB	R4,S_LINKED(R1)
+	JMP	HOV_INV			; refresh status bar row 2
+
+; FIND_PARK - R0 = structure record -> R0 = nearest free passable boundary
+; cell of [ax-1..ax+w]x[ay-1..ay+h] to EH_H (or first free when EH_H == 0;
+; -1 when boxed in).  Passable = landscape != 377 and Harvester MOV_LAND != 0.
+; Clobbers R0-R5.
+FIND_PARK:
+	MOVB	O_TYPE(R0),R1
+	CALL	STRUCT_DIM_R		; R1=w, R2=h (preserves R0)
+	MOV	R1,R3
+	MOV	R2,R4
+	CALL	OBJ_XY			; R1=ax, R2=ay (preserves R3,R4)
+	ADD	R1,R3
+	MOV	R3,FP_X1
+	DEC	R1
+	MOV	R1,FP_X0
+	ADD	R2,R4
+	MOV	R4,FP_Y1
+	DEC	R2
+	MOV	R2,FP_Y0
+	MOV	#-1,FP_FALL		; fallback if every boundary cell has a unit
+	MOV	#-1,FP_BEST
+	MOV	#77777,R5		; best Manhattan distance (kept in R5)
+	MOV	EH_H,R0
+	BEQ	10$
+	CALL	OBJ_XY			; R1=ux, R2=uy
+	MOV	R1,FP_UX
+	MOV	R2,FP_UY
+10$:	MOV	FP_Y0,R3		; y (rows, row-major)
+FP_YY:	CMP	R3,FP_Y1
+	BGT	FD_NO
+	CMP	R3,MIS_MAP_W		; unsigned: rejects <0 and >=W
+	BHIS	FD_NY
+	MOV	R3,R0
+	ASH	#6,R0
+	MOV	R0,FP_MT		; hoist y*64 out of X loop
+	MOV	FP_X0,R4		; x
+FP_XX:	CMP	R4,FP_X1
+	BGT	FD_NY			; past the box: the next row
+	CMP	R4,MIS_MAP_W		; unsigned: rejects <0 and >=W
+	BHIS	FD_NX
+	MOV	FP_MT,R0
+	ADD	R4,R0			; sq = y*64 + x
+	MOV	R0,R1
+	CALL	LAND_AT_SQ
+	CMP	R1,#377
+	BEQ	FD_NX			; not ground
+	ASH	#3,R1
+	TSTB	MOV_LAND+2(R1)		; Harvester movementType = 2
+	BEQ	FD_NX			; impassable for the Harvester
+	TST	EH_H
+	BEQ	1$			; spawn: only free cells qualify
+	TST	FP_FALL
+	BPL	15$
+	MOV	R0,FP_FALL		; remember first passable fallback
+15$:	MOV	R4,R1			; check Manhattan dist BEFORE 32-unit UNIT_OCC!
+	SUB	FP_UX,R1
+	BPL	2$
+	NEG	R1
+2$:	MOV	R3,R2
+	SUB	FP_UY,R2
+	BPL	3$
+	NEG	R2
+3$:	ADD	R2,R1
+	CMP	R1,R5
+	BGE	FD_NX			; already >= best -> skip UNIT_OCC!
+1$:	MOV	R1,-(SP)		; save dist across UNIT_OCC (unused if EH_H==0)
+	MOV	R0,-(SP)
+	MOV	EH_H,R1
+	CALL	UNIT_OCC		; preserves R2-R5
+	MOV	R0,R1
+	MOV	(SP)+,R0
+	MOV	(SP)+,R2		; dist
+	TST	R1
+	BNE	FD_NX
+	TST	EH_H
+	BEQ	FD_RET			; spawn: return first free passable square
+	MOV	R2,R5
+	MOV	R0,FP_BEST
+FD_NX:	CMP	R3,FP_Y0		; top/bottom row: step x += 1
+	BEQ	4$
+	CMP	R3,FP_Y1
+	BEQ	4$
+	CMP	R4,FP_X1		; interior row: jump FP_X0 -> FP_X1!
+	BGE	FD_NY
+	MOV	FP_X1,R4
+	BR	FP_XX
+4$:	INC	R4
+	BR	FP_XX
+FD_NY:	INC	R3
+	BR	FP_YY
+FD_NO:	MOV	FP_BEST,R0
+	BPL	FD_RET
+	MOV	FP_FALL,R0
+FD_RET:	RETURN
+
+; ECON_REFINE - every docked Refinery (state 2): refine its Harvester.
+ECON_REFINE:
+	JSR	R5,FOR_STRUCTS
+	.WORD	ER_ONE
+	RETURN
+ER_ONE:	CMPB	O_TYPE(R0),#REF_TYPE
+	BNE	ER_RT
+	CMP	S_STATE(R0),#2
+	BNE	ER_RT
+	MOVB	S_LINKED(R0),R1
+	BEQ	ER_CLR			; self-heal S_STATE==2 with S_LINKED==0
+	MOV	R0,-(SP)
+	MOV	R1,R0
+	CALL	UNIT_AT1
+	MOV	R0,R1
+	MOV	(SP)+,R0
+	BIT	#1,O_FLAGS(R1)		; slot still holds an active unit?
+	BEQ	ER_CLR
+	JMP	REFINE_CALL
+ER_CLR:	CLR	S_STATE(R0)
+	CLRB	S_LINKED(R0)
+ER_RT:	RETURN
+
+HARV_CLK:	.WORD	0
+HARV_ACLK:	.WORD	0
+REF_CLK:	.WORD	0
+PWR_CLK:	.WORD	0
+NO_SILO:	.WORD	0		; playerCreditsNoSilo (S5)
+SPICE_SAND:	.WORD	0
+SPICE_SPICE:	.WORD	0
+SPICE_THICK:	.WORD	0
+; Economy intra-tick scratch aliases TILE_SCRATCH+148..221 (disjoint)
+SR_REFM  = TILE_SCRATCH+0.		; Refinery-owning house bitmask (POWER_TICK)
+PTH_HRAT = TILE_SCRATCH+2.		; 6 words: per-house power ratio (POWER_TO_HEALTH)
+; (SR_CMB removed: SR_ONE calls CMB_ST_OF after OBJ_HOUSE_OF)
+PTH_DMG  = TILE_SCRATCH+152.
+PTH_ST   = TILE_SCRATCH+154.
+PTH_RAT  = TILE_SCRATCH+156.
+RC_REF   = TILE_SCRATCH+158.
+RC_HARV  = TILE_SCRATCH+160.
+RC_STEP  = TILE_SCRATCH+162.
+EH_H     = TILE_SCRATCH+164.
+EH_JREF  = TILE_SCRATCH+166.
+EH_UX    = TILE_SCRATCH+168.
+EH_UY    = TILE_SCRATCH+170.
+FS_AX    = TILE_SCRATCH+180.
+FS_AY    = TILE_SCRATCH+182.
+FS_R     = TILE_SCRATCH+184.
+FS_NM    = TILE_SCRATCH+186.
+FS_DY    = TILE_SCRATCH+188.
+FS_DX    = TILE_SCRATCH+190.
+FP_UX    = TILE_SCRATCH+196.
+FP_UY    = TILE_SCRATCH+198.
+FP_BEST  = TILE_SCRATCH+200.
+FP_X0    = TILE_SCRATCH+202.
+FP_Y0    = TILE_SCRATCH+204.
+FP_X1    = TILE_SCRATCH+206.
+FP_Y1    = TILE_SCRATCH+208.
+FP_MT    = TILE_SCRATCH+210.
+FP_FALL  = TILE_SCRATCH+212.
+EFR_HV   = TILE_SCRATCH+214.
+EFR_HO   = TILE_SCRATCH+216.
+EFR_BEST = TILE_SCRATCH+218.
+EFR_BD   = TILE_SCRATCH+220.

@@ -1,0 +1,1017 @@
+; =========================================================================
+; carryall.mac - S5/S3 Carryall flight, Refinery Harvester delivery, and
+; owned-Carryall Harvester ferrying (spice <-> Refinery).
+;
+; Cartridge-faithful (S3 movementType=4 winger, S5 unit_deliver /
+; emc_unit_pick_up / emc_unit_deliver):
+;   * Carryall = type 0 (CARRY_TYPE), flying unit (ignores terrain/blocks,
+;     draws on layer $10 above ground units and buildings).
+;   * Zero extra pool fields:
+;       U_REFINE(R0)  = carried Harvester record (0 = empty -> frames 0..7;
+;                       nonzero = carrying -> frames 8..15)
+;       U_TARGMOV(R0) = target record (Refinery or Harvester)
+;       U_TARGATK(R0) = secondary record (Refinery / Harvester)
+;       U_AMOUNT(R0)  = Carryall job state (CA_IDLE..CA_LEAVE)
+;       U_ORIGIN(R0)  = home / spawn-edge packed square (ty<<6 | tx)
+;       O_FLAGS bit 9 (UF_SCEN) = temporary delivery Carryall (leaves map
+;                       edge after drop-off); clear = owned Carryall (stays
+;                       on map, orbits home, ferries Harvesters).
+; =========================================================================
+
+CARRY_TYPE   = 0		; UNIT_Carryall (cartridge type 0)
+THOPTER_TYPE = 1		; UNIT_Thopter (cartridge type 1)
+CARRY_HP     = 100.
+
+CA_IDLE        = 0		; owned Carryall idling / orbiting near home
+CA_DELIV_PARK  = 1		; carrying Harv -> Refinery park square
+CA_PICK_FIELD  = 2		; empty -> full Harv in spice field
+CA_DELIV_DOCK  = 3		; carrying Harv -> Refinery pad (dock inside)
+CA_PICK_REF    = 4		; empty -> Refinery to lift refined Harv
+CA_DELIV_SPICE = 5		; carrying Harv -> spice square
+CA_LEAVE       = 6		; temporary (UF_SCEN) empty -> fly off edge
+
+; CA_SET_SQ - R0 = Carryall, R2 = packed square (ty<<6|tx): set U_GOALX/Y
+; and U_DESTX/Y from R2.  Preserves R0.  Clobbers R1,R2.
+CA_SET_SQ:
+	MOV	R2,R1
+	BIC	#177700,R1
+	MOV	R1,U_GOALX(R0)
+	SWAB	R1
+	BIS	#200,R1
+	MOV	R1,U_DESTX(R0)
+	ASH	#-6,R2
+	MOV	R2,U_GOALY(R0)
+	SWAB	R2
+	BIS	#200,R2
+	MOV	R2,U_DESTY(R0)
+	RETURN
+
+; CA_SET_PAD - R0 = Carryall, R2 = Refinery/Repair: set U_DESTX/Y to pad
+; centre (+2.5, +1.375 sq = Refinery; +1.5, +1.5 sq = Repair Facility),
+; clamped to the map edge so an east/south-edge building can still be
+; reached.  Preserves R0,R2.  Clobbers R1,R3.
+CA_SET_PAD:
+	MOV	MIS_MAP_M1,R3
+	SWAB	R3			; max coord = (MIS_MAP_W-1)*256 + 128
+	BIS	#200,R3
+	MOV	#640.,R1		; Refinery pad X (+2.5 sq), Y (+1.375 sq)
+	MOV	#352.,R4
+	CMPB	O_TYPE(R2),#REPAIR_TYPE
+	BNE	10$
+	MOV	#384.,R1		; Repair bay centre X/Y (+1.5 sq)
+	MOV	R1,R4
+10$:	ADD	O_POSX(R2),R1
+	CALL	CA_CLW_R1
+	MOV	R1,U_DESTX(R0)
+	MOV	R4,R1
+	ADD	O_POSY(R2),R1
+	CALL	CA_CLW_R1
+	MOV	R1,U_DESTY(R0)
+	RETURN
+CA_CLW_R1:
+	CMP	R1,R3
+	BLE	1$
+	MOV	R3,R1
+1$:	RETURN
+
+; CA_SQ_FREE - R1 = carried unit, R2 = packed square (ty<<6|tx) -> Z=1 if
+; usable drop cell (in bounds, Harvester-passable, no active structure, no
+; other ground unit).  Preserves R1,R2; clobbers R0,R3-R5.
+CA_SQ_FREE:
+	MOV	R1,-(SP)
+	MOV	R2,-(SP)
+	MOV	R2,R0
+	BIC	#177700,R0
+	CMP	R0,MIS_MAP_W
+	BHIS	CSF_BAD
+	MOV	R2,R0
+	ASH	#-6,R0
+	CMP	R0,MIS_MAP_W
+	BHIS	CSF_BAD
+	MOV	R2,R1
+	CALL	LAND_AT_SQ		; R1 = landscape (preserves R2-R5)
+	CMP	R1,#377
+	BEQ	CSF_BAD
+	ASH	#3,R1
+	TSTB	MOV_LAND+2(R1)		; Harvester movementType = 2
+	BEQ	CSF_BAD
+	MOV	(SP),R4
+	BIC	#177700,R4		; tx
+	MOV	(SP),R5
+	ASH	#-6,R5			; ty
+	CALL	STRUCT_AT_SQ		; R0 = structure or 0
+	TST	R0
+	BNE	CSF_BAD
+	MOV	(SP),R0			; square
+	CLR	R1			; carried unit is hidden; never drop onto enemy foot!
+	CALL	UNIT_OCC		; R0 = 1 occupied / 0 free (flags set)
+	BEQ	CSF_OK
+CSF_BAD:
+	MOV	#1,R0
+	BR	CSF_RET
+CSF_OK:	CLR	R0
+CSF_RET:
+	MOV	(SP)+,R2
+	MOV	(SP)+,R1
+	TST	R0			; Z=1 free / Z=0 blocked
+	RETURN
+
+; CA_DIRTY_BOX - dirty pixel box FX0/FY0/FX1/FY1 via DIRTY_RECT.
+; DIRTY_MOX    - dirty pixel box MOX0/MOY0/MOX1/MOY1 via DIRTY_RECT.
+DIRTY_MOX:
+	MOV	MOX0,R0
+	MOV	MOY0,R1
+	MOV	MOX1,R2
+	MOV	MOY1,R3
+	BR	CDB_SH
+CA_DIRTY_BOX:
+	MOV	FX0,R0
+	MOV	FY0,R1
+	MOV	FX1,R2
+	MOV	FY1,R3
+CDB_SH:	ASH	#-5,R0
+	ASH	#-5,R1
+	ASH	#-5,R2
+	ASH	#-5,R3
+	JMP	DIRTY_RECT
+
+; (CARRY_DELIVER_HARV / CARRY_DELIVER_UNIT live in ov_cold.mac for M7-3 RAM.)
+
+; CARRY_FIND_IDLE - R1 = house -> R0 = first active, owned (UF_SCEN clear),
+; idle (CA_IDLE, empty) Carryall of that house, or 0.  Clobbers R0,R2,R3.
+CARRY_FIND_IDLE:
+	MOV	POOL_BASE,R0
+	MOV	#U_CAP,R2
+1$:	BIT	#1,O_FLAGS(R0)
+	BEQ	2$
+	BIT	#UF_SCEN,O_FLAGS(R0)
+	BNE	2$
+	TSTB	O_TYPE(R0)
+	BNE	2$
+	MOVB	O_HOUSE(R0),R3
+	CMP	R3,R1
+	BNE	2$
+	TST	U_REFINE(R0)
+	BNE	2$
+	TSTB	U_AMOUNT(R0)
+	BEQ	3$
+2$:	ADD	#U_STRIDE,R0
+	SOB	R2,1$
+	CLR	R0
+3$:	RETURN
+
+; CARRY_TRY_REPAIR - M7-3 S5/S6 (UNIT.EMC Guard w967): R0 = guarding unit.
+; If vehicle (1 <= mt <= 3), <50% HP, unlinked (U_REFINE==0), and house owns
+; an idle Repair Facility + idle Carryall -> summon Carryall to airlift it!
+; Clobbers R0-R5.
+CARRY_TRY_REPAIR:
+	TST	U_REFINE(R0)
+	BNE	CTR_RT
+	CALL	MOV_OF_U
+	MOVB	(R3),R2
+	BEQ	CTR_RT			; foot: cannot repair
+	CMP	R2,#3.
+	BGT	CTR_RT			; air/worm: cannot repair
+	MOV	4(R3),R2		; max HP
+	ASR	R2
+	CMP	O_HP(R0),R2
+	BGE	CTR_RT			; >= 50% HP: stay on guard
+	MOV	R0,CA_HV
+	CALL	OBJ_HOUSE_OF		; R1=house, R4=&HOUSES[R1]
+	MOV	R1,R5
+	TST	H_CREDITS(R4)		; H8: don't summon repair Carryall at 0 credits!
+	BEQ	CTR_RT
+	MOV	#STRUCTS,R1
+	MOV	#MAX_STRUCT,R2
+CTR_LP:	BIT	#1,O_FLAGS(R1)
+	BEQ	CTR_NX
+	CMPB	O_TYPE(R1),#REPAIR_TYPE
+	BNE	CTR_NX
+	MOVB	O_HOUSE(R1),R3
+	CMP	R3,R5
+	BNE	CTR_NX
+	TST	S_STATE(R1)		; must be idle
+	BEQ	CTR_3
+CTR_NX:	ADD	#S_STRIDE,R1
+	SOB	R2,CTR_LP
+CTR_RT:	RETURN
+CTR_3:	; Verify no Carryall is already en route to this Repair Facility
+	MOV	POOL_BASE,R3
+	MOV	#U_CAP,R4
+4$:	BIT	#1,O_FLAGS(R3)
+	BEQ	5$
+	TSTB	O_TYPE(R3)
+	BNE	5$
+	CMP	U_TARGATK(R3),R1
+	BEQ	CTR_NX			; already served -> try remaining Repair Facilities
+	CMP	U_TARGMOV(R3),R1
+	BEQ	CTR_NX
+5$:	ADD	#U_STRIDE,R3
+	SOB	R4,4$
+	MOV	CA_HV,R0
+	MOV	R1,-(SP)
+	CALL	CARRY_SUMMON_PICK
+	MOV	(SP)+,R1
+	TST	R0
+	BEQ	CTR_RT
+	MOV	CA_HV,R0
+	MOV	R1,U_REFINE(R0)		; mark claimed so no 2nd Carryall responds
+	RETURN
+
+; CARRY_SUMMON_PICK - R0 = full Harvester / damaged vehicle, R1 = idle Refinery/Repair -> R0 = 1 if
+; an owned idle Carryall was dispatched to airlift it, 0 otherwise.
+CARRY_SUMMON_PICK:
+	MOV	R0,CA_HV
+	MOV	R1,CA_REF
+	MOVB	O_HOUSE(R0),R1
+	CALL	CARRY_FIND_IDLE
+	TST	R0
+	BNE	1$
+	RETURN
+1$:	MOV	CA_HV,R1
+	MOV	R1,U_TARGMOV(R0)
+	MOV	CA_REF,U_TARGATK(R0)
+	MOVB	#CA_PICK_FIELD,U_AMOUNT(R0)
+	MOV	O_POSX(R1),U_DESTX(R0)
+	MOV	O_POSY(R1),U_DESTY(R0)
+	MOVB	#ACT_STOP,U_ACTION(R1)
+	CLR	U_TARGMOV(R1)		; H3: airlift breaks convoy follow chain
+	MOV	R1,R0
+	TSTB	U_SPEED(R0)		; mid-step: finish 1-cell step cleanly to centre
+	BEQ	2$
+	CLR	U_ROUTEI(R0)
+	BR	3$
+2$:	CALL	AI_HALT			; clears U_DESTX/Y, U_SPEED, U_SPDREM, U_ROUTEI/N
+3$:	CALL	OBJ_CELL
+	MOV	R1,U_ORIGIN(R0)		; remember spice square for return
+	CALL	HARV_CLEAR_DUST
+	BR	CA_RET1
+
+; CARRY_SUMMON_RELEASE - R0 = Refinery, R1 = empty docked Harvester ->
+; R0 = 1 if an owned idle Carryall was dispatched to lift it out to spice.
+CARRY_SUMMON_RELEASE:
+	MOV	R0,CA_REF
+	MOV	R1,CA_HV
+	MOVB	O_HOUSE(R1),R1
+	CALL	CARRY_FIND_IDLE
+	TST	R0
+	BNE	1$
+	RETURN
+1$:	MOV	CA_REF,R2
+	MOV	R2,U_TARGMOV(R0)
+	MOV	CA_HV,U_TARGATK(R0)
+	MOVB	#CA_PICK_REF,U_AMOUNT(R0)
+	CALL	CA_SET_PAD
+CA_RET1:
+	MOV	#1,R0
+	RETURN
+
+; CARRY_TICK - R0 = Carryall: one flight tick (every 3 frames from MOVE_TICK).
+CARRY_TICK:
+	MOV	R0,-(SP)
+	CALL	OBJ_XY			; save pre-step cell for Thopter unfog gate
+	MOV	R1,CA_OX1
+	MOV	R2,CA_OY1
+	CALL	SAVE_MOX		; old footprint in MOX0..MOY1
+	MOV	(SP),R0
+	MOVB	U_FACE(R0),CA_OFACE
+	MOV	U_REFINE(R0),CA_OLOAD
+	CMPB	O_TYPE(R0),#THOPTER_TYPE
+	BNE	CT_NOTH
+	JMP	THOPTER_TICK
+CT_NOTH: MOVB	U_AMOUNT(R0),R1
+	BNE	CT_ACT
+	; ---- CA_IDLE: orbit near home square U_ORIGIN ----
+	MOV	U_ORIGIN(R0),R2
+	BNE	1$
+	CALL	OBJ_CELL
+	MOV	R1,R2
+	MOV	R2,U_ORIGIN(R0)
+1$:	CALL	CA_SET_SQ
+	MOV	U_DESTX(R0),R2
+	SUB	O_POSX(R0),R2
+	MOV	U_DESTY(R0),R3
+	SUB	O_POSY(R0),R3
+	CALL	AI_PACK_DIST		; R4 = dist from home
+	CMP	R4,#768.		; > 3 sq from home? steer back
+	BGT	2$
+	MOVB	U_FACE(R0),R1		; gentle orbit in place
+	ADD	#8.,R1
+	MOVB	R1,U_FACE(R0)
+	MOV	#48.,CA_SPD
+	BR	CT_STEP
+2$:	MOV	#96.,CA_SPD
+	BR	CT_FLY
+
+CT_ACT:	CMP	R1,#CA_PICK_FIELD
+	BNE	6$
+	CALL	CA_PF_CHK
+	BEQ	CT_ABRT
+	MOV	O_POSX(R1),U_DESTX(R0)
+	MOV	O_POSY(R1),U_DESTY(R0)
+6$:	MOV	#160.,CA_SPD
+
+CT_FLY:	MOV	(SP),R0
+	MOV	U_DESTX(R0),R2
+	SUB	O_POSX(R0),R2
+	MOV	R2,CA_DX
+	MOV	U_DESTY(R0),R3
+	SUB	O_POSY(R0),R3
+	MOV	R3,CA_DY
+	CALL	AI_PACK_DIST		; R4 = packed dist
+	MOV	R4,CA_DIST
+	TSTB	U_AMOUNT(R0)
+	BEQ	13$
+	CMP	R4,#64.			; <= 0.25 sq -> snap & arrive!
+	BGT	13$
+	TST	U_DELAY(R0)		; throttled hover retry? wait before re-probing
+	BEQ	12$
+	DEC	U_DELAY(R0)
+	BR	CT_FIN
+12$:	MOV	U_DESTX(R0),O_POSX(R0)
+	MOV	U_DESTY(R0),O_POSY(R0)
+	CALL	CARRY_ARRIVE
+	BR	CT_FIN
+13$:	MOV	CA_DX,R0
+	MOV	CA_DY,R1
+	CALL	TILE_DIR		; R0 = desired heading 0..255
+	MOV	(SP),R1
+	MOV	#12.,R5
+	CALL	CA_TURN_TO		; turns U_FACE by <=12; R4 = |diff|
+	CMP	CA_DIST,#160.		; final hover: slide straight along want
+	BGT	19$
+	MOV	CA_DIST,R5
+	CMP	R5,#48.
+	BLE	195$
+	MOV	#48.,R5
+195$:	MOV	R5,CA_SPD
+	BR	CT_MV			; R0 = desired heading
+19$:	CMP	R4,#32.
+	BLE	CT_STEP
+	MOV	#32.,CA_SPD		; tight turn radius (R~109 < 160 hover capture)
+CT_STEP:
+	MOV	(SP),R1
+	CLR	R0
+	BISB	U_FACE(R1),R0
+CT_MV:	MOV	CA_SPD,R2
+	CALL	VEC_ADV			; R5 = dx, R3 = dy
+	MOV	R3,R4
+	MOV	(SP),R0
+	MOV	MIS_MAP_M1,R3
+	SWAB	R3			; max coord = (MIS_MAP_W-1)*256 + 128
+	BIS	#200,R3
+	MOV	O_POSX(R0),R2
+	ADD	R5,R2
+	CALL	CA_CLW
+	MOV	R2,O_POSX(R0)
+	MOV	O_POSY(R0),R2
+	ADD	R4,R2
+	CALL	CA_CLW
+	MOV	R2,O_POSY(R0)
+	BR	CT_FIN
+CA_CLW:	CMP	R2,#200			; min coord = 128 (tile 0 centre)
+	BGE	1$
+	MOV	#200,R2
+1$:	CMP	R2,R3
+	BLE	2$
+	MOV	R3,R2
+2$:	RETURN
+
+CT_ABRT:
+	MOV	(SP),R0
+	CALL	CA_TO_ID
+
+CT_FIN:	MOV	(SP),R0
+	BIT	#1,O_FLAGS(R0)
+	BEQ	CT_REP
+	CALL	SPR_FOOT
+	MOV	MOX0,R1
+	MOV	FX0,R2
+	XOR	R2,R1
+	BIT	#177770,R1
+	BNE	CT_REP
+	CMP	FY0,MOY0
+	BNE	CT_REP
+	MOV	(SP),R0
+	CMPB	U_FACE(R0),CA_OFACE
+	BNE	CT_REP
+	CMP	U_REFINE(R0),CA_OLOAD
+	BEQ	CT_RET
+CT_REP:	CALL	DIRTY_MOX
+	MOV	(SP),R0
+	BIT	#1,O_FLAGS(R0)
+	BEQ	CT_RET
+	BIS	#4,O_FLAGS(R0)
+	; Unfog radius 2 when moving player Thopter enters a new cell (MD w1101)
+	CMPB	O_TYPE(R0),#THOPTER_TYPE
+	BNE	CT_RET
+	CALL	OBJ_IS_PL
+	BNE	CT_RET
+	CALL	OBJ_XY
+	CMP	R1,CA_OX1
+	BNE	1$
+	CMP	R2,CA_OY1
+	BEQ	CT_RET
+1$:	MOV	R1,R0
+	MOV	R2,R1
+	MOV	#2.,R2
+	CALL	UNFOG_RADIUS
+CT_RET:	TST	(SP)+
+	RETURN
+
+; THOPTER_TICK - M7-3 S4/S7 Ornithopter (type 1) autonomous strafing AI
+; (UNIT.EMC w1602-w1736).  Entered from CARRY_TICK with (SP)=unit record.
+; U_AMOUNT: 0 = attack run, 1 = break-off / circling out (>7 sq flips to 0).
+THOPTER_TICK:
+	CALL	AI_VAL_TARG		; preserves R0
+	BNE	TH_ENG
+	TST	U_DELAY(R0)
+	BEQ	1$
+	DEC	U_DELAY(R0)
+	BR	TH_CIRC
+1$:	MOV	R0,CB_UNIT
+	MOV	#CMB_UNIT+CMB_UNIT_SZ,CB_CMB
+	CLR	R1			; mode 0: whole map
+	CALL	FIND_TARGET
+	MOV	(SP),R1
+	MOV	R0,U_TARGATK(R1)
+	BNE	TH_ENG
+	MOV	#10.,U_DELAY(R1)
+TH_CIRC:
+	MOV	(SP),R0
+	MOVB	U_FACE(R0),R1		; gentle circling turn
+	ADD	#8.,R1
+	MOVB	R1,U_FACE(R0)
+	MOV	#128.,CA_SPD
+	JMP	CT_STEP
+TH_ENG:	MOV	(SP),R0
+	CALL	TARG_POS		; CB_TX/CB_TY = target pos
+	MOV	(SP),R0
+	CALL	CB_DIST_U		; R2=dx, R3=dy, R4=packed dist
+	MOV	R4,CA_DIST
+	MOV	R2,R0
+	MOV	R3,R1
+	CALL	TILE_DIR		; R0 = dir to target (0..255)
+	MOV	(SP),R1
+	TSTB	U_AMOUNT(R1)		; breaking off?
+	BEQ	TH_ATK
+	CMP	CA_DIST,#1792.		; > 7 squares -> turn back in!
+	BGT	21$
+	MOV	MIS_MAP_M1,R2
+	SWAB	R2			; last map tile start ((W-1)<<8)
+	CMP	O_POSX(R1),#400		; hit W/E/N/S map border -> turn back in!
+	BLE	21$
+	CMP	O_POSX(R1),R2
+	BGE	21$
+	CMP	O_POSY(R1),#400
+	BLE	21$
+	CMP	O_POSY(R1),R2
+	BLT	2$
+21$:	CLRB	U_AMOUNT(R1)
+	BR	TH_TRN
+2$:	ADD	#128.,R0		; fly directly away from target
+	BIC	#177400,R0
+	BR	TH_TRN
+TH_ATK:	MOV	R0,-(SP)		; save target dir
+	MOVB	U_FACE(R1),R2
+	MOV	R0,R3
+	CALL	ANG_DIFF		; R4 = |angle diff| (preserves R1)
+	CMP	CA_DIST,#1536.		; <= 6 squares?
+	BGT	5$
+	CMP	R4,#64.			; MD winger 1/8 firing cone
+	BGT	5$
+	TSTB	U_FIREDEL(R1)
+	BNE	5$
+	MOV	#CMB_UNIT+CMB_UNIT_SZ,CB_CMB
+	MOV	R1,R0
+	CALL	UNIT_FIRE
+	MOV	2(SP),R1		; reload unit ptr (under saved dir)
+	MOVB	#1,U_AMOUNT(R1)		; MD unit.emc: break off immediately after shot!
+5$:	MOV	(SP)+,R0		; restore desired dir
+TH_TRN:	MOV	(SP),R1
+	MOV	#8.,R5
+	CALL	CA_TURN_TO
+	MOV	#136.,CA_SPD		; < homing ARocket (144) so AA catches it
+	JMP	CT_STEP
+
+; CA_TURN_TO - turn unit R1's U_FACE toward dir R0 by <= R5 (8 or 12).
+; Preserves R0,R1.  Returns R4 = |angle_diff|.  Clobbers R2,R3,R4.
+CA_TURN_TO:
+	CLR	R2
+	BISB	U_FACE(R1),R2
+	MOV	R0,R3
+	CALL	ANG_DIFF		; R3 = signed diff, R4 = |diff|
+	CMP	R4,R5
+	BLE	3$
+	TST	R3
+	BMI	4$
+	ADD	R5,R2
+	BR	5$
+4$:	SUB	R5,R2
+	BR	5$
+3$:	MOV	R0,R2
+5$:	MOVB	R2,U_FACE(R1)
+	RETURN
+
+; CARRY_ARRIVE - R0 = Carryall that arrived at (U_DESTX, U_DESTY).
+CARRY_ARRIVE:
+	MOV	R0,CA_U
+	MOVB	U_AMOUNT(R0),R1
+	CMP	R1,#CA_LEAVE
+	BGT	1$
+	ASL	R1
+	JMP	@CA_JTAB(R1)
+1$:	RETURN
+CA_JTAB:
+	.WORD	CA_TO_ID,CA_A_DP,CA_A_PF,CA_A_DD,CA_A_PR,CA_A_DS,CA_A_LV
+
+; 1. CA_DELIV_PARK & 5. CA_DELIV_SPICE: drop carried unit at (U_GOALX, U_GOALY)
+CA_A_DP:
+CA_A_DS:
+	MOV	U_REFINE(R0),R1
+	CLR	U_REFINE(R0)
+	TST	R1
+	BEQ	CA_POST_J
+	MOV	U_GOALY(R0),R2
+	ASH	#6,R2
+	ADD	U_GOALX(R0),R2		; packed goal square
+	CALL	CA_SQ_FREE		; R1 unit, R2 sq -> Z=1 free
+	BEQ	CA_DP_GO
+	; blocked drop cell: reuse FIND_PARK fallback (building perimeter)
+	MOV	CA_U,R0
+	MOV	U_TARGMOV(R0),R2
+	JMP	CA_DROP_HERE
+CA_DP_GO:
+	MOV	R1,R0
+	MOV	R2,R1
+	CALL	UNIT_SQ_XY		; place unit centred on chosen square
+	CALL	CA_UNH_GO
+	MOV	CA_U,R0
+CA_POST_J:
+	JMP	CA_POST
+; CA_UNH_GO - R0 = delivered unit: unhide, set ACT_GUARD/ACT_HARVEST/ACT_STOP, unfog.
+CA_UNH_GO:
+	MOV	R0,R1
+	CALL	RR_UNH			; handles Thopter (U_AMOUNT=1 + ACT_STOP) & MCV/Harv
+	CMPB	O_TYPE(R0),#HARV_TYPE
+	BNE	1$
+	MOVB	#ACT_HARVEST,U_ACTION(R0)
+1$:	CLR	U_REFINE(R0)
+	JMP	UNFOG_UNIT
+
+; CA_PF_CHK - validate CA_PICK_FIELD Carryall R0: Z=0 valid (R1=unit, R2=struct),
+; Z=1 abort (if struct died/busy while unit still halted for it, releases unit).
+CA_PF_CHK:
+	MOV	U_TARGMOV(R0),R1	; Harvester / damaged vehicle
+	BEQ	9$
+	MOV	O_FLAGS(R1),R2
+	BIC	#177766,R2		; active & not hidden/docked/carried
+	DEC	R2
+	BNE	9$
+	CMPB	O_HOUSE(R1),O_HOUSE(R0)	; guard against deviated unit pickup!
+	BNE	9$
+	MOV	U_TARGATK(R0),R2	; destination Refinery / Repair Facility
+	BEQ	9$
+	BIT	#1,O_FLAGS(R2)
+	BEQ	8$
+	TST	S_STATE(R2)		; still idle?
+	BNE	8$
+	CMP	U_REFINE(R1),R2		; player re-ordered / unlinked unit?
+	BNE	9$			; yes -> abort without clobbering new order!
+	TST	R2			; R2 != 0 -> Z=0 (valid)
+	RETURN
+8$:	CMP	U_REFINE(R1),R2		; unit still halted waiting for dead/busy struct?
+	BNE	9$
+	CMPB	U_ACTION(R1),#ACT_STOP	; never clobber a new player order / driving Harvester!
+	BNE	9$
+	CLR	U_REFINE(R1)
+	CALL	RR_UNH			; M7: restore ACT_GUARD (combat) / ACT_STOP (Harv/MCV)
+9$:	CLR	R2			; Z=1 (abort)
+	RETURN
+
+; 2. CA_PICK_FIELD: lift full Harvester / damaged vehicle -> Refinery/Repair pad
+CA_A_PF:
+	CALL	CA_PF_CHK
+	BEQ	CA_ID_J
+CA_PF_OK:
+	MOV	R1,-(SP)
+	MOV	R1,R0
+	CALL	AI_HALT			; drop any mid-step/reorder state before lift
+	CALL	UNIT_DESEL		; deselect picked-up unit (MD rule)
+	MOV	(SP),R0
+	CALL	HARV_CLEAR_DUST		; preserves R0!
+	CALL	SPR_FOOT
+	CALL	CA_DIRTY_BOX
+	MOV	(SP)+,R1
+	BIS	#10,O_FLAGS(R1)
+	BIC	#4,O_FLAGS(R1)
+	CLR	U_REFINE(R1)		; carried by Carryall: hidden on map
+	MOV	CA_U,R0
+	MOV	R1,U_REFINE(R0)		; loaded!
+	MOV	U_TARGATK(R0),R2	; Refinery / Repair Facility
+	MOV	R2,U_TARGMOV(R0)
+	CLR	U_TARGATK(R0)
+	MOVB	#CA_DELIV_DOCK,U_AMOUNT(R0)
+	JMP	CA_SET_PAD
+CA_ID_J:
+	JMP	CA_TO_ID
+
+; 3. CA_DELIV_DOCK: dock carried Harvester directly inside Refinery
+CA_A_DD:
+	MOV	U_REFINE(R0),R1		; Harvester
+	MOV	U_TARGMOV(R0),R2	; Refinery
+	CLR	U_REFINE(R0)
+	TST	R1
+	BNE	10$
+	JMP	CA_POST
+10$:	TST	R2
+	BEQ	CA_DR_J
+	BIT	#1,O_FLAGS(R2)
+	BEQ	CA_DR_J
+	TST	S_STATE(R2)
+	BNE	CA_DR_J
+	MOV	R1,R0
+	MOV	R2,R1
+	CALL	DOCK_ON_PAD
+	MOV	CA_U,R0
+	JMP	CA_POST
+CA_DR_J: CMPB	O_TYPE(R1),#HARV_TYPE	; busy/dead Refinery: divert loaded spice Harv only!
+	BNE	1$
+	TSTB	U_AMOUNT(R1)		; empty damaged Harv for Repair: drop beside bay
+	BEQ	1$
+	TST	R2			; never hijack Harv explicitly bound for Repair Facility
+	BEQ	2$
+	CMPB	O_TYPE(R2),#REPAIR_TYPE
+	BEQ	1$
+2$:	MOV	R1,-(SP)
+	MOV	R1,R0
+	CALL	EH_FINDREF
+	MOV	(SP)+,R1
+	TST	R0
+	BEQ	1$
+	TST	S_STATE(R0)
+	BNE	1$
+	MOV	R0,R2
+	MOV	CA_U,R0
+	MOV	R1,U_REFINE(R0)		; re-load Harvester & fly to alternate Refinery
+	MOV	R2,U_TARGMOV(R0)
+	JMP	CA_SET_PAD
+1$:	MOV	CA_U,R0			; reload R2=Refinery (EH_FINDREF clobbers R2=0!)
+	MOV	U_TARGMOV(R0),R2
+	JMP	CA_DROP_HERE
+
+; 4. CA_PICK_REF: lift refined Harvester / repaired vehicle off pad -> spice / U_ORIGIN.
+; Validates building (alive, S_STATE==3, U_REFINE==R2) and finds a valid drop
+; cell BEFORE calling PAD_RELEASE so boxed-in bays never drop onto land-12!
+CA_A_PR:
+	MOV	U_TARGATK(R0),R1
+	BEQ	CA_ID_J
+	BIT	#1,O_FLAGS(R1)
+	BEQ	CA_ID_J
+	BIT	#10,O_FLAGS(R1)		; still hidden on pad?
+	BEQ	CA_ID_J
+	MOV	U_TARGMOV(R0),R2	; must still match alive S_STATE==3 building
+	BEQ	CA_ID_J
+	BIT	#1,O_FLAGS(R2)
+	BEQ	CA_ID_J
+	CMP	S_STATE(R2),#3.
+	BNE	CA_ID_J
+	CMP	U_REFINE(R1),R2		; guard against stolen/re-docked unit!
+	BNE	CA_ID_J
+	MOV	R1,-(SP)		; (SP) = docked unit R1
+	MOV	U_ORIGIN(R1),R2
+	CMPB	O_TYPE(R1),#HARV_TYPE	; M7-3 S6: repaired vehicle -> return to U_ORIGIN
+	BNE	20$
+	TST	R2
+	BEQ	1$
+	MOV	R2,R1
+	CALL	LAND_AT_SQ
+	SUB	#8.,R1
+	CMP	R1,#1
+	BHI	1$
+15$:	MOV	(SP),R1
+	CALL	CA_SQ_FREE		; U_ORIGIN spice free? (clobbers R0!)
+	BEQ	3$
+1$:	MOV	(SP),R0			; reload unit from stack (NOT odd R0 from CA_SQ_FREE!)
+	CALL	EH_FINDSP
+	MOV	R0,R2
+	MOV	(SP),R1
+	TST	R2
+	BMI	25$
+	CALL	CA_SQ_FREE		; validate landing cell before lift
+	BEQ	3$
+	BR	25$
+20$:	; Repaired vehicle: try U_ORIGIN, then 8 neighbors around U_ORIGIN
+	CALL	CA_SQ_FREE
+	BEQ	3$
+	MOV	R2,R4
+	BIC	#177700,R4		; ox
+	MOV	R2,R5
+	ASH	#-6,R5			; oy
+	CALL	CA_FIND_NB		; Z=1 -> R2 = free neighbor sq
+	BEQ	3$
+25$:	; Fallback: free perimeter cell around building itself
+	MOV	CA_U,R0
+	MOV	U_TARGMOV(R0),R0
+	CLR	EH_H			; no occupied-cell fallback
+	CALL	FIND_PARK		; R0 = free perimeter sq or -1
+	MOV	R0,R2
+	BPL	3$
+	; Completely boxed in with no valid drop cell: keep docked (S_STATE 3->2)!
+	TST	(SP)+
+	MOV	CA_U,R0
+	JMP	CA_TO_ID
+3$:	; Valid drop square R2 confirmed -> NOW lift unit off pad & release building
+	MOV	R2,-(SP)
+	MOV	2(SP),R0		; docked unit
+	MOV	CA_U,R1
+	MOV	U_TARGMOV(R1),R1	; building
+	CALL	PAD_RELEASE
+	MOV	(SP)+,R2
+	MOV	(SP)+,R1
+	MOV	CA_U,R0
+	MOV	R1,U_REFINE(R0)		; loaded!
+	CLR	U_TARGATK(R0)
+	CLR	U_TARGMOV(R0)
+	MOVB	#CA_DELIV_SPICE,U_AMOUNT(R0)
+	JMP	CA_SET_SQ
+
+; 6. CA_LEAVE: temporary Carryall/Frigate reached spawn edge -> free slot
+CA_A_LV:
+	CMP	R0,FRIG_BUSY		; MD $FFC260: clear Starport lock on Frigate map exit!
+	BNE	1$
+	CLR	FRIG_BUSY
+1$:	JMP	OBJ_FREE
+
+; CA_FIND_NB - R1=unit, R4=cx, R5=cy -> Z=1 & R2=free neighbor sq, else Z=0.
+; Preserves R1; clobbers R0,R2-R5.
+CA_FIND_NB:
+	MOV	#8.,R3
+1$:	DEC	R3
+	BMI	2$
+	MOVB	STEP8X(R3),R0
+	ADD	R4,R0
+	CMP	R0,MIS_MAP_W
+	BHIS	1$
+	MOVB	STEP8Y(R3),R2
+	ADD	R5,R2
+	CMP	R2,MIS_MAP_W
+	BHIS	1$
+	ASH	#6,R2
+	ADD	R0,R2
+	MOV	R3,-(SP)
+	MOV	R4,-(SP)
+	MOV	R5,-(SP)
+	CALL	CA_SQ_FREE		; preserves R1, R2
+	MOV	(SP)+,R5
+	MOV	(SP)+,R4
+	MOV	(SP)+,R3
+	TST	R0
+	BNE	1$
+	RETURN				; Z=1: R2 = free neighbor sq!
+2$:	MOV	#1,R0			; Z=0: none free
+	RETURN
+
+CA_DROP_HERE:
+	CLR	U_REFINE(R1)
+	MOV	CA_U,R0
+	MOV	O_POSX(R0),O_POSX(R1)
+	MOV	O_POSY(R0),O_POSY(R1)
+	TST	R2			; M7: alive building? drop on free perimeter!
+	BEQ	10$
+	BIT	#1,O_FLAGS(R2)
+	BEQ	10$
+	MOV	R1,-(SP)
+	CLR	EH_H			; no occupied-cell fallback (allow 8-neighbor scan!)
+	MOV	R2,R0
+	CALL	FIND_PARK		; R0 = free perimeter sq (or -1)
+	MOV	(SP)+,R1
+	TST	R0
+	BPL	19$
+10$:	; Scan 8 neighbors around Carryall cell so spice/rubble drops never stack
+	MOV	CA_U,R0
+	MOVB	O_POSX+1(R0),R4
+	MOVB	O_POSY+1(R0),R5
+	CALL	CA_FIND_NB
+	BNE	1$
+	MOV	R2,R0
+19$:	CALL	RR_POS			; place on sq + unhide + ACT_GUARD/ACT_STOP
+	BR	2$
+1$:	; Last resort: flyers (Carryall/Thopter <= 1) can launch over pad; ground
+	; units MUST pass CA_SQ_FREE so they never unhide onto buildings/walls/units!
+	CMPB	O_TYPE(R1),#1
+	BLE	18$
+	MOV	R1,-(SP)		; save carried unit ptr
+	MOV	CA_U,R0
+	CALL	OBJ_CELL		; R1 = Carryall's current sq (preserves R0)
+	MOV	R1,R2
+	MOV	(SP),R1			; R1 = carried unit ptr
+	CALL	CA_SQ_FREE		; Z=1 free & passable, Z=0 blocked!
+	BEQ	17$
+	MOV	CA_U,R0
+	MOV	(SP)+,U_REFINE(R0)	; stay loaded hovering until drop cell clears!
+	MOV	#8.,U_DELAY(R0)		; throttle hover re-probe (~0.5 s)
+	RETURN
+17$:	MOV	(SP)+,R1		; restore carried unit ptr
+18$:	MOVB	#200,O_POSX(R1)		; snap last-resort drop to tile centre (+128)
+	MOVB	#200,O_POSY(R1)
+	CALL	RR_UNH			; unhide at snapped pos + ACT_GUARD/ACT_STOP
+2$:	MOV	R1,R0
+	CALL	UNFOG_UNIT
+	MOV	CA_U,R0
+
+CA_POST:
+	CALL	CA_TO_ID
+	BIT	#UF_SCEN,O_FLAGS(R0)
+	BEQ	CA_PRT
+	MOVB	#CA_LEAVE,U_AMOUNT(R0)
+	MOV	U_ORIGIN(R0),R2
+	JMP	CA_SET_SQ
+CA_TO_ID:
+	CMPB	U_AMOUNT(R0),#CA_PICK_REF ; aborted mid-pickup? revert or clear S_STATE 3
+	BNE	1$
+	MOV	U_TARGMOV(R0),R2
+	BEQ	1$
+	BIT	#1,O_FLAGS(R2)
+	BEQ	1$
+	CMP	S_STATE(R2),#3.
+	BNE	1$
+	MOVB	S_LINKED(R2),R1		; docked unit still alive & hidden on this pad?
+	BEQ	11$
+	MOV	R0,-(SP)
+	MOV	R1,R0
+	CALL	UNIT_AT1
+	MOV	O_FLAGS(R0),R1
+	MOV	U_REFINE(R0),R3
+	MOV	(SP)+,R0
+	BIC	#177766,R1		; both bit 0 (alive) & bit 3 (hidden) must be set
+	CMP	R1,#11
+	BNE	11$
+	CMP	R3,R2
+	BNE	11$
+	MOV	#2,S_STATE(R2)		; revert 3 -> 2 so building retries release cleanly!
+	BR	12$
+11$:	CLR	S_STATE(R2)
+	CLRB	S_LINKED(R2)
+12$:	CALL	HOV_INV
+1$:	CLRB	U_AMOUNT(R0)
+	CLR	U_TARGMOV(R0)
+	CLR	U_TARGATK(R0)
+	CLR	U_DELAY(R0)
+CA_PRT:	RETURN
+
+; ---- HOUSE_ENSURE: deliver Harvester via Carryall for new Refinery (R0) ----
+HOUSE_ENSURE:
+	MOV	R0,HE_REF
+	CLR	EH_H
+	CALL	FIND_PARK
+	TST	R0
+	BMI	HE_NO
+	MOV	R0,HE_SQ
+	MOV	HE_REF,R0
+	MOV	#HARV_TYPE,CA_DTY
+	CLR	CA_FRIG
+	BR	CARRY_DELIVER_UNIT
+HE_NO:	CLR	R0
+	RETURN
+
+; ---- CARRY_DELIVER_UNIT: R0 = Refinery/Starport, HE_SQ = park cell,
+; CA_DTY = unit type, CA_FRIG = 1 for CHOAM Frigate (always temporary
+; UF_SCEN, tracked in FRIG_BUSY).  Returns R0 = 1 launched, 0 if pool full.
+CARRY_DELIVER_UNIT:
+	MOV	R0,CA_REF
+	MOVB	O_HOUSE(R0),R1
+	MOV	R1,HE_HO
+	CALL	OBJ_ALLOC		; allocate delivered unit first
+	BNE	1$
+	RETURN				; pool full (R0 = 0)
+1$:	MOV	R0,CA_HV
+	MOV	HE_SQ,R1
+	MOV	CA_DTY,R2
+	MOV	HE_HO,R3
+	CALL	UNIT_INIT		; sets type, house, max HP, pos, U_SEEN (FOG_BIT for AI!)
+	MOVB	#ACT_STOP,U_ACTION(R0)
+	TST	CA_FRIG			; CHOAM Frigate never reuses owned Carryall
+	BNE	20$
+	MOVB	HE_HO,R1
+	CALL	CARRY_FIND_IDLE		; reuse owned idle Carryall (only if off-screen)?
+	TST	R0
+	BEQ	20$
+	CALL	U_ONSCR			; C=1 off-screen: don't teleport visible Carryall!
+	BCS	CDH_USE
+20$:	CALL	OBJ_ALLOC		; spawn temporary delivery Carryall/Frigate
+	TST	R0
+	BNE	2$
+	MOV	CA_HV,R0		; fallback: place unit directly on park cell
+	CALL	CA_UNH_GO
+	BR	CDH_RET1
+2$:	MOV	R0,CA_U
+	BIS	#UF_SCEN,O_FLAGS(R0)	; temporary: leaves map after drop-off
+	CLRB	O_TYPE(R0)		; CARRY_TYPE (0)
+	MOVB	HE_HO,O_HOUSE(R0)
+	MOV	#CARRY_HP,O_HP(R0)
+	MOVB	#ACT_STOP,U_ACTION(R0)
+	MOVB	#377,U_SEEN(R0)
+	; Nearest map edge to Refinery/Starport (R0=best_ex, R3=best_ey)
+	MOV	CA_REF,R0
+	CALL	OBJ_XY			; R1=rx, R2=ry
+	MOV	R1,R4			; west edge dist = rx
+	CLR	R0			; best_ex = 0
+	MOV	R2,R3			; best_ey = ry
+	MOV	MIS_MAP_M1,R5
+	SUB	R1,R5			; east edge dist = (W-1) - rx
+	CMP	R5,R4
+	BGE	3$
+	MOV	R5,R4
+	MOV	MIS_MAP_M1,R0
+3$:	CMP	R2,R4			; north edge dist = ry
+	BGE	4$
+	MOV	R2,R4
+	MOV	R1,R0
+	CLR	R3
+4$:	MOV	MIS_MAP_M1,R5
+	SUB	R2,R5			; south edge dist = (W-1) - ry
+	CMP	R5,R4
+	BGE	5$
+	MOV	R1,R0
+	MOV	MIS_MAP_M1,R3
+5$:	MOV	R3,R1
+	ASH	#6,R1
+	ADD	R0,R1
+	MOV	CA_U,R0
+	CALL	OBJ_SQ_POS		; U_ORIGIN (for CA_LEAVE), O_POSX, O_POSY
+	MOV	CA_HV,R2		; face toward park square
+	MOV	CA_U,R3
+	MOV	O_POSX(R2),R0
+	SUB	O_POSX(R3),R0
+	MOV	O_POSY(R2),R1
+	SUB	O_POSY(R3),R1
+	CALL	TILE_DIR
+	MOV	CA_U,R1
+	MOVB	R0,U_FACE(R1)
+	MOVB	R0,U_TFACE(R1)
+	MOV	R1,R0
+CDH_USE: TST	CA_FRIG
+	BEQ	6$
+	MOV	R0,FRIG_BUSY		; track active CHOAM Frigate
+6$:	MOV	CA_HV,R1
+	BIS	#10,O_FLAGS(R1)		; hidden while carried
+	BIC	#4,O_FLAGS(R1)
+	MOV	R1,U_REFINE(R0)		; loaded sprite!
+	MOV	CA_REF,U_TARGMOV(R0)
+	MOVB	#CA_DELIV_PARK,U_AMOUNT(R0)
+	MOV	HE_SQ,R2
+	CALL	CA_SET_SQ
+	BIS	#4,O_FLAGS(R0)
+CDH_RET1:
+	MOV	#1,R0
+	RETURN
+
+; ---- CHECK_HARV: S6 house_ensure_harvester (900-tick POWER_TICK) ----
+; R0 = bitmask of houses owning an active Refinery with 0 Harvesters in UNITS.
+; Delivers one free replacement Harvester via Carryall per affected house.
+CHECK_HARV:
+	MOV	R0,-(SP)		; (SP) = remaining house bitmask
+	MOV	#STRUCTS,R0
+	MOV	#MAX_STRUCT,R2
+CH_LP:	BIT	#1,O_FLAGS(R0)
+	BEQ	CH_NX
+	CMPB	O_TYPE(R0),#12.		; Refinery (type 12)?
+	BNE	CH_NX
+	MOVB	O_HOUSE(R0),R1
+	BITB	FOG_BIT(R1),(SP)	; house still needs replacement?
+	BEQ	CH_NX
+	MOV	R0,-(SP)
+	MOV	R2,-(SP)
+	CALL	HOUSE_ENSURE		; R0 = Refinery -> Carryall delivery
+	MOV	R0,R3			; 1 = launched, 0 = blocked/full
+	MOV	(SP)+,R2
+	MOV	(SP)+,R0
+	TST	R3
+	BEQ	CH_NX
+	MOVB	O_HOUSE(R0),R1
+	BICB	FOG_BIT(R1),(SP)	; delivered once for this house
+	TST	(SP)
+	BEQ	CH_DN
+CH_NX:	ADD	#S_STRIDE,R0
+	SOB	R2,CH_LP
+CH_DN:	TST	(SP)+
+	RETURN
+
+FRIG_BUSY:	.WORD	0
+; Carryall intra-tick scratch aliases TILE_SCRATCH+224..255 (16 words)
+CA_U     = TILE_SCRATCH+224.
+CA_HV    = TILE_SCRATCH+226.
+CA_REF   = TILE_SCRATCH+228.
+CA_EX    = TILE_SCRATCH+230.
+CA_EY    = TILE_SCRATCH+232.
+CA_DTY   = TILE_SCRATCH+234.		; intra-HOUSE_ENSURE / STARPORT_LAUNCH
+CA_FRIG  = TILE_SCRATCH+236.
+CA_OX1   = TILE_SCRATCH+238.
+CA_OY1   = TILE_SCRATCH+240.
+CA_OFACE = TILE_SCRATCH+242.
+CA_OLOAD = TILE_SCRATCH+244.
+CA_DX    = TILE_SCRATCH+246.
+CA_DY    = TILE_SCRATCH+248.
+CA_DIST  = TILE_SCRATCH+250.
+CA_SPD   = TILE_SCRATCH+252.

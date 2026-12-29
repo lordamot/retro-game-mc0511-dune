@@ -1,0 +1,2635 @@
+; =========================================================================
+; ppu.mac - the program copied into PPU RAM (PP_START..PP_END).
+;
+; Inherited from the OpenIT MC0511 port: startup/vector hooks, the video
+; line table, palette and screen-mode commands, the keyboard handler and
+; the 50 Hz timer ISR.  New for DiceWars:
+;   - COMMAND_5: blit lines of video plane 0 (blue) from the CPU-side
+;     shadow buffer FRAME_BUF (the CPU cannot reach plane 0 itself);
+;   - COMMAND_6: fill whole lines with one 3-bit colour in all planes
+;     (fast screen/strip clears);
+;   - the timer ISR runs the full Aberrant 3xAY music & SFX sequencer
+;     directly on the PPU out of local PPU RAM (static tables at
+;     PP_STAT_BASE, active song at PP_SONG_BASE) and commits all 3 chips
+;     (@#177360/62/64) every 50 Hz vsync.
+;
+; The block is position-independent: internal data is reached with
+; PC-relative addressing or explicit fix-ups; CPU RAM is reached through
+; the @#177010/177014 window with #label/2 immediates.
+; =========================================================================
+
+PP_START:	MFPS	-(SP)
+		MTPS	#340			; mask all IRQs during PPU setup
+		MOV	R0,-(SP)		; preserve firmware K2 registers
+		MOV	R1,-(SP)
+		MOV	R2,-(SP)
+		MOV	R3,-(SP)
+		MOV	R4,-(SP)
+		MOV	R5,-(SP)
+		MOV	@#177010,-(SP)
+		CALL	AY_DETECT		; probe @#177360 under trap-4 guard
+		MOV	@#330,K1_SAVE		; save the channel K1 receiver vector
+		MOV	@#332,K1_PSW_SAVE	; save K1 PSW (firmware default 0)
+		MOV	PC,R0
+		ADD	#K1_PP-.,R0		; address of the new channel K1 interrupt handler
+		MOV	R0,@#330		; set the channel K1 receiver vector
+		MOV	#340,@#332		; mask all IRQs atomically on K1 entry
+		MOVB	#7,@#177066		; enable interrupts of all receivers
+		MOV	@#100,V100_SAVE		; save the line clock timer vector
+		MOV	PC,R0
+		ADD	#PP_V100-.,R0		; address of the new line clock interrupt handler
+		MOV	R0,@#100		; set the line clock interrupt vector
+		MOV	@#300,KEYB_SAVE		; save the keyboard vector
+		MOV	PC,R0
+		ADD	#PP_KEYB-.,R0
+		MOV	R0,@#300		; new keyboard handler
+		MOV	PC,R1
+		ADD	#PP_COMMANDS-.,R1	; addresses of CPU command handler routines
+		MOV	R1,R0
+		SUB	#PP_COMMANDS,R1		; difference between PPU and CPU addresses
+1$:		ADD	R1,(R0)+		; fix up routine call addresses into PPU RAM addresses
+		TST	@R0			; list finished?
+		BNE	1$			; no
+
+		CALL	NEW_TABLE		; program the new video line table
+		CALL	COMMAND_4		; set colors from the array in CPU
+		MOV	#PP_TILES_ADDR/2,@#177010 ; cache PPU bank & sound pointers
+		MOV	@#177014,R0
+		MOV	R0,TQBANK
+		ADD	#<SND_STAT_DST*2>,R0
+		MOV	R0,PP_STAT_BASE
+		MOV	R0,R2
+		ADD	#SS_SH_RAM,R2		; 36 B PP_AY_SH right after 18 B PSH_* in bank
+		MOV	R2,PP_SH_BASE
+		MOV	#18.,R1			; zero all 36 B (--dirty-ram safe!)
+3$:		CLR	(R2)+
+		SOB	R1,3$
+		MOV	R2,PP_SFX_BASE		; 3x10 B PP_SFX_CH immediately follows PP_AY_SH!
+		CALL	PP_CLR_SFX		; zero 3 PSF_PTR words (--dirty-ram safe!)
+		ADD	#<<SND_SONG_DST-SND_STAT_DST>*2>,R0
+		MOV	R0,PP_SONG_BASE
+		ADD	#<<PF_SCR_DST-SND_SONG_DST>*2>,R0
+		MOV	R0,PPF_BASE		; 224 B COMMAND_14/15 scratch in bank
+		MOV	PC,R2
+		ADD	#PPF_ROM-.,R2		; copy 32 B PFB_DIR/S8X/S8Y once at boot
+		MOV	R0,R3
+		MOV	#16.,R1
+15$:		MOV	(R2)+,(R3)+
+		SOB	R1,15$
+		ADD	#<<TC_DST-PF_SCR_DST>*2>,R0
+		MOV	R0,PP_TC_BASE		; 16-entry low-RAM tile P0 cache (2 KB)
+		ADD	#2048.,R0
+		MOV	R0,PP_TC_TAG		; 16-word cache tag table (32 B)
+		MOV	#16.,R1
+2$:		MOV	#-1,(R0)+		; invalidate all 16 tags
+		SOB	R1,2$
+		MOV	R0,PP_VOI_BASE		; 60 B PP_VOICES at tail of PPU bank
+		MOV	#PMIX_OFF,R0
+		MOV	#3,R2
+		CALL	PP_ZERO_SH
+		MOV	#PP_BUSY/2,@#177010	; explicit latch (never rely on R0)
+		MOV	#1,@#177014		; raise the PPU program completion flag
+		MOV	#1,PP_VSYNC_FLAG	; allow exchange with CPU on vsync interrupts
+		MOV	(SP)+,@#177010		; restore firmware K2 state
+		MOV	(SP)+,R5
+		MOV	(SP)+,R4
+		MOV	(SP)+,R3
+		MOV	(SP)+,R2
+		MOV	(SP)+,R1
+		MOV	(SP)+,R0
+		MTPS	(SP)+
+		RETURN
+
+; AY_DETECT - probe the optional Aberrant 3xAY module at @#177360/62/64 under
+; a temporary PPU vector-4 bus-timeout handler.  Sets AY_PRESENT (and CPU
+; AY_FOUND) to the count of responding chips (0=absent, 1=single AY, 3=Aberrant)
+; and mutes each detected chip.
+AY_DETECT:	CLR	AY_PRESENT
+		MOV	@#4,-(SP)
+		MOV	@#6,-(SP)
+		MOV	PC,R0
+		ADD	#AY_PROBE_FAULT-.,R0
+		MOV	R0,@#4
+		MOV	#340,@#6
+		MOV	#177360,R1
+		MOV	#3,R2
+AY_PR_LP:	MOV	#7,R0			; single-word register probe (no adjacent
+		MOV	R0,@R1			; faulting write -> avoids real VM2
+		NOP				; prefetch double-BTO HALT vec 174!)
+		NOP
+		CALL	AY_MUTE1		; chip answered -> mute R7 & vol A/B/C
+		INC	AY_PRESENT
+		ADD	#2,R1
+		SOB	R2,AY_PR_LP
+AY_PROBE_DONE:	MOV	(SP)+,@#6
+		MOV	(SP)+,@#4
+		MOV	#AY_FOUND/2,@#177010
+		MOV	AY_PRESENT,@#177014
+		RETURN
+; AY_MUTE_ALL - hardware-mute all detected AY chips (mixer=PMIX_OFF, vol A/B/C=0).
+; Clobbers R0, R1, R2.
+AY_MUTE_ALL:	MOV	AY_PRESENT,R2
+		BEQ	2$
+		MOV	#177360,R1
+1$:		CALL	AY_MUTE1
+		ADD	#2,R1
+		SOB	R2,1$
+2$:		RETURN
+
+AY_MUTE1:	MOV	#7,@R1			; disable tone & noise in mixer R7
+		MOVB	#PMIX_OFF,@R1
+		MOV	#8.,R0			; mute vol regs 8..10 on chip @R1
+1$:		MOV	R0,@R1
+		CLRB	@R1
+		INC	R0
+		CMP	R0,#11.
+		BLT	1$
+		RETURN
+AY_PROBE_FAULT:	MOV	PC,R0
+		ADD	#AY_PROBE_DONE-.,R0
+		MOV	R0,(SP)			; replace faulting PC, keep PSW
+		RTI
+AY_PRESENT:	.WORD	0
+
+; Routine programming the new video line table.
+; 224 playfield lines addressing the wide scrolling canvas, then a
+; palette tag + a params tag (two lines) that start the 64-line fixed HUD,
+; then the remaining 62 bar lines - see docs/graphics.md.
+NEW_TABLE:	MOV	#26.,@#22670	; set 26 text lines on the user screen
+		CLR	@#22752		; disable scrolling
+		MOV	#2,@#7134	; disable firmware V100 cursor blink (protects @#2461 during .READW)
+		CLR	@#2400		; quickly paint the screen black
+		CLR	@#2402		; via the color control register
+		MOV	#MODE_320,@#2372 ; 320-mode main display control word
+		CALL	CLS_SCREEN_PP
+		MOV	#PF_BASE,R0	; canvas row 0, no scroll yet
+		MOV	#2410,R1	; video line table address
+		MOV	#2414,R3	; address of the next line table element
+		JSR	R5,SET_LINES	; program the 224 playfield lines
+		.WORD	VIEW_PH,PF_STRIDE
+
+		MOV	#BAR_BASE,R0	; the bar lives in its own strip
+		BIS	#6,-2(R1)	; current element is 4-word, color control register
+		MOV	R1,COLORS_DN1	; address of bar color control register word 1
+		CLR	(R1)+
+		MOV	R1,COLORS_DN2	; address of bar color control register word 2
+		CLR	(R1)+
+		MOV	R0,(R1)+	; video RAM line address
+		ADD	#BAR_STRIDE,R0
+		CMP	(R3)+,(R3)+	; +4, adjust element pointer (we filled a 4-word one)
+		MOV	R3,@R1		; address of the next line table element
+		BIS	#2,(R1)+	; next element is 4-word, display control register
+		CLR	(R1)+		; cursor info word, not needed
+		MOV	#MODE_320,(R1)+	; 320-mode status bar display control word
+		MOV	R0,(R1)+	; video RAM line address
+		ADD	#BAR_STRIDE,R0
+		ADD	#8.,R3		; adjust element pointer by 4 words
+		MOV	R3,(R1)+	; address of the next line table element
+		CMP	(R3)+,(R3)+
+		JSR	R5,SET_LINES	; build the remaining bar lines
+		.WORD	BAR_H-2,BAR_STRIDE
+		RETURN
+
+CLS_SCREEN_PP:				; clear the whole canvas + the status bar (cmd 0)
+		MOV	#PF_BASE,R3
+		MOV	#<VRAM_END-PF_BASE>,R5
+CLS_LEN_PP:	MOV	#177010,R0	; address register (R3 = VRAM start, R5 = len)
+		MOV	#177024,R1	; pixel octet register
+		MOV	#377,R2		; fill all with the pixel color
+		CLR	@#177016	; pixel color 0 = palette index 0 (black)
+		CLR	@#177026	; write to all planes (even before PP_START ends)
+		MOV	R3,@R0		; start address of video RAM
+1$:		MOV	#512.,R4	; 512-byte chunk (zero overhead in inner loop)
+		CMP	R5,R4
+		BHIS	2$
+		MOV	R5,R4
+2$:		SUB	R4,R5
+3$:		MOV	R2,@R1		; fill with the background color
+		INC	@R0		; advance to the next video RAM address
+		SOB	R4,3$		; loop over chunk
+		TST	PP_VSYNC_FLAG	; skip IRQ yield during COMMAND_1 teardown
+		BEQ	4$
+		CALL	PMM_YIELD	; yield IRQs between chunks (music / keyb)
+4$:		TST	R5
+		BNE	1$
+		RETURN
+
+; Video line table fill routine
+SET_LINES:	MOV	(R5)+,R2	; number of video lines
+1$:		MOV	R0,(R1)+	; video RAM address
+		MOV	R3,(R1)+	; address of the next video line table element
+		ADD	@R5,R0		; next video RAM address
+		CMP	(R3)+,(R3)+	; +4, next line table element address
+		SOB	R2,1$		; loop over the video line count
+		TST	(R5)+		; adjust the return "stack"
+		RTS	R5
+
+; Routine restoring the original video line table
+OLD_TABLE:	MOV	#24.,@#22670	; set 26 text lines on the user screen
+		MOV	#2,@#22752	; enable scrolling
+		ASL	@#7134		; restore firmware V100 cursor blink (2 -> 4)
+		MOV	#27,@#2372	; top line display control register
+		MOV	#2400,R1	; top line color control register
+		MOV	#21000,(R1)+
+		MOV	#63104,(R1)+
+		CMP	(R1)+,(R1)+	; R1 = 2410 (top line video line table)
+		MOV	#175700,R0	; start address of top line video RAM
+		MOV	#2414,R3	; address of the next video line table element
+		JSR	R5,SET_LINES	; program 10 video lines, 40 bytes long
+		.WORD	10.,40.
+
+		ADD	#2,-2(R1)	; next element - display control register
+		CLR	(R1)+		; user screen display control register
+		MOV	#7,(R1)+	; 640 mode in the line
+		MOV	#176520,(R1)+	; video RAM address of the top line's 11th video line
+		MOV	#2476,(R1)+	; next element - color control register
+		MOV	#135230,(R1)+	; user screen color control register
+		MOV	#177334,(R1)+	; second word of the color control register
+		MOV	#177460,(R1)+	; video RAM address of the separator video line
+		MOV	#2500,(R1)+	; next address - user screen video line table
+		MOV	#100000,R0	; start address of user screen video RAM
+		MOV	#2500,R1	; user screen video line table address
+		MOV	#2504,R3	; address of the next video line table element
+		JSR	R5,SET_LINES	; program 286 user screen video lines
+		.WORD	286.,80.
+
+		MOV	#2500,-(R1)	; fix up the video line table
+		MOV	#6742,@#4536	; patch the table with the bottom service line address
+		RETURN
+
+COMMAND_4:	MOV	#177010,R0		; set colors without clearing the screen
+		MOV	#177014,R1
+		MOV	#COLORWORD1/2,@R0
+		MOV	@R1,@#2400		; color control register, word 1
+		INC	@R0
+		MOV	@R1,@#2402		; color control register, word 2
+		INC	@R0
+		MOV	@R1,@(PC)+		; color control register, word 1, lower field
+COLORS_DN1:	.WORD	0
+		INC	@R0
+		MOV	@R1,@(PC)+		; color control register, word 2, lower field
+COLORS_DN2:	.WORD	0
+		RETURN
+
+; COMMAND_7 - copy words from CPU RAM into either the PPU overlay bank
+; (TILESET_DST < 100000: bank word offset -> PP_TILES_ADDR + dst*2) or
+; plane-0 RAM0 gap2 (TILESET_DST >= 100000: direct RAM0 byte address).
+; Reads from CPU RAM: TILESET_SRC (CPU word address / 2),
+; TILESET_WORDS (word count), TILESET_DST (word offset or RAM0 address).
+COMMAND_7:	MOV	#177010,R0
+		MOV	#TILESET_SRC/2,@R0
+		MOV	@#177014,R2	; source (CPU word address / 2)
+		INC	@R0
+		MOV	@#177014,R3	; word count
+		BEQ	79$
+		INC	@R0
+		MOV	@#177014,R1	; destination word offset or RAM0 addr
+		BMI	75$		; bit 15 set -> RAM0 direct write
+		ASL	R1
+		ADD	TQBANK,R1
+		MOV	R2,@R0		; latch CPU word addr once (PP_V100 saves @#177010!)
+		MOV	#177014,R4
+71$:		MOV	@R4,(R1)+	; one word from CPU RAM
+		INC	@R0
+		BIT	#77,R3		; yield IRQs every 64 words (~0.5 ms)
+		BNE	72$
+		CALL	PMM_YIELD
+72$:		SOB	R3,71$
+79$:		RETURN
+75$:		MOV	#177012,R5	; official hardware RAM0 byte port
+76$:		MOV	R2,@R0		; latch CPU word addr
+		MOV	@#177014,R4	; read word (low=even byte, high=odd byte)
+		MOV	R1,@R0		; latch RAM0 even byte addr
+		MOVB	R4,@R5		; write low byte -> RAM0[R1]
+		SWAB	R4
+		INC	@R0		; latch RAM0 odd byte addr
+		MOVB	R4,@R5		; write high byte -> RAM0[R1+1]
+		ADD	#2,R1
+		INC	R2
+		BIT	#77,R3		; yield IRQs every 64 words (~1 ms)
+		BNE	77$
+		CALL	PMM_YIELD
+77$:		SOB	R3,76$
+		RETURN
+
+; COMMAND_16 - in-place word swap of OVU_DAT_W words (768 w = 1536 B) between
+; CPU BATTLE_ARENA (SPR_POOL..READY_DESC) and PPU RAM0 at P0_OVU_BASE via
+; official hardware ports @#177010/@#177012/@#177014 (MS-0511 & Tang FPGA safe).
+; Swaps ov_menu.bin in/out mid-battle with 0 disk I/O and 0 audio pause (~4 ms).
+COMMAND_16:	MOV	#177010,R0
+		MOV	#P0_OVU_BASE,R1		; RAM0 byte address (0173040)
+		MOV	#BATTLE_ARENA/2,R2	; CPU word address
+		MOV	#OVU_DAT_W,R3		; 768 words (1,536 B)
+161$:		MOV	R2,@R0			; latch CPU word
+		MOV	@#177014,R4		; R4 = cpu_hi:cpu_lo
+		MOV	R1,@R0			; latch RAM0 even byte
+		CLR	R5
+		BISB	@#177012,R5		; R5 = 00:ram_lo (no sign-ext)
+		MOVB	R4,@#177012		; RAM0[R1] = cpu_lo
+		INC	@R0			; latch RAM0 odd byte (reloads R177012)
+		SWAB	R5			; R5 = ram_lo:00
+		BISB	@#177012,R5		; R5 = ram_lo:ram_hi
+		SWAB	R5			; R5 = ram_hi:ram_lo
+		SWAB	R4			; low byte = cpu_hi
+		MOVB	R4,@#177012		; RAM0[R1+1] = cpu_hi
+		MOV	R2,@R0			; latch CPU word
+		MOV	R5,@#177014		; CPU[R2] = ram_hi:ram_lo
+		ADD	#2,R1
+		INC	R2
+		BIT	#77,R3			; yield IRQs every 64 words (~0.3 ms)
+		BNE	162$
+		CALL	PMM_YIELD
+162$:		SOB	R3,161$
+		RETURN
+
+; COMMAND_12 - request a full scroll (CLR_Y >= 0: CLR_Y = canvas row,
+; CLR_CNT = byte col, applied in PP_V100 at VBlank) OR an immediate
+; per-band horizontal line-table adjust (CLR_Y = 100000|sy0, CLR_CNT =
+; line count, CLR_DXB = signed byte delta added to those line addresses).
+COMMAND_12:	MOV	#177010,R0
+		MOV	#CLR_Y/2,@R0
+		MOV	@#177014,R1
+		BMI	125$		; bit 15 -> immediate band XB adjust
+		MOV	R1,SCROLL_ROW
+		INC	@R0
+		MOV	@#177014,SCROLL_XB
+		MOV	#1,SCROLL_REQ
+		RETURN
+125$:		TST	SCROLL_REQ	; apply pending full scroll first so bands never split
+		BEQ	1251$
+		MOV	R0,-(SP)
+		MOV	R1,-(SP)
+		CALL	PP_APPLY_SCROLL
+		MOV	(SP)+,R1
+		MOV	(SP)+,R0
+1251$:		BIC	#100000,R1	; sy0 (0..255)
+		ASL	R1
+		ASL	R1		; sy0 * 4
+		ADD	#2410,R1	; line-table entry in PPU RAM
+		INC	@R0
+		MOV	@#177014,R2	; line count (1..32)
+		BEQ	129$
+		INC	@R0
+		MOV	@#177014,R3	; signed delta_xb (-4..+4)
+126$:		MOV	(R1),R4		; shift scanline start address in place
+		ADD	R3,R4		; with 9-row ring wrap (>= PF_BASE)
+		CMP	R4,#PF_BASE
+		BHIS	127$
+		ADD	#PF_SIZE,R4
+127$:		MOV	R4,(R1)+
+		TST	(R1)+		; skip next-entry link
+		SOB	R2,126$
+129$:		RETURN
+
+SCROLL_ROW:	.WORD	0
+SCROLL_XB:	.WORD	0
+SCROLL_REQ:	.WORD	0
+
+; COMMAND_13 - the plane-0 half of the frame.  The CPU draws planes
+; 1+2 of every dirty tile and sprite itself and leaves a queue of
+; (video address, bank offset) word pairs at TQUEUE in CPU RAM with
+; the count in TQ_N; this command walks that queue and paints plane 0
+; for the same cells out of the PPU bank, so the two processors render
+; the picture together.
+;
+; Bit 15 of the offset selects the kind; the size word is cols|rows<<8:
+;   clear - a TILE: cols*rows plane-0 bytes that REPLACE what was there
+;           (the tile is fully opaque).
+;   set   - a SPRITE: cols*rows mask bytes then cols*rows data bytes.
+;           One register-blended RMW per octet through mapped RAM0:
+;           p0 = (p0 & ~mask) | data, so untouched pixels survive.
+COMMAND_13:	MOV	#177010,R0
+		MOV	#TQ_N/2,@R0
+		MOV	@#177014,TQCNT	; entries to draw
+		BNE	1308$
+		RETURN
+1308$:		MOV	#TQUEUE/2,TQPTR	; CPU word address of the queue
+1309$:		MOV	@#177054,R0	; refresh MAPSAV across yields; single atomic write
+		MOV	R0,MAPSAV
+		CLRB	R0		; clear ROM0, cartridge bits 1..3 & upper RAM0 bits 6..7
+		BIS	#60,R0		; map RAM0 blocks 0-1 (100000..137777) only
+		MOV	R0,@#177054	; (keep timer bits 8..9; reads via 177010/12)
+131$:		MOV	#177010,R0
+		MOV	TQPTR,@R0
+		MOV	@#177014,R2	; video address
+		INC	@R0
+		MOV	@#177014,R1	; bank byte offset (or P0 slot*128)
+		INC	@R0
+		MOV	@#177014,R4	; size: cols | rows<<8
+		ADD	#3,TQPTR
+		TST	R4		; bit 15 of size -> Plane-0 band copy!
+		BPL	1300$
+		CALL	P0_BAND_CPY
+		BR	138$
+1300$:		TST	R1
+		BMI	135$		; bit 15 - a sprite (in PPU bank)
+		BNE	1315$		; non-fog tile -> 32-entry low-RAM cache
+		SWAB	R4		; slot 0 (Fog): R4 = rows (high byte)
+		BIC	#177400,R4
+130$:		CLR	(R2)+		; word clears (R2 always even for tiles!)
+		CLR	(R2)+
+		ADD	#PF_STRIDE-4.,R2
+		CMP	R2,#PF_BASE+PF_SIZE
+		BLO	1305$
+		SUB	#PF_SIZE,R2
+1305$:		SOB	R4,130$
+		BR	138$
+
+1315$:		MOV	R4,-(SP)	; preserve y_start | (rows<<8) across TC_LOAD
+		CALL	TC_LOAD		; R1 = cached low-RAM tile P0 (< 100000)
+		MOV	(SP)+,R4
+		MOV	R4,R3
+		BIC	#177400,R3	; y_start (0..31)
+		ASL	R3
+		ASL	R3		; * 4 bytes/row
+		ADD	R3,R1
+		SWAB	R4
+		BIC	#177400,R4	; R4 = rows (1..32)
+132$:		MOV	(R1)+,(R2)+
+		MOV	(R1)+,(R2)+
+		ADD	#PF_STRIDE-4.,R2	; tile bands are 32-row aligned (never wraps mid-tile)
+		SOB	R4,132$
+		BR	138$
+
+135$:		BIC	#100000,R1
+		ADD	TQBANK,R1	; bank pointer (sprite mask or 1x8 cell P0)
+		TST	R4		; R4 == 0 -> opaque 1x8 cell P0 (ov_tut)
+		BNE	1351$
+		MOV	#8.,R4
+1350$:		MOVB	(R1)+,(R2)	; RAM0 blocks 0-1 already mapped (write-only!)
+		ADD	#PF_STRIDE,R2
+		SOB	R4,1350$
+		BR	138$
+1351$:		MOV	R2,SPRA
+		MOV	R4,SPRFL	; bits 7=Vflip, 6=Hflip
+		MOV	R4,R0
+		BIC	#177700,R0	; cols (1..4)
+		MOV	R4,R5
+		SWAB	R5
+		BIC	#177400,R5	; rows
+		MOV	R5,R3
+		MUL	R0,R3		; cols*rows (low in R3)
+		ADD	R1,R3		; data follows the mask block
+		BIT	#300,SPRFL	; any H/V flip?
+		BNE	136$
+		CALL	SPRPASS		; fast unflipped path
+		BR	138$
+136$:		CALL	SPRPASS_FL	; H/V-flipped sprite P0 path
+
+138$:		DEC	TQCNT
+		BLE	139$
+		BIT	#3,TQCNT	; every 4 items (~2-4 ms): yield IRQs
+		BNE	131$
+		MOV	MAPSAV,@#177054
+		CALL	PMM_YIELD	; let PP_KEYB & PP_V100 run cleanly
+		BR	1309$
+139$:		MOV	MAPSAV,@#177054
+		RETURN
+
+; P0_BAND_CPY - copy 32 lines x 40 B of Plane 0 from RAM0[R1] -> RAM0[R2]
+; via official hardware port @#177010/@#177012, with 8-row ring wrap (4x unrolled).
+P0_BAND_CPY:	MOV	#177012,R5
+		MOV	#TILE_PX,R3
+1$:		MOV	R1,@R0
+		MOV	#10.,R4
+2$:		MOVB	@R5,(R2)+
+		INC	@R0
+		MOVB	@R5,(R2)+
+		INC	@R0
+		MOVB	@R5,(R2)+
+		INC	@R0
+		MOVB	@R5,(R2)+
+		INC	@R0
+		SOB	R4,2$
+		ADD	#PF_STRIDE,R1
+		CMP	R1,#PF_BASE+PF_SIZE
+		BLO	3$
+		SUB	#PF_SIZE,R1
+3$:		ADD	#PF_STRIDE-40.,R2
+		CMP	R2,#PF_BASE+PF_SIZE
+		BLO	4$
+		SUB	#PF_SIZE,R2
+4$:		SOB	R3,1$
+		RETURN
+
+; TC_LOAD - 16-entry direct-mapped tile-P0 cache in low PPU RAM (< 100000).
+; Input: R0 = #177010, R1 = p0_slot * 128 (0..16256).
+; Output: R1 = low-RAM pointer to 128-byte tile P0 (fetches via official
+; hardware RAM0 port 177010/177012 on miss).  Preserves R0, R2.
+TC_LOAD:	MOV	R1,R4
+		BIC	#174177,R4	; (slot & 15) * 128  (keep bits 10..7)
+		MOV	R4,R5
+		ASH	#-6,R5		; (slot & 15) * 2
+		ADD	PP_TC_BASE,R4	; low PPU RAM cache slot (< 100000)
+		ADD	PP_TC_TAG,R5	; &tag[slot]
+		CMP	@R5,R1
+		BEQ	1$		; cache HIT -> return R4 directly
+		MOV	R1,@R5		; cache MISS: fetch 128 B via 177010/177012
+		ADD	#P0_TILE_BASE,R1
+		MOV	R1,@R0		; latch RAM0 source ONCE for all 128 bytes
+		MOV	#177012,R5	; official hardware RAM0 byte port
+		MOV	R4,R1		; keep cache slot start in R1
+		MOV	#32.,R3		; 128 B into low PPU RAM (4x unrolled)
+2$:		MOVB	@R5,(R4)+
+		INC	@R0
+		MOVB	@R5,(R4)+
+		INC	@R0
+		MOVB	@R5,(R4)+
+		INC	@R0
+		MOVB	@R5,(R4)+
+		INC	@R0
+		SOB	R3,2$
+		RETURN
+1$:		MOV	R4,R1
+		RETURN
+
+; SPR_LR - blend R0 left-to-right Plane-0 columns (R1=mask, R3=data, R2=VRAM).
+; Advances R1, R2, R3 by R0; preserves R5; clobbers R0, R4.
+SPR_LR:		MOVB	(R1)+,R4	; mask byte (0 transparent, -1 opaque)
+		BEQ	21$
+		CMPB	R4,#-1		; 0xFF opaque fast path (no 177010/12 read!)
+		BEQ	24$
+		MOV	R2,@#177010	; partial edge: register RMW via hardware port
+		MOVB	@#177012,R4
+		BICB	-1(R1),R4
+		BISB	(R3)+,R4
+		MOVB	R4,(R2)+
+		SOB	R0,SPR_LR
+		RETURN
+21$:		INC	R3
+		INC	R2
+		SOB	R0,SPR_LR
+		RETURN
+24$:		MOVB	(R3)+,(R2)+	; opaque: direct RAM0 write!
+		SOB	R0,SPR_LR
+		RETURN
+
+; SPRPASS - R1 = mask ptr, R3 = data ptr, R0 = cols, R5 = rows,
+; SPRA = video address.  One register-blended RMW per octet through
+; mapped RAM0.
+SPRPASS:	MOV	SPRA,R2
+		MOV	#PF_STRIDE,R4
+		SUB	R0,R4		; row advance = PF_STRIDE - cols
+		MOV	R4,SPRD_A
+		MOV	R0,SPRC_W
+1$:		MOV	SPRC_W,R0	; column counter in register
+		CALL	SPR_LR
+		ADD	SPRD_A,R2
+		CMP	R2,#PF_BASE+PF_SIZE	; sprites can straddle the ring
+		BLO	3$
+		SUB	#PF_SIZE,R2
+3$:		SOB	R5,1$
+		RETURN
+
+; SPRPASS_FL - H/V-flipped sprite plane-0 blit (SPRFL bit 7=Vflip, 6=Hflip).
+; Cuts PPU sprite bank usage in half by sharing mirrored frames with CPU.
+SPRPASS_FL:	MOV	R0,SPRC_W
+		MOV	SPRA,R2
+		BIT	#200,SPRFL		; V-flip? start at bottom row
+		BEQ	50$
+		MOV	R3,-(SP)
+		MOV	R5,R3
+		DEC	R3
+		MUL	#PF_STRIDE,R3		; odd dest: low product in R3
+		ADD	R3,R2
+		MOV	(SP)+,R3
+		CMP	R2,#PF_BASE+PF_SIZE
+		BLO	50$
+		SUB	#PF_SIZE,R2
+50$:		MOV	R2,SPRA			; save row start
+		MOV	SPRC_W,R0
+		BIT	#100,SPRFL		; H-flip?
+		BNE	54$
+		CALL	SPR_LR			; V-flip only: left-to-right
+		BR	57$
+54$:		ADD	R0,R2			; H-flip: rightmost column
+		DEC	R2
+55$:		MOVB	(R1)+,R4
+		BEQ	56$
+		CMPB	R4,#-1			; opaque 0xFF: skip read-back & mask PP_REV!
+		BNE	551$
+		MOVB	(R3)+,R4
+		BEQ	553$			; rev(0) == 0
+		CMPB	R4,#-1
+		BEQ	553$			; rev(0xFF) == 0xFF
+		CALL	PP_REV
+553$:		MOVB	R4,@R2
+		BR	555$
+551$:		MOV	R2,@#177010		; latch PF_BASE addr -> fetches RAM0[R2]
+		CALL	PP_REV			; bit-reverse mask byte
+		MOVB	@#177012,SPR_T		; read true background Plane 0
+		BICB	R4,SPR_T
+		MOVB	(R3)+,R4
+		BEQ	554$
+		CALL	PP_REV			; bit-reverse data byte (subset of mask != 0xFF)
+		BISB	R4,SPR_T
+554$:		MOVB	SPR_T,@R2		; write blended Plane 0 back to RAM0
+555$:		DEC	R2
+		SOB	R0,55$
+		BR	57$
+56$:		INC	R3
+		DEC	R2
+		SOB	R0,55$
+57$:		MOV	SPRA,R2			; step row up (Vflip) or down
+		BIT	#200,SPRFL
+		BNE	58$
+		ADD	#PF_STRIDE,R2
+		CMP	R2,#PF_BASE+PF_SIZE
+		BLO	59$
+		SUB	#PF_SIZE,R2
+		BR	59$
+58$:		SUB	#PF_STRIDE,R2
+		CMP	R2,#PF_BASE
+		BHIS	59$
+		ADD	#PF_SIZE,R2
+59$:		DEC	R5
+		BNE	50$
+		RETURN
+
+; PP_REV - bit-reverse low byte of R4 -> R4 (0..255), preserving R0-R3,R5.
+; Uses 16-byte PC-relative nibble table (~2.8x faster H-flipped sprites!).
+PP_REV:		MOV	R0,-(SP)
+		MOV	R1,-(SP)
+		MOV	PC,R1
+		ADD	#PP_REV4-.,R1
+		MOV	R4,R0
+		BIC	#177760,R0		; low nibble (0..15)
+		ADD	R1,R0
+		MOVB	@R0,R0			; rev(lo) in 0..15 (never sign-extends)
+		ASH	#4,R0			; -> high nibble (upper byte stays 0)
+		BIC	#177417,R4		; bits 7..4 (bit 15 = 0)
+		ASH	#-4,R4			; high nibble (0..15)
+		ADD	R1,R4
+		BISB	@R4,R0			; | rev(hi)
+		MOV	R0,R4
+		MOV	(SP)+,R1
+		MOV	(SP)+,R0
+		RETURN
+PP_REV4:	.BYTE	0.,8.,4.,12.,2.,10.,6.,14.,1.,9.,5.,13.,3.,11.,7.,15.
+		.EVEN
+SPRFL:		.WORD	0
+SPRC_W:		.WORD	0
+SPRD_A:		.WORD	0
+SPR_T:		.WORD	0
+MAPSAV:		.WORD	0
+SPRA:		.WORD	0
+TQCNT:		.WORD	0
+TQBANK:		.WORD	0
+TQPTR:		.WORD	0
+PP_TC_BASE:	.WORD	0
+PP_TC_TAG:	.WORD	0
+
+; Routine freeing resources (handles command 1 from CPU): restore the
+; firmware vectors and screen so the RT-11 monitor works after .EXIT
+COMMAND_1:	CLR	PP_VSYNC_FLAG
+		CALL	AY_MUTE_ALL		; mute detected AY chips before RT-11 exit
+		MOV	#PF_BASE,R3
+		MOV	#23040.,R5	; clear 80*288 bytes (PP_VSYNC_FLAG=0 -> no yield!)
+		CALL	CLS_LEN_PP
+		MOV	#175700,R3	; clear firmware top service strip & separator (175700..177777)
+		MOV	#1088.,R5
+		CALL	CLS_LEN_PP
+		CALL	OLD_TABLE	; restore the video line table first
+		MOV	K1_SAVE,@#330	; restore firmware vectors as the very last step
+		MOV	K1_PSW_SAVE,@#332
+		MOV	V100_SAVE,@#100
+		MOV	KEYB_SAVE,@#300
+		RETURN
+
+; Channel K1 receiver interrupt service routine (@#332 = 340 masks IRQs on entry).
+; During .READW (RT_IOBUSY != 0), forward transparently to K1_SAVE so any
+; RT-11 HDD/CF/SD/cartridge driver using Channel K1 works uninterrupted.
+K1_PP:		MOV	@#177010,-(SP)	; save the address register
+		MOV	#RT_IOBUSY/2,@#177010
+		TST	@#177014
+		BEQ	K1_MINE
+		MOV	(SP)+,@#177010
+		MTPS	K1_PSW_SAVE	; enter @K1_SAVE with original saved vector PSW
+		JMP	@K1_SAVE
+K1_MINE:	MOV	R0,-(SP)
+		MOV	R1,-(SP)
+		MOV	R2,-(SP)
+		CALL	K1_EXEC
+		MOV	(SP)+,R2
+		MOV	(SP)+,R1
+		MOV	(SP)+,R0
+		MOV	(SP)+,@#177010	; restore the address register
+		RTI
+
+; K1_EXEC - run one pending Channel K1 command (PSW=340 on entry).
+; Shared by K1_PP and V100_GM's stranded-byte recovery fallback.
+; Preserves R3-R5 and @#177016; clobbers R0-R2 and @#177010.
+K1_EXEC:	INC	K1_ACTIVE	; block V100 K1 recovery during MTPS #0 yields
+		CLR	K1_STALL
+		MOV	@#177016,-(SP)	; save the pixel color register
+		MOV	R3,-(SP)
+		MOV	R4,-(SP)
+		MOV	R5,-(SP)
+
+		CLR	R1
+		BISB	@#177062,R1	; read cmd & hardware-clear P177066[4]
+		CMP	R1,#8.		; bounds-check valid K1 commands 0..8
+		BHI	1$
+		ASL	R1
+		MOV	PC,R2
+		ADD	#PP_COMMANDS-.,R2
+		ADD	R1,R2		; compute the routine address
+		CALL	@(R2)+		; call the routine
+
+1$:		MTPS	#340		; ensure IRQs masked during completion
+		MOV	(SP)+,R5	; restore registers
+		MOV	(SP)+,R4
+		MOV	(SP)+,R3
+		MOV	(SP)+,@#177016	; restore the pixel color register
+		DEC	K1_ACTIVE
+		MOV	#PP_BUSY/2,@#177010 ; address of the completion flag in CPU RAM
+		MOV	PC,@#177014	; signal CPU that the PPU program has finished
+		RETURN
+
+; Addresses of channel K1 command handler routines (from CPU): 0..8
+PP_COMMANDS:	.WORD	CLS_SCREEN_PP,COMMAND_1,COMMAND_4,COMMAND_7,COMMAND_12,COMMAND_13
+		.WORD	COMMAND_14,COMMAND_15,COMMAND_16
+		.WORD	0
+
+; Line clock interrupt service routine: publish the keyboard state and
+; the vsync flag into CPU RAM, commit AY registers (only if AY_PRESENT),
+; keep the floppy motor bookkeeping alive.  During .READW (RT_IOBUSY != 0),
+; chains directly to V100_SAVE so firmware FDD IRQs and any HDD/CF/SD
+; driver hooking PPU @#100 run cleanly.
+PP_V100:	MOV	R0,-(SP)
+		MOV	R1,-(SP)
+		MOV	R2,-(SP)
+		MOV	@#177010,-(SP)
+		MOV	#RT_IOBUSY/2,@#177010
+		MOV	@#177014,R0		; 0=normal, 1=.READW, 2=sync AY mute req
+		BEQ	V100_GM
+		CMP	R0,#2			; synchronous pre-load AY mute request?
+		BNE	V100_IO
+		CALL	PP_IO_MUTE		; mute AY1+2+3, clear SFX, ack RT_IOBUSY=1
+V100_IO:	CLR	PK_LATCH		; drop accidental keypresses during .READW
+		CLR	PK_CODE			; drop raw scancodes too so KEY_FLUSH never races
+		MOV	(SP)+,@#177010
+		MOV	(SP)+,R2
+		MOV	(SP)+,R1
+		MOV	(SP)+,R0
+		JMP	@V100_SAVE
+V100_GM:	TST	(PC)+
+PP_VSYNC_FLAG:	.WORD	0
+		BEQ	V100_MOT
+		; Sync rebindable key table from CPU KEY_BIND if KEY_BIND_V != 0
+		; BEFORE publishing PP_KEYS_EDGE / PP_KEYS_DATA so KEY_FLUSH never
+		; sees a 1-frame stale key bitmap across async CPU/PPU phases.
+		MOV	#KEY_BIND_V/2,@#177010
+		TST	@#177014
+		BEQ	54$
+		BIC	#77777,PK_KEYS		; keep KEY_STOP (bit 15); clear user bits
+		CLR	PK_LATCH
+		MOV	PC,R1
+		ADD	#PP_KMAP_U-.,R1		; slot 0 (STOP=4) stays fixed
+		MOV	#8.,R2
+62$:		INC	@#177010
+		MOV	@#177014,(R1)
+		CMP	(R1)+,PK_RAW		; still-held raw key now bound here?
+		BNE	63$
+		BIS	16.(R1),PK_KEYS		; PP_KBITS+2 sits exact +16 B past (R1)+!
+63$:		SOB	R2,62$
+		MOV	#PP_KEYS_EDGE/2,@#177010 ; publish fresh edge/data BEFORE acking!
+		CLR	@#177014
+		INC	@#177010
+		MOV	PK_KEYS,@#177014
+		MOV	#KEY_BIND_V/2,@#177010	; acknowledge sync AFTER PP_KEYS_DATA is fresh
+		CLR	@#177014
+		BR	56$
+54$:		MOV	#PP_KEYS_EDGE/2,@#177010
+		MOV	PK_LATCH,R0	; publish latched 0->1 edges FIRST (beats CPU VSYNC wake!)
+		BEQ	55$
+		TST	@#177014	; CPU consumed previous latch?
+		BNE	55$
+		BIC	R0,PK_LATCH
+		MOV	R0,@#177014
+55$:		INC	@#177010	; PP_KEYS_DATA
+		MOV	PK_KEYS,@#177014
+56$:		; Re-hook K1 after .READW and recover any dropped real-HW K1 VIRQ
+		MOV	PC,R0
+		ADD	#K1_PP-.,R0
+		MOV	R0,@#330
+		MOV	#340,@#332	; keep K1 atomically IRQ-masked
+		TST	K1_ACTIVE	; inside K1_PP yield? never touch 177066
+		BNE	1$
+		BITB	#20,@#177066	; K1 rx byte waiting in 177062?
+		BEQ	10$
+		INC	K1_STALL
+		CMP	K1_STALL,#2	; stranded >= 2 ticks (20..40 ms)?
+		BHIS	11$
+		MOVB	#5,@#177066	; toggle K1 RX IRQ enable 0 -> 1 to re-arm
+		BR	12$		; vp1_120 VIRQ 330 on RTI
+11$:		MTPS	#340		; hard fallback: drain stranded K1 cmd directly
+		CALL	K1_EXEC		; (reads 177062 -> hardware-clears P177066[4])
+		TST	PP_VSYNC_FLAG	; COMMAND_1 teardown? skip scroll/CPU/audio!
+		BEQ	V100_END
+		BR	12$
+10$:		CLR	K1_STALL
+12$:		MOVB	#7,@#177066	; keep K0/K1/K2 RX IRQs enabled at 50 Hz
+1$:		TST	SCROLL_REQ	; scroll pending?  we are at the frame
+		BEQ	5$		; boundary - retarget the 224 viewport
+		CALL	PP_APPLY_SCROLL
+5$:		MOV	#PP_KEYCODE/2,@#177010
+		MOV	PK_CODE,R0	; atomic read-then-clear for raw keycode
+		BEQ	6$
+		CLR	PK_CODE
+		MOV	R0,@#177014
+6$:		INC	@#177010	; PP_VSYNC_READY: publish LAST (release barrier)
+		MOV	PC,@#177014
+		TST	AY_PRESENT	; 0 = absent, 1..3 = detected AY chips
+		BEQ	V100_MOT
+		CALL	PP_SND_TICK	; step 3xAY music + SFX & commit hardware
+
+V100_MOT:	TST	K1_ACTIVE	; defer motor-stop if K1 yielded (R3..R5 live!)
+		BNE	2$
+		TST	@#7130		; floppy drive motor running?
+		BEQ	2$		; no
+		DEC	@#7130		; decrement the counter
+		BNE	2$		; not zero yet
+		MOV	@#7132,R0	; address of the drive motor stop routine
+		BEQ	2$		; guard against null vector on HDD/SD ROMs
+		CALL	@R0		; stop the motor
+2$:		MTPS	#340		; protect 177010 restore
+V100_END:	MOV	(SP)+,@#177010
+		MOV	(SP)+,R2
+		MOV	(SP)+,R1
+		MOV	(SP)+,R0
+		RTI
+
+; PP_APPLY_SCROLL - retarget all 224 playfield line-table entries from
+; SCROLL_ROW / SCROLL_XB and clear SCROLL_REQ.  Clobbers R0-R2.
+PP_APPLY_SCROLL:
+		CLR	SCROLL_REQ
+		MOV	SCROLL_ROW,R1
+		MUL	#PF_STRIDE,R1	; odd register: low product
+		ADD	#PF_BASE,R1
+		ADD	SCROLL_XB,R1
+		MOV	R1,R0		; address of the first visible line
+		MOV	#PF_BASE+PF_SIZE,R2
+		ADD	SCROLL_XB,R2	; where this column wraps round
+		MOV	#2410,R1	; entry 0 (see NEW_TABLE)
+1$:		MOV	R0,(R1)+	; line address word
+		TST	(R1)+		; skip the next-entry link
+		ADD	#PF_STRIDE,R0
+		CMP	R0,R2
+		BLO	2$
+		SUB	#PF_SIZE,R0	; ring wrap - vertical scroll is free
+2$:		CMP	R1,#2410+<4*VIEW_PH>
+		BLO	1$
+		RETURN
+
+PP_KEYB:	MOV	R0,-(SP)
+		MOV	R1,-(SP)
+		MOV	R2,-(SP)
+		MOV	R3,-(SP)
+		MOV	PK_KEYS,R1	; current key state
+		MOV	PC,R2
+		ADD	#PP_KMAP-.,R2
+		MOV	PC,R3
+		ADD	#PP_KBITS-.,R3
+		MOVB	@#177702,R0
+		BMI	PP_KEY_OFF	; bit 7=1 - key released (row = code & 017)
+
+PP_KEY_ON:	BIC	#177600,R0	; clean 7-bit make scancode (0..177)
+		MOV	R0,PK_CODE	; raw code for CPU (redefine keys)
+		MOV	R0,PK_RAW	; live held raw key (cleared on matching row break)
+1$:		TST	@R3
+		BEQ	SAVE_KEYCODES
+		CMP	(R2)+,R0
+		BNE	2$
+		BIT	@R3,R1		; already held (hw key repeat)?
+		BNE	2$
+		BIS	@R3,R1
+		BIS	@R3,PK_LATCH	; latch 0->1 press edge so quick taps never drop
+2$:		TST	(R3)+
+		BR	1$
+
+PP_KEY_OFF:	BIC	#177760,R0	; UKNC break code = 4-bit row (code & 017)
+		MOV	PK_RAW,-(SP)
+		BIC	#177760,(SP)
+		CMP	(SP)+,R0
+		BNE	3$
+		CLR	PK_RAW
+3$:		TST	@R3
+		BEQ	SAVE_KEYCODES
+		MOV	(R2)+,-(SP)
+		BIC	#177760,(SP)	; compare low 4-bit row
+		CMP	(SP)+,R0
+		BNE	4$
+		BIC	@R3,R1
+4$:		TST	(R3)+
+		BR	3$
+
+SAVE_KEYCODES:	MOV	R1,PK_KEYS
+		MOV	(SP)+,R3
+		MOV	(SP)+,R2
+		MOV	(SP)+,R1
+		MOV	(SP)+,R0
+		RTI
+
+PK_KEYS:	.WORD	0
+PK_LATCH:	.WORD	0
+PK_CODE:	.WORD	0
+PK_RAW:		.WORD	0
+
+; Dynamic keymap: slot 0 (STOP=4) is fixed; slots 1..8 sync from CPU KEY_BIND.
+PP_KMAP:	.WORD	4		; STOP (fixed)
+PP_KMAP_U:	.WORD	154,134,116,133	; UP, DOWN, LEFT, RIGHT
+		.WORD	113,107,105,153	; FIRE(A=SPACE), AP2(B=FIKS), JUMP(C=SHIFT), ENTER(PAUSE)
+PP_KBITS:	.WORD	100000		; KEY_STOP
+		.WORD	1,4,10,2	; KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT
+		.WORD	40,200,40*400,20 ; KEY_FIRE, KEY_AP2, KEY_JUMP, KEY_ENTER
+		.WORD	0		; terminator
+
+K1_SAVE:	.BLKW	1	; saved channel K1 receiver vector
+K1_PSW_SAVE:	.BLKW	1	; saved channel K1 receiver PSW
+K1_ACTIVE:	.WORD	0	; >0 while inside K1_EXEC (blocks V100 K1 poke)
+K1_STALL:	.WORD	0	; consecutive V100 ticks with stranded K1 byte
+V100_SAVE:	.BLKW	1	; saved line clock vector
+KEYB_SAVE:	.BLKW	1	; -- keyboard
+
+; =========================================================================
+; PPU-resident Aberrant 3xAY music + SFX sequencer (position-independent).
+; Runs at 50 Hz inside PP_V100 using local PPU RAM:
+;   PP_STAT_BASE = PP_TILES_ADDR + SND_STAT_DST*2  (AY_OCT1, PROFS, SFX)
+;   PP_SONG_BASE = PP_TILES_ADDR + SND_SONG_DST*2  (streamed active song)
+;   PP_SH_BASE   = runtime PPU address of PP_AY_SH (36 B) + tiny tables
+; =========================================================================
+
+PMIX_TONE  = 70				; R7: tones A+B+C on, noise off
+PMIX_AY2SN = 52				; R7: tones A+C on, noise on B only
+PMIX_OFF   = 77
+
+PSV_PTR    = 0				; 10-byte music voice record
+PSV_WAIT   = 2
+PSV_VOL    = 4
+PSV_PROF   = 6
+PSV_PER    = 8.
+PSV_STRIDE = 10.
+
+PSF_PTR    = 0				; 10-byte AY3 SFX channel record
+PSF_TICKS  = 2
+PSF_PER    = 4
+PSF_VOL    = 6
+PSF_FLG    = 8.
+PSF_STRIDE = 10.
+; Signed offsets from PP_SH_BASE (PP_STAT_BASE + SS_SH_RAM; PSH_* sits just below):
+PSH_SHP    = -18.			; 6 B: AY1/AY2 tone word offsets
+PSH_SHV    = -12.			; 6 B: AY1/AY2 vol byte offsets
+PSH_TB     = -6.			; 3 B: AY3 tone enable bits
+PSH_NB     = -3.			; 3 B: AY3 noise enable bits
+
+; PP_ZERO_SH - set mixer R0 & clear vols for R2 chips (2 or 3) in PP_AY_SH.
+PP_ZERO_SH:	MOV	PP_SH_BASE,R1
+1$:		MOVB	R0,7(R1)
+		CLR	8.(R1)
+		CLRB	10.(R1)
+		ADD	#12.,R1
+		SOB	R2,1$
+		RETURN
+
+; PP_IO_MUTE - synchronously silence all detected AY chips (AY1+AY2 music &
+; AY3 SFX) before floppy/disk .READW.  Kills active SFX channels, zeroes shadow
+; volumes & CPU PP_SFX_Q/SND_VOL1..3, syncs PP_MUS_ON when paused, marks
+; AY_IO_MUTED=1, and acknowledges with RT_IOBUSY=1.  Clobbers R0, R1, R2.
+PP_IO_MUTE:	CALL	AY_MUTE_ALL
+		CALL	PP_CLR_SFX
+		MOV	#PMIX_OFF,R0
+		MOV	#3,R2
+		CALL	PP_ZERO_SH
+		MOV	#-1,PP_MUS_MUT		; AY1+AY2 hardware already muted
+		MOV	#-1,PP_SFX_ACT		; AY3 hardware already muted
+		MOV	#177010,R0
+		MOV	#PP_MUS_CMD/2,@R0
+		CMP	@#177014,#2
+		BNE	2$
+		CLR	PP_MUS_ON
+2$:		MOV	#3,R2			; clear CPU PP_SFX_Q[0..2]
+3$:		INC	@R0
+		CLR	@#177014
+		SOB	R2,3$
+		MOV	#SND_VOL1/2,@R0		; publish SND_VOL1..3 = 0
+		MOV	#3,R2
+4$:		CLR	@#177014
+		INC	@R0
+		SOB	R2,4$
+		MOV	#AY_IO_MUTED/2,@R0	; release barrier: mark muted BEFORE ack
+		MOV	#1,@#177014
+		DEC	@R0			; RT_IOBUSY sits 1 word before AY_IO_MUTED
+		MOV	#1,@#177014		; ack RT_IOBUSY: 2 -> 1
+		RETURN
+
+PP_SND_TICK:	MOV	R3,-(SP)
+		MOV	R4,-(SP)
+		MOV	R5,-(SP)
+		INC	PP_TICK
+		; Read CPU mailbox: FE_OPT_SND, FE_OPT_MUS (kept in R5), PP_MUS_CMD
+		MOV	#177010,R0
+		MOV	#FE_OPT_SND/2,@R0
+		MOV	@#177014,PP_OPT_SND
+		INC	@R0
+		MOV	@#177014,R5		; FE_OPT_MUS (preserved across PP_MUS_INIT & PST_SQ)
+		INC	@R0
+		MOV	@#177014,R1		; PP_MUS_CMD (0=run,1=start,2=pause,3=resume)
+		BEQ	PST_SFX_RD
+		CMP	R1,#2
+		BNE	PST_C13
+		CLR	PP_MUS_ON		; cmd 2: pause & mute for disk I/O
+		BR	PST_SFX_RD
+PST_C13:	DEC	R1			; 1->0 (init), 3->2 (resume)
+		BNE	PST_C3
+		CALL	PP_MUS_INIT		; preserves R0=#177010 & @#177010=PP_MUS_CMD/2
+		BR	PST_CAK
+PST_C3:		MOV	R1,PP_MUS_ON		; cmd 3: resume at paused bar/step (R1=2!=0)
+PST_CAK:	CLR	@#177014		; ack cmd 1/3 -> 0 AFTER init/resume completes!
+
+		; Drain 3-slot CPU SFX queue PP_SFX_Q[0..2] (R0=#177010 at PP_MUS_CMD/2)
+PST_SFX_RD:	MOV	PP_SFX_BASE,R4
+		MOV	#3,R3
+PST_SQ:		INC	@R0
+		MOV	@#177014,R1		; 0 or sfx_id + 1
+		BEQ	PST_SN
+		CLR	@#177014		; consume trigger
+		TST	PP_OPT_SND
+		BEQ	PST_SN			; drop if sounds muted
+		DEC	R1
+		ASL	R1
+		ADD	PP_STAT_BASE,R1
+		MOV	SS_SFXOF(R1),R2
+		ADD	PP_STAT_BASE,R2		; SS_SFXDT baked into SFX_OFF by sound_gen.py
+		MOV	R2,PSF_PTR(R4)
+		CLR	PSF_TICKS(R4)
+PST_SN:		ADD	#PSF_STRIDE,R4
+		SOB	R3,PST_SQ
+
+		; ---- Music step (AY1 + AY2) ----
+		TST	PP_MUS_ON
+		BEQ	PST_MUTE
+		TST	R5			; FE_OPT_MUS
+		BNE	PST_MUS
+PST_MUTE:	TST	PP_MUS_MUT		; 0=needs mute, +1=muting, -1=already muted
+		BMI	PST_SFX_J		; already muted -> skip shadow clear & AY1+2!
+		INC	PP_MUS_MUT		; 0 -> +1 (commit mute once in PST_COM)
+		MOV	#PMIX_OFF,R0
+		MOV	#2,R2
+		CALL	PP_ZERO_SH
+PST_SFX_J:	JMP	PST_SFX
+
+PST_MUS:	TST	PP_MUS_MUT		; transitioning muted -> active?
+		BEQ	1$
+		CLR	PP_MUS_MUT
+		MOV	#AY_IO_MUTED/2,@#177010
+		CLR	@#177014		; mark AY hardware unmuted
+1$:		ADD	PP_TEMPO,PP_SND_ACC
+		CMP	PP_SND_ACC,#768.
+		BLT	PST_ENV
+		SUB	#768.,PP_SND_ACC
+		; Shift echo delay lines (v0 -> 2-step v1; v4 -> 3-step v5)
+		MOV	PP_EC_V0+2,PP_EC_V1O
+		MOV	PP_EC_V0,PP_EC_V0+2
+		CLR	PP_EC_V0
+		MOV	PP_EC_V4+4,PP_EC_V5O
+		MOV	PP_EC_V4+2,PP_EC_V4+4
+		MOV	PP_EC_V4,PP_EC_V4+2
+		CLR	PP_EC_V4
+		; Step all 6 voices
+		MOV	PP_VOI_BASE,R4
+		CLR	R5
+PST_VL:		CALL	PP_VOICE_STEP
+		ADD	#PSV_STRIDE,R4
+		INC	R5
+		CMP	R5,#6.
+		BLT	PST_VL
+		INC	PP_SND_STEP
+		CMP	PP_SND_STEP,#32.
+		BLT	PST_ENV
+		CLR	PP_SND_STEP
+		INC	PP_SND_BAR
+		CMP	PP_SND_BAR,PP_NBARS
+		BLT	PST_ENV
+		CLR	PP_SND_BAR
+
+PST_ENV:	MOV	PP_SH_BASE,R3
+		MOVB	#PMIX_TONE,7(R3)
+		MOVB	#PMIX_TONE,19.(R3)
+		MOV	PP_VOI_BASE,R4
+		CLR	R5
+PST_EL:		MOV	PSV_VOL(R4),R0
+		MOV	PP_SH_BASE,R3		; write current tick's volume FIRST!
+		ADD	R5,R3
+		MOVB	PSH_SHV(R3),R3
+		ADD	PP_SH_BASE,R3
+		MOVB	R0,@R3
+		TST	R0
+		BEQ	PST_EN			; silent voice -> skip drum/decay
+		MOV	PSV_PROF(R4),R2
+		ADD	PP_STAT_BASE,R2
+		MOVB	SS_PROFS+3(R2),R1
+		BEQ	PST_DC
+		CMP	R1,#1
+		BNE	PST_KP
+		MOV	PP_SH_BASE,R3
+		MOVB	#5.,18.(R3)		; AY2 R6 crisp tight snare noise period
+		MOVB	#PMIX_AY2SN,19.(R3)
+		BR	PST_DC
+PST_KP:		CALL	PP_SHP_PTR		; output current kick period first!
+		MOV	PSV_PER(R4),R1
+		MOV	R1,@R3
+		ADD	#10.,R1			; step kick pitch drop for NEXT tick
+		CMP	R1,#4095.
+		BLE	1$
+		MOV	#4095.,R1
+1$:		MOV	R1,PSV_PER(R4)
+PST_DC:		MOVB	SS_PROFS+2(R2),R1	; decay volume for NEXT tick
+		BIT	R1,PP_TICK
+		BNE	PST_EN
+		MOVB	SS_PROFS+1(R2),R1
+		CMP	R0,R1
+		BLE	PST_EN
+		DEC	R0
+		MOV	R0,PSV_VOL(R4)
+PST_EN:		ADD	#PSV_STRIDE,R4
+		INC	R5
+		CMP	R5,#6.
+		BLT	PST_EL
+
+		; ---- 3-channel SFX step (AY3 = PP_AY_SH+24..34) ----
+PST_SFX:	CMP	AY_PRESENT,#3		; skip AY3 SFX on 1XAY (AY3 absent)
+		BLT	PST_COM_J
+		MOV	PP_SH_BASE,R0
+		TST	PP_OPT_SND
+		BNE	PSF_GO
+		TST	PP_SFX_ACT		; already muted -> skip shadow clear & AY3!
+		BMI	PST_COM_J
+		INC	PP_SFX_ACT		; 0 -> +1 (commit AY3 mute once in PST_COM)
+		CLR	32.(R0)
+		CLRB	34.(R0)
+		MOVB	#PMIX_OFF,31.(R0)
+		CALL	PP_CLR_SFX		; clear in-flight SFX so unmuting stays clean
+PST_COM_J:	BR	PST_COM
+PSF_GO:		MOV	#PMIX_OFF,R5
+		MOV	PP_SFX_BASE,R4
+		CLR	R3
+PSF_LP:		MOV	PSF_PTR(R4),R0
+		BEQ	PSF_IDL
+		TST	PSF_TICKS(R4)
+		BGT	PSF_RUN
+		MOV	(R0)+,R1		; period (0xFFFF = end)
+		CMP	R1,#-1
+		BNE	PSF_LD
+		CLR	PSF_PTR(R4)
+		BR	PSF_IDL
+PSF_LD:		MOV	R1,PSF_PER(R4)
+		CLR	R1
+		BISB	(R0)+,R1
+		MOV	R1,R2
+		BIC	#177760,R2
+		MOV	R2,PSF_VOL(R4)
+		BIC	#17,R1
+		MOV	R1,PSF_FLG(R4)
+		CLR	R1
+		BISB	(R0)+,R1
+		MOV	R1,PSF_TICKS(R4)
+		MOV	R0,PSF_PTR(R4)
+PSF_RUN:	DEC	PSF_TICKS(R4)
+		MOV	PSF_FLG(R4),R1
+		MOV	PP_SH_BASE,R0
+		MOV	R0,R2
+		ADD	R3,R2			; R2 = PP_SH_BASE + ch
+		MOVB	PSF_VOL(R4),32.(R2)
+		BIT	#20,R1			; 0x10 noise-only
+		BNE	PSF_NOI
+		BICB	PSH_TB(R2),R5
+		BIT	#40,R1			; 0x20 tone+noise
+		BEQ	10$
+		BICB	PSH_NB(R2),R5
+		MOVB	#20.,30.(R0)
+10$:		ADD	R3,R2			; R2 = PP_SH_BASE + 2*ch
+		MOV	PSF_PER(R4),24.(R2)
+		BR	PSF_VW
+PSF_NOI:	BICB	PSH_NB(R2),R5
+		MOVB	PSF_PER(R4),30.(R0)
+PSF_VW:		BIT	#100,R1			; 0x40 pitch drop
+		BEQ	PSF_DC
+		MOV	PSF_PER(R4),R2
+		ADD	#24.,R2
+		CMP	R2,#4095.
+		BLE	1$
+		MOV	#4095.,R2
+1$:		MOV	R2,PSF_PER(R4)
+PSF_DC:		BIT	#200,R1			; 0x80 vol decay
+		BEQ	PSF_NX
+		BIT	#1,PP_TICK
+		BNE	PSF_NX
+		TST	PSF_VOL(R4)
+		BLE	PSF_NX
+		DEC	PSF_VOL(R4)
+		BR	PSF_NX
+PSF_IDL:	MOV	PP_SH_BASE,R2
+		ADD	R3,R2
+		CLRB	32.(R2)
+PSF_NX:		ADD	#PSF_STRIDE,R4
+		INC	R3
+		CMP	R3,#3.
+		BLT	PSF_LP
+		MOV	PP_SH_BASE,R2
+		MOVB	R5,31.(R2)
+		CMP	R5,#PMIX_OFF		; any AY3 SFX channel active?
+		BEQ	2$
+		CLR	PP_SFX_ACT		; active -> commit AY3
+		BR	PST_COM
+2$:		TST	PP_SFX_ACT
+		BNE	PST_COM			; already muting (+1) or muted (-1)
+		INC	PP_SFX_ACT		; active -> +1 (commit AY3 silence once)
+
+		; ---- Commit local PP_AY_SH -> AY1/AY2/AY3 hardware ----
+PST_COM:	MOV	PP_SH_BASE,R4
+		MOV	#177360,R0
+		MOV	AY_PRESENT,R3
+		TST	PP_SFX_ACT		; 0=active, +1=mute once, -1=skip AY3
+		BEQ	5$
+		BPL	4$
+		CMP	R3,#3
+		BNE	5$
+		DEC	R3			; skip 11 slow AY3 bus writes when silent!
+		BR	5$
+4$:		NEG	PP_SFX_ACT		; +1 -> -1 (commit AY3 silence once)
+5$:		TST	PP_MUS_MUT		; 0=active, +1=mute once, -1=skip AY1+AY2
+		BEQ	PST_CL
+		BMI	10$			; AY1+AY2 already muted -> skip 22 reg writes!
+		NEG	PP_MUS_MUT		; +1 -> -1 (commit mute once, skip thereafter)
+		BR	PST_CL
+10$:		SUB	#2,R3			; skip AY1+AY2; commit AY3 only if active
+		BLE	PST_DIAG
+		ADD	#24.,R4
+		ADD	#4,R0
+PST_CL:		CLR	R1
+1$:		MOV	R1,@R0
+		MOVB	(R4)+,@R0
+		INC	R1
+		CMP	R1,#11.
+		BLT	1$
+		INC	R4			; skip 12th pad byte
+		ADD	#2,R0
+		SOB	R3,PST_CL
+
+		; ---- Publish diagnostics to CPU RAM (SND_BAR..SND_VOL3) ----
+PST_DIAG:	MOV	#177010,R0
+		MOV	#SND_BAR/2,@R0
+		MOV	PP_SND_BAR,@#177014
+		INC	@R0
+		MOV	PP_SND_STEP,@#177014
+		INC	@R0
+		MOV	PP_TEMPO,@#177014
+		MOV	PP_SH_BASE,R4
+		ADD	#8.,R4			; AY1 vol A/B/C
+		CLR	R3			; chip index 0, 1, 2
+PST_DV:		CLR	R1
+		CMP	R3,AY_PRESENT		; absent chip (e.g. 1XAY) -> publish 0
+		BGE	3$
+		MOV	#3,R5
+2$:		MOVB	(R4)+,R2		; AY volumes 0..15 (< 128)
+		ADD	R2,R1
+		SOB	R5,2$
+		ADD	#9.,R4
+3$:		INC	@R0
+		MOV	R1,@#177014		; SND_VOL1, SND_VOL2, SND_VOL3
+		INC	R3
+		CMP	R3,#3
+		BLT	PST_DV
+
+PST_DONE:	MOV	(SP)+,R5
+		MOV	(SP)+,R4
+		MOV	(SP)+,R3
+		RETURN
+
+; PP_MUS_INIT - parse active song header from PP_SONG_BASE & reset voices.
+; Preserves R0 (#177010 for PST_SFX_RD).
+PP_MUS_INIT:	CLR	PP_SND_ACC
+		CLR	PP_SND_BAR
+		CLR	PP_SND_STEP
+		MOV	PP_SONG_BASE,R1
+		MOV	(R1)+,PP_TEMPO
+		MOV	(R1)+,PP_NBARS
+		MOV	PC,R3
+		ADD	#PP_ORD_A-.,R3
+		MOV	#3,R2
+0$:		MOV	(R1)+,(R3)
+		ADD	PP_SONG_BASE,(R3)+
+		SOB	R2,0$
+		MOV	PC,R1
+		ADD	#PP_EC_V0-.,R1
+		MOV	#7.,R2			; 14 B echo delay lines
+1$:		CLR	(R1)+
+		SOB	R2,1$
+		MOV	PP_VOI_BASE,R1
+		MOV	#30.,R2			; 60 B 6-voice state in PPU bank tail
+2$:		CLR	(R1)+
+		SOB	R2,2$
+		MOV	#1,PP_MUS_ON
+		RETURN
+
+; PP_ORD_GET - voice R5 at PP_SND_BAR -> R2 = order byte (0..255).
+PP_ORD_GET:	MOV	R5,R1
+		MUL	PP_NBARS,R1		; odd dest: low = v * nbars
+		ADD	PP_SND_BAR,R1
+		ADD	PP_ORD_A,R1
+		CLR	R2
+		BISB	@R1,R2
+		RETURN
+
+; PP_SHP_PTR - voice R5 -> R3 = &PP_AY_SH[PSH_SHP[R5]].
+PP_SHP_PTR:	MOV	PP_SH_BASE,R3
+		ADD	R5,R3
+		MOVB	PSH_SHP(R3),R3
+		ADD	PP_SH_BASE,R3
+		RETURN
+
+; PP_VOICE_STEP - advance voice R4 (index R5 = 0..5) by 1 music step.
+PP_VOICE_STEP:	TST	PP_SND_STEP
+		BNE	PVS_NE
+		CALL	PP_ORD_GET
+		CMP	R2,#254.		; auto-echo bar?
+		BNE	PVS_NE
+		MOV	#-1,PSV_PTR(R4)
+		MOV	#32.,PSV_WAIT(R4)
+PVS_NE:		CMP	PSV_PTR(R4),#-1
+		BNE	PVS_PM
+		DEC	PSV_WAIT(R4)
+		BNE	1$
+		CLR	PSV_PTR(R4)
+1$:		CMP	R5,#1
+		BNE	2$
+		MOV	PP_EC_V1O,R2
+		BEQ	PVS_ER
+		MOV	#4.,PSV_PROF(R4)
+		BR	PVS_EP
+2$:		MOV	PP_EC_V5O,R2
+		BNE	PVS_E5
+PVS_ER:		RETURN
+PVS_E5:		MOV	#60.,PSV_PROF(R4)
+PVS_EP:		MOV	R2,PSV_PER(R4)
+		CALL	PP_SHP_PTR
+		MOV	R2,@R3
+		MOV	PSV_PROF(R4),R2
+		ADD	PP_STAT_BASE,R2
+		CLR	R3
+		BISB	SS_PROFS(R2),R3
+		MOV	R3,PSV_VOL(R4)
+		RETURN
+
+PVS_PM:		TST	PSV_WAIT(R4)
+		BLE	PVS_RD
+		DEC	PSV_WAIT(R4)
+		BNE	PVS_RT
+PVS_RD:		MOV	PSV_PTR(R4),R0
+		BNE	PVS_OP
+PVS_PAT:	CALL	PP_ORD_GET
+		ASL	R2
+		ADD	PP_POFF_A,R2
+		MOV	@R2,R0
+		ADD	PP_PATS_A,R0
+PVS_OP:		CLR	R1
+		BISB	(R0)+,R1
+		CMP	R1,#377			; 255 = end of 32-step pattern
+		BEQ	PVS_PAT
+		CMP	R1,#209.		; 209..224 = set profile
+		BLT	PVS_CKO
+		SUB	#209.,R1
+		ASL	R1
+		ASL	R1
+		MOV	R1,PSV_PROF(R4)
+		BR	PVS_OP
+PVS_CKO:	CMP	R1,#208.		; 208 = note off + wait 1
+		BNE	PVS_CK1
+		CLR	PSV_VOL(R4)
+		CLR	R1
+		BR	PVS_WT
+PVS_CK1:	CMP	R1,#136.		; 136..207 = note + wait 1
+		BLT	PVS_CK2
+		SUB	#136.,R1
+		MOV	#1,PSV_WAIT(R4)
+		BR	PVS_NT
+PVS_CK2:	CMP	R1,#64.			; 64..135 = note + wait 2
+		BLT	PVS_WT
+		SUB	#64.,R1
+		MOV	#2,PSV_WAIT(R4)
+PVS_NT:		MOV	R0,PSV_PTR(R4)
+		CLR	R0			; R0:R1 = 32-bit dividend
+		DIV	#12.,R0			; R0 = oct, R1 = semi
+		ASL	R1
+		ADD	PP_STAT_BASE,R1
+		MOV	SS_OCT1(R1),R2
+		NEG	R0
+		ASH	R0,R2
+		TST	R5
+		BNE	1$
+		MOV	R2,PP_EC_V0
+		BR	PVS_EP
+1$:		CMP	R5,#4.
+		BNE	PVS_EP
+		MOV	R2,PP_EC_V4
+		BR	PVS_EP
+PVS_WT:		INC	R1
+		MOV	R1,PSV_WAIT(R4)
+		MOV	R0,PSV_PTR(R4)
+PVS_RT:		RETURN
+
+PP_CLR_SFX:	MOV	PP_SFX_BASE,R1
+		CLR	(R1)
+		CLR	PSF_STRIDE(R1)
+		CLR	<2*PSF_STRIDE>(R1)
+		RETURN
+
+		.EVEN
+PP_STAT_BASE:	.WORD	0
+PP_SFX_BASE:	.WORD	0
+PP_VOI_BASE:	.WORD	0
+PP_SONG_BASE:	.WORD	0
+PP_SH_BASE:	.WORD	0
+PP_TICK:	.WORD	0
+PP_OPT_SND:	.WORD	1
+PP_MUS_ON:	.WORD	0
+PP_MUS_MUT:	.WORD	0		; 0=active, +1=mute once, -1=AY1+2 muted
+PP_SFX_ACT:	.WORD	-1		; 0=active, +1=mute once, -1=AY3 muted
+PP_TEMPO:	.WORD	204.
+PP_NBARS:	.WORD	32.
+PP_ORD_A:	.WORD	0
+PP_POFF_A:	.WORD	0
+PP_PATS_A:	.WORD	0
+PP_SND_ACC:	.WORD	0
+PP_SND_BAR:	.WORD	0
+PP_SND_STEP:	.WORD	0
+; Keep PP_EC_V0..PP_EC_V5O contiguous (7 words cleared by PP_MUS_INIT):
+PP_EC_V0:	.WORD	0,0
+PP_EC_V1O:	.WORD	0
+PP_EC_V4:	.WORD	0,0,0
+PP_EC_V5O:	.WORD	0
+; (PP_AY_SH 36 B + PSH_* 18 B live in PPU bank at PP_STAT_BASE + 270..323)
+
+; =========================================================================
+; COMMAND_14 (K1 cmd 6) - Phase 1 PPU-offloaded S3 obstacle pathfinder.
+; Position-independent: all PPU-local tables/buffers indexed from PPF_BASE;
+; all CPU RAM reads/writes go through @#177010/177014 via PP_RD_W / PP_RD_B.
+; =========================================================================
+
+PFB_DIR   = 0				; 16 B: octant lookup (DIR_TAB >> 5)
+PFB_S8X   = 16.				;  8 B: signed step8x
+PFB_S8Y   = 24.				;  8 B: signed step8y
+PFB_ROUTE = 32.				; 16 B: planned route octants
+PFB_FE    = 48.				; 16 B: follow_edge scratch (CW in place)
+PFB_CCW   = 64.				; 16 B: CCW candidate
+PFB_ML    = 80.				; 16 B: preloaded MOV_LAND[0..15][PPF_MT]
+PFB_OCC   = 96.				; 128 B: up to 64 blocked squares (words)
+
+; PP_RD_W - CPU even byte address R0 -> word in R0.  Preserves R1-R5.
+PP_RD_W:	CLC
+		ROR	R0
+		MOV	R0,@#177010
+		MOV	@#177014,R0
+		RETURN
+
+; PP_RD_B - CPU byte address R0 -> unsigned byte (0..255) in R0.  Preserves R1-R5.
+PP_RD_B:	CLC
+		ROR	R0
+		MOV	R0,@#177010
+		MOV	@#177014,R0
+		BCC	1$
+		SWAB	R0
+1$:		BIC	#177400,R0
+		RETURN
+
+COMMAND_14:	MOV	#PF_ARG,R0		; PPF_BASE pre-set to bank PF_SCR_DST in PP_START
+		CALL	PP_RD_W
+		MOV	R0,PPF_REC
+		MOV	#MIS_MAP_W,R0
+		CALL	PP_RD_W
+		MOV	R0,PPF_MAPW
+		; Mover movementType -> PPF_MT, crush flag -> PPF_CRUSH, side -> PPF_SIDE
+		MOV	PPF_REC,R4
+		JSR	R2,PPF_RB
+		.WORD	O_TYPE
+		ASH	#3,R0
+		ADD	#MOV_UNIT,R0
+		CALL	PP_RD_B
+		MOV	R0,PPF_MT
+		CLR	PPF_CRUSH
+		DEC	R0			; mt 1 or 2 -> 0 or 1
+		CMP	R0,#1
+		BHI	2$
+		INC	PPF_CRUSH
+2$:		; Preload 15 terrain speeds MOV_LAND[0..14][PPF_MT] -> PFB_ML
+		MOV	PPF_BASE,R5
+		ADD	#PFB_ML,R5
+		MOV	PPF_MT,R1
+		ADD	#MOV_LAND,R1
+		MOV	#15.,R3
+25$:		MOV	R1,R0
+		CALL	PP_RD_B
+		MOVB	R0,(R5)+
+		ADD	#8.,R1
+		SOB	R3,25$
+		MOV	#64.,PPF_BUD		; total wall-follow step cap per PATH_FIND
+		MOV	#MIS_HEADER+10.,R0	; player house (0..2) in temp PPF_NXT
+		CALL	PP_RD_W
+		MOV	R0,PPF_NXT
+		JSR	R2,PPF_RB
+		.WORD	O_HOUSE
+		CALL	PPF_SIDE_OF		; unify all non-player houses -> side 7
+		MOV	R0,PPF_SIDE
+		; PPF_GOAL = (U_GOALY << 6) + U_GOALX
+		MOV	R4,R0
+		ADD	#U_GOALY,R0
+		CALL	PP_RD_W
+		ASH	#6,R0
+		MOV	R0,R1
+		MOV	R4,R0
+		CALL	PP_RD_W			; U_GOALX (offset 0)
+		ADD	R1,R0
+		MOV	R0,PPF_GOAL
+		; PPF_CUR = ((O_POSY >> 8) << 6) + (O_POSX >> 8)
+		CALL	PPF_POS
+		MOV	R0,PPF_CUR
+
+		; Pre-scan UNITS[0..U_CAP-1] once into local PPF_OCC table (skip 32..39 projectiles)
+		CLR	PPF_OCC_N
+		CMP	PPF_MT,#5.		; Sandworm slithers beneath ground units
+		BEQ	PPF_GO
+		MOV	PPF_BASE,R5
+		ADD	#PFB_OCC,R5
+		MOV	#UNITS,R4
+		MOV	#U_CAP,R3
+PPF_OS:		CMP	R4,PPF_REC		; skip self
+		BEQ	PPF_ON
+		MOV	R4,R0
+		ADD	#O_FLAGS,R0
+		CALL	PP_RD_W
+		BIC	#177766,R0		; active (bit 0) and not hidden/docked/carried (bit 3)
+		DEC	R0
+		BNE	PPF_ON
+		JSR	R2,PPF_RB
+		.WORD	O_TYPE
+		CMP	R0,#25.			; Sandworm burrows beneath
+		BEQ	PPF_ON
+		ASH	#3,R0
+		ADD	#MOV_UNIT,R0
+		CALL	PP_RD_B
+		CMP	R0,#4.			; winger (Carryall/Thopter & all bullets)
+		BEQ	PPF_ON
+		MOV	R0,R1			; occ_mt
+		TST	PPF_CRUSH		; tracked/Harv crushes enemy foot
+		BEQ	PPF_OADD
+		TST	R1
+		BNE	PPF_OADD
+		JSR	R2,PPF_RB
+		.WORD	O_HOUSE
+		CALL	PPF_SIDE_OF
+		CMP	R0,PPF_SIDE
+		BNE	PPF_ON			; enemy foot -> enterable (crush!)
+PPF_OADD:	JSR	R2,PPF_RB
+		.WORD	U_SPEED			; idle -> O_POSX/Y; mid-step -> BOTH dest & exact src!
+		BNE	11$
+		CALL	PPF_POS
+		BR	12$
+11$:		MOV	#U_DESTY,R0
+		CALL	PPF_PAIR
+		MOV	R0,(R5)+
+		INC	PPF_OCC_N
+		MOV	R0,R1			; R1 = dst_sq
+		JSR	R2,PPF_RB
+		.WORD	U_TFACE
+		ASH	#-5,R0			; step octant d (0..7)
+		ADD	PPF_BASE,R0
+		MOVB	PFB_S8Y(R0),R2
+		ASH	#6,R2
+		SUB	R2,R1			; dst_sq - dy*64
+		MOVB	PFB_S8X(R0),R2
+		SUB	R2,R1			; exact src_sq = dst_sq - dy*64 - dx
+		MOV	R1,R0
+12$:		MOV	R0,(R5)+
+		INC	PPF_OCC_N
+PPF_ON:		ADD	#U_STRIDE,R4
+		DEC	R3
+		BNE	PPF_OS
+		BR	PPF_GO
+; PPF_RB - JSR R2,PPF_RB / .WORD off: read unsigned byte at R4+off -> R0.
+PPF_RB:		MOV	R4,R0
+		ADD	(R2)+,R0
+		CALL	PP_RD_B
+		RTS	R2
+; PPF_POS / PPF_PAIR - R4 = unit ptr, R0 = even Y off (X is +2) -> R0 = (y<<6)|x.
+PPF_POS:	MOV	#O_POSY,R0
+PPF_PAIR:	ADD	R4,R0
+		CALL	PP_RD_W			; R0 = Y word; @#177010 = addr/2
+		SWAB	R0
+		BIC	#177400,R0
+		ASH	#6,R0
+		INC	@#177010		; next word = X word (1 bus latch!)
+		MOV	@#177014,R1
+		SWAB	R1
+		BIC	#177400,R1
+		ADD	R1,R0
+		RETURN
+
+; PPF_SIDE_OF - R0 = house (0..5) -> player side or 7 (unifies all enemies).
+; Preserves R1-R5.  Uses PPF_NXT = MIS_HEADER+10. (dead during PPF_OS).
+PPF_SIDE_OF:	CMP	R0,#3.
+		BNE	1$
+		MOV	#1,R0
+1$:		CMP	R0,PPF_NXT
+		BEQ	2$
+		MOV	#7,R0
+2$:		RETURN
+
+PPF_GO:		CLR	PPF_LEN
+PPF_LOOP:	CMP	PPF_LEN,#16.
+		BGE	PPF_DONE_J
+		MOV	PPF_CUR,R0
+		CMP	PPF_GOAL,R0
+		BEQ	PPF_DONE_J
+		MOV	PPF_GOAL,R1
+		CALL	PPF_DIR_IDX
+		MOV	R0,PPF_D
+		MOV	R0,R1
+		MOV	PPF_CUR,R0
+		CALL	PPF_SQ_DELTA
+		MOV	R0,PPF_NXT
+		CALL	PPF_ENT_COST
+		CMP	R0,#256.
+		BGE	PPF_WALK
+		MOV	PPF_BASE,R1
+		ADD	PPF_LEN,R1
+		MOVB	PPF_D,PFB_ROUTE(R1)
+		INC	PPF_LEN
+		MOV	PPF_NXT,PPF_CUR
+		BR	PPF_LOOP
+
+PPF_WALK:	CALL	PPF_STEP_NXT
+		BMI	PPF_DONE
+		CMP	R0,#256.
+		BLT	PPF_ROUND
+		BR	PPF_WALK
+PPF_DONE_J:	BR	PPF_DONE
+
+PPF_ROUND:	MOV	#-1,PFE_TURN
+		CALL	PPF_FOLLOW		; writes CCW route directly to PFB_CCW!
+		MOV	R0,PCCW_LEN
+		MOV	PFE_SCORE,PCCW_SC
+		MOV	#1,PFE_TURN
+		CALL	PPF_FOLLOW		; R0 = cw_len (<0 fail); CW route sits in PFB_FE
+		TST	PCCW_LEN
+		BMI	12$
+		TST	R0
+		BMI	PPF_CCWO
+		CMP	PCCW_SC,PFE_SCORE
+		BLT	PPF_CCWO
+		BR	PPF_CWO
+12$:		TST	R0
+		BPL	PPF_CWO
+PPF_OPEN:	TST	PPF_LEN			; already have valid steps? return now
+		BNE	PPF_DONE
+		TST	PPF_BUD			; step budget spent? stop searching
+		BLE	PPF_DONE
+15$:		CALL	PPF_STEP_NXT
+		BMI	PPF_DONE
+		CMP	R0,#256.
+		BLT	15$
+		BR	PPF_WALK
+; PPF_STEP_NXT - advance PPF_NXT 1 step toward PPF_GOAL -> R0 = cost or -1 done.
+PPF_STEP_NXT:	MOV	PPF_NXT,R0
+		CMP	PPF_GOAL,R0
+		BEQ	2$
+		MOV	PPF_GOAL,R1
+		CALL	PPF_DIR_IDX
+		MOV	R0,R1
+		MOV	PPF_NXT,R0
+		CALL	PPF_SQ_DELTA
+		MOV	R0,PPF_NXT
+		BPL	PPF_ENT_COST
+2$:		MOV	#-1,R0
+		RETURN
+PPF_CWO:	MOV	PPF_BASE,R1
+		ADD	#PFB_FE,R1		; CW route already in PFB_FE; R0 = cw_len
+		BR	PPF_APP
+PPF_CCWO:	MOV	PPF_BASE,R1
+		ADD	#PFB_CCW,R1
+		MOV	PCCW_LEN,R0
+PPF_APP:	MOV	#16.,R2
+		SUB	PPF_LEN,R2
+		CMP	R0,R2
+		BLE	13$
+		MOV	R2,R0
+13$:		MOV	PPF_BASE,R3
+		ADD	#PFB_ROUTE,R3
+		ADD	PPF_LEN,R3
+		ADD	R0,PPF_LEN
+		MOV	R0,R2
+14$:		MOVB	(R1)+,(R3)+
+		SOB	R2,14$
+		MOV	PPF_NXT,PPF_CUR
+		JMP	PPF_LOOP
+
+		; Write only used U_ROUTE words ((PPF_LEN+1)>>1) + U_ROUTEI=0/U_ROUTEN=PPF_LEN
+PPF_DONE:	MOV	PPF_REC,R0
+		ADD	#U_ROUTE,R0
+		CLC
+		ROR	R0
+		MOV	R0,R3
+		ADD	#<U_ROUTEI-U_ROUTE>/2,R3
+		MOV	R0,@#177010
+		MOV	PPF_LEN,R2
+		INC	R2
+		ASR	R2			; 0..8 route words actually written
+		BEQ	2$
+		MOV	PPF_BASE,R1
+		ADD	#PFB_ROUTE,R1
+1$:		MOV	(R1)+,@#177014
+		INC	@#177010
+		SOB	R2,1$
+2$:		MOV	R3,@#177010
+		MOV	PPF_LEN,R1
+		SWAB	R1			; low=U_ROUTEI(0), high=U_ROUTEN
+		MOV	R1,@#177014
+		RETURN
+
+; PPF_ENT_COST - R0 = square -> R0 = enter cost (256 = wall, else speed ^ 255).
+; Checks terrain FIRST via preloaded PFB_ML (skips PFB_OCC loop on walls!).
+; Preserves R5.
+PPF_ENT_COST:	CMP	R0,#4096.
+		BHIS	PEC_W
+		CMP	R0,PPF_GOAL		; MD unit_path_cost: goal sq always cost 0
+		BEQ	PEC_0
+		MOV	R0,R1			; save sq across terrain lookup
+		ADD	#MAP_ICON,R0
+		CALL	PP_RD_B
+		ADD	#LAND_OF,R0
+		CALL	PP_RD_B
+		CMP	R0,#15.
+		BHIS	PEC_W			; 377 (non-ground) -> wall
+		ADD	PPF_BASE,R0
+		CLR	R2
+		BISB	PFB_ML(R0),R2		; local speed lookup (0 bus reads!)
+		BEQ	PEC_W			; impassable terrain -> skip PFB_OCC!
+		MOV	PPF_OCC_N,R3
+		BEQ	PEC_OK
+		MOV	PPF_BASE,R4
+		ADD	#PFB_OCC,R4
+1$:		CMP	(R4)+,R1
+		BEQ	PEC_W
+		SOB	R3,1$
+PEC_OK:		MOV	#255.,R0
+		SUB	R2,R0
+		RETURN
+PEC_W:		MOV	#256.,R0
+		RETURN
+PEC_0:		CLR	R0
+		RETURN
+
+; PPF_SQ_DELTA - R0 = square, R1 = dir (0..7) -> R0 = next square or -1.
+; PFE_NEXT     - same from the wall-follower's square PFE_CUR.
+PFE_NEXT:	MOV	PFE_CUR,R0
+PPF_SQ_DELTA:	TST	R0
+		BMI	PSD_OOB
+		MOV	PPF_BASE,R2
+		ADD	R1,R2
+		MOV	R0,R3
+		BIC	#177700,R3
+		MOVB	PFB_S8X(R2),R4
+		ADD	R4,R3
+		CMP	R3,PPF_MAPW		; unsigned rejects <0 and >=MAPW
+		BHIS	PSD_OOB
+		ASH	#-6,R0			; 0..4095 -> 0..63 (bits 15..6 = 0)
+		MOVB	PFB_S8Y(R2),R2
+		ADD	R2,R0
+		CMP	R0,PPF_MAPW
+		BHIS	PSD_OOB
+		ASH	#6,R0
+		ADD	R3,R0
+		RETURN
+PSD_OOB:	MOV	#-1,R0
+		RETURN
+
+; PPF_DIR_IDX - R0 = from sq, R1 = to sq -> R0 = octant (0..7).
+PPF_DIR_IDX:	MOV	R0,R2
+		BIC	#177700,R2
+		MOV	R1,R4
+		BIC	#177700,R4
+		SUB	R2,R4			; dx
+		MOV	R0,R2
+		ASH	#-6,R2
+		MOV	R1,R3
+		ASH	#-6,R3
+		SUB	R2,R3			; dy
+		CLR	R2
+		TST	R3
+		BGE	1$
+		ADD	#8.,R2
+		NEG	R3			; |dy|
+1$:		TST	R4
+		BGE	2$
+		ADD	#4,R2
+		NEG	R4			; |dx|
+2$:		MOV	R4,R5
+		ASL	R5			; 2|dx|
+		CMP	R3,R5
+		BLE	3$
+		ADD	#2,R2
+3$:		MOV	R3,R5
+		ASL	R5			; 2|dy|
+		CMP	R4,R5
+		BLE	4$
+		INC	R2
+4$:		ADD	PPF_BASE,R2
+		MOVB	PFB_DIR(R2),R0
+		RETURN
+
+; PPF_FOLLOW - wall-follow from PPF_CUR to PPF_NXT (first dir PPF_D, PFE_TURN=-1/+1).
+; Uses Brent's cycle detector on packed (PFE_CUR | PFE_SD<<12) to exit closed
+; island orbits immediately, plus 40-step per-side cap and PPF_BUD call budget.
+PPF_FOLLOW:	MOV	PPF_CUR,PFE_CUR
+		MOV	PPF_D,PFE_SD
+		CLR	PFE_STEPS
+		CLR	PFE_SCORE
+		MOV	#-1,PFE_TORT		; Brent tortoise sentinel (bit 15 = 1)
+PFE_OUT:	BIT	#7,PFE_STEPS	; yield IRQs every 8 steps (music / keyb)
+		BNE	1$
+		CALL	PMM_YIELD
+1$:		MOV	PFE_SD,PFE_START
+PFE_IN:		MOV	PFE_SD,R0
+		ADD	PFE_TURN,R0
+		BIC	#177770,R0
+		MOV	R0,PFE_SD
+		MOV	R0,R1
+		ROR	R0			; path_follow_edge: on a diagonal, look one
+		BCC	2$			; turn further - never cut the corner past
+		ADD	PFE_TURN,R1		; the exit square of the obstacle
+		BIC	#177770,R1
+		CALL	PFE_NEXT		; preserves R1,R5
+		CMP	R0,PPF_NXT
+		BEQ	3$
+		MOV	PFE_SD,R1
+2$:		CALL	PFE_NEXT
+3$:		MOV	R1,PFE_SD
+		MOV	R0,R5			; R5 = next candidate square
+		CALL	PPF_ENT_COST		; preserves R5
+		CMP	R0,#256.
+		BLT	PFE_FND
+		CMP	PFE_START,PFE_SD
+		BEQ	PFE_FAIL
+		BR	PFE_IN
+PFE_FND:	ADD	R0,PFE_SCORE
+		; Branch-and-bound prune on CW pass when CCW already beat us (exact ties still let CW win!)
+		TST	PFE_TURN
+		BLE	15$
+		TST	PCCW_LEN
+		BMI	15$
+		CMP	PFE_SCORE,PCCW_SC
+		BGT	PFE_FAIL
+15$:		MOV	PFE_STEPS,R0
+		CMP	R0,#16.
+		BGE	PFE_NST
+		MOV	PPF_BASE,R1
+		TST	PFE_TURN		; CCW (-1) writes directly to PFB_CCW (+16)
+		BPL	16$
+		ADD	#16.,R1
+16$:		ADD	R0,R1
+		MOVB	PFE_SD,PFB_FE(R1)
+PFE_NST:	MOV	R5,PFE_CUR
+		INC	PFE_STEPS
+		CMP	R5,PPF_NXT
+		BEQ	PFE_OK
+		CMP	R5,PPF_CUR
+		BEQ	PFE_FAIL
+		CMP	PFE_STEPS,#32.
+		BGE	PFE_FAIL
+		DEC	PPF_BUD
+		BLE	PFE_FAIL
+		MOV	PFE_TURN,R0
+		ASL	R0
+		ADD	PFE_TURN,R0		; 3*turn
+		MOV	PFE_SD,R1
+		SUB	R0,R1
+		BIC	#177770,R1
+		MOV	R1,PFE_SD
+		; Brent's cycle detector: state = (PFE_SD << 12) | PFE_CUR
+		ASH	#12.,R1
+		BIS	R5,R1
+		CMP	R1,PFE_TORT
+		BEQ	PFE_FAIL
+		MOV	PFE_STEPS,R0
+		DEC	R0
+		BIT	PFE_STEPS,R0		; power of 2 (1,2,4,8,16,32)?
+		BNE	PFE_OUT
+		MOV	R1,PFE_TORT
+		BR	PFE_OUT
+PFE_OK:		MOV	PFE_STEPS,R0
+		RETURN
+PFE_FAIL:	MOV	#-1,R0
+		RETURN
+
+		.EVEN
+PPF_BASE:	.WORD	0
+PPF_REC:	.WORD	0
+PPF_MAPW:	.WORD	0
+PPF_MT:		.WORD	0
+PPF_CRUSH:	.WORD	0
+PPF_SIDE:	.WORD	0
+PPF_GOAL:	.WORD	0
+PPF_CUR:	.WORD	0
+PPF_NXT:	.WORD	0
+PPF_D:		.WORD	0
+PPF_LEN:	.WORD	0
+PPF_OCC_N:	.WORD	0
+PFE_TORT:	.WORD	0
+PPF_BUD:	.WORD	0
+PFE_TURN:	.WORD	0
+PFE_CUR:	.WORD	0
+PFE_SD:		.WORD	0
+PFE_START:	.WORD	0
+PFE_STEPS:	.WORD	0
+PFE_SCORE:	.WORD	0
+PCCW_LEN:	.WORD	0
+PCCW_SC:	.WORD	0
+
+		.EVEN
+; 32 B ROM tables copied once at boot into PPF_BASE (bank PF_SCR_DST, 224 B total)
+PPF_ROM:	.BYTE	3,2,4,-1,5,6,4,-1,1,2,0,-1,7,6,0,-1	; +0  PFB_DIR
+		.BYTE	0,1,1,1,0,-1,-1,-1			; +16 PFB_S8X
+		.BYTE	-1,-1,0,1,1,1,0,-1			; +24 PFB_S8Y
+
+; =========================================================================
+; COMMAND_15 (K1 cmd 7) - Fixed-HUD bottom-right 64x64 tactical radar.
+; Renders directly into MM_VRAM (BAR_BASE + 32, stride BAR_STRIDE = 40,
+; zero ring-wrap) via @#177010/@#177012/@#177014.  Shares PPF_BLK scratch
+; and scalar slots PPF_BASE..PCCW_SC with COMMAND_14 (K1 serialized).
+;
+; MM_ARG modes (CPU word mailbox):
+;   0          : clear 64x64 HUD radar box at MM_VRAM (all 3 planes)
+;   1          : scan all rows (0..MIS_MAP_W-1) into WIN_MM_BASE
+;   2          : full 64x64 radar draw at MM_VRAM (online or offline)
+;   100000 | y : scan single dirty map row y (0..63) into WIN_MM_BASE
+; =========================================================================
+
+PMB_RTMP  = 32.				; 16 B (8 words): single-row P1+P2 scratch
+PMB_FG    = 48.				;  8 B: single-row Plane-0 fog bytes
+PMB_FOG4  = 56.				;  4 B: 32x32 row fog word-read scratch
+PMB_ROW   = 60.				; 64 B (32 w): bulk-read MAP_ICON row cache
+
+PMT_BIT   = 0				;  8 B: pixel bit masks (1,2,4..200)
+PMT_DBL   = 8.				; 16 B: 4-bit nibble -> 8-bit doubled
+PMT_LCOL  = 24.				; 16 B: LAND_OF (0..14) -> P1|P2 colour
+PMT_LMASK = 40.				;  9 B: left-inclusive span masks + 0 sentinel
+PMT_COL   = 50.				; 12 B (6 words): (CWORD, CINV) for col 1..3
+
+; Alias scalar scratch onto COMMAND_14's dead slots (PC-relative PIC!)
+PMM_BASE  = PPF_BASE
+PMM_TBASE = PPF_REC
+PMM_MAPW  = PPF_MT
+PMM_ONL   = PPF_CRUSH
+PMM_PLH   = PPF_SIDE
+PMM_CINV  = PPF_GOAL
+PMM_Y     = PPF_CUR
+PMM_C     = PPF_NXT
+PMM_P1    = PPF_LEN
+PMM_P2    = PPF_OCC_N
+PMM_X     = PPF_BUD
+PMM_MI    = PFE_TURN
+PMM_DT    = PPF_MAPW
+PMM_CWORD = PFE_CUR
+PMM_P     = PFE_SD
+PMM_I     = PFE_START
+PMM_W     = PPF_LEN
+PMM_H     = PPF_OCC_N
+PMM_OX    = PFE_STEPS
+PMM_OY    = PFE_SCORE
+PMM_VR    = PCCW_LEN
+PMM_N     = PCCW_SC
+
+COMMAND_15:	MOV	PC,R0			; PMM_BASE (= PPF_BASE) pre-set in PP_START
+		ADD	#PMM_TAB-.,R0
+		MOV	R0,PMM_TBASE
+		MOV	#MIS_MAP_W,R0
+		CALL	PP_RD_W
+		MOV	R0,PMM_MAPW
+		MOV	#MM_ARG,R0
+		CALL	PP_RD_W
+		BMI	PMM_SCAN_1		; bit 15 set: scan 1 dirty row
+		BEQ	PMM_CLR_BOX		; 0: clear 64x64 HUD radar box
+		CMP	R0,#1
+		BEQ	PMM_SCAN_ALL		; 1: scan all map rows into WIN_MM_BASE
+		JMP	PMM_DRAW		; 2: full 64x64 HUD radar render
+
+; Mode 100000|y: scan single dirty row y (0..PMM_MAPW-1) into WIN_MM_BASE.
+PMM_SCAN_1:	BIC	#177700,R0
+		CMP	R0,PMM_MAPW
+		BLT	PMM_SCAN_ROW
+		RETURN
+
+; Mode 0 (and offline background): clear 64x64 radar box at MM_VRAM (3 planes).
+PMM_CLR_BOX:	CLR	PMM_CWORD
+		MOV	#64.,R4
+		MOV	#MM_VRAM,R2
+1$:		CALL	PMB_HROW		; clears P0 + writes PMM_CWORD(0) x 8 cols
+		ADD	#BAR_STRIDE,R2
+		BIT	#17,R4			; yield IRQs every 16 rows
+		BNE	2$
+		CALL	PMM_YIELD
+2$:		SOB	R4,1$
+		RETURN
+
+; Mode 1: scan all map rows (0..PMM_MAPW-1) into WIN_MM_BASE.
+PMM_SCAN_ALL:	CLR	R0
+1$:		MOV	R0,-(SP)
+		CALL	PMM_SCAN_ROW
+		MOV	(SP)+,R0
+		INC	R0
+		BIT	#7,R0			; yield IRQs every 8 rows for 50 Hz audio
+		BNE	2$
+		CALL	PMM_YIELD
+2$:		CMP	R0,PMM_MAPW
+		BLT	1$
+		RETURN
+
+; PMM_RBLK - read R3 words from window/CPU word addr R0 -> PMM_BASE + R2.
+; Clobbers R0, R1, R2, R3.
+PMM_RBLK:	MOV	#177010,R1
+		MOV	R0,@R1
+		MOV	#177014,R0
+		ADD	PMM_BASE,R2
+1$:		MOV	@R0,(R2)+
+		INC	@R1
+		SOB	R3,1$
+		RETURN
+
+PMM_YIELD:	MTPS	#0
+		NOP
+		MTPS	#340
+		RETURN
+
+; PMM_SCAN_ROW - scan map row R0 into WIN_MM_BASE (Planes 1+2 gap2 cache).
+; Bulk-reads the row's MAP_ICON into local PMB_ROW (halves CPU bus reads!).
+PMM_SCAN_ROW:	MOV	R0,R1
+		ASH	#3,R1
+		ADD	#WIN_MM_BASE,R1		; row y -> WIN_MM_BASE + y*8 (both 32 & 64!)
+		MOV	R1,PMM_DT
+		MOV	R0,R5			; save y
+		ASH	#5,R0
+		ADD	#MAP_ICON/2,R0		; CPU word addr of MAP_ICON + y*64
+		MOV	#PMB_ROW,R2
+		MOV	PMM_MAPW,R3
+		ASR	R3			; 16 words (32x32) or 32 words (64x64)
+		CALL	PMM_RBLK
+		MOV	R5,R0
+		ASL	R0
+		ASL	R0
+		ADD	#MAP_FOG/2,R0		; R0 = CPU word addr of row y in MAP_FOG
+		MOV	PMM_BASE,R5
+		ADD	#PMB_ROW,R5		; R5 = local PPU pointer into row MAP_ICON
+		CMP	PMM_MAPW,#32.
+		BEQ	PMM_SR32
+PMM_SR64:	MOV	#PMB_FG,R2
+		MOV	#4.,R3
+		CALL	PMM_RBLK		; read 8 fog bytes -> PMB_FG (preserves R5)
+		CLR	PMM_C
+P64_CL:		MOV	PMM_C,R0
+		ADD	PMM_BASE,R0
+		CLR	R4
+		BISB	PMB_FG(R0),R4		; R4 = fog byte
+		BNE	P64_GO
+		CLR	R0
+		ADD	#8.,R5
+		BR	P64_ST
+P64_GO:		CLR	PMM_P1
+		CLR	PMM_P2
+		MOV	#1,R3			; R3 = pixel bit mask (1,2,4..200)
+P64_BL:		BIT	R3,R4
+		BEQ	P64_BN
+		CALL	PMM_SET_PX
+P64_BN:		INC	R5
+		ASL	R3
+		CMP	R3,#400
+		BLT	P64_BL
+		CALL	PMM_PACK
+P64_ST:		CALL	PMM_STOR
+		CMP	PMM_C,#8.
+		BLT	P64_CL
+		RETURN
+
+PMM_SR32:	MOV	#PMB_FOG4,R2
+		MOV	#2.,R3
+		CALL	PMM_RBLK		; read 4 fog bytes -> PMB_FOG4 (preserves R5)
+		CLR	PMM_C
+P32_CL:		MOV	PMM_C,R0
+		ASR	R0			; byte 0..3 in PMB_FOG4
+		ADD	PMM_BASE,R0
+		CLR	R4
+		BISB	PMB_FOG4(R0),R4
+		BIT	#1,PMM_C
+		BEQ	1$
+		ASH	#-4,R4
+1$:		BIC	#177760,R4		; R4 = 4-bit fog nibble for cells 4*c..4*c+3
+		BNE	P32_GO
+		CLR	R0			; all 4 cells fogged -> skip immediately!
+		ADD	#4.,R5
+		BR	P32_ST
+P32_GO:		CLR	PMM_P1
+		CLR	PMM_P2
+		MOV	#3,R3			; R3 = 2-px horizontal mask (3,14,60,300)
+		MOV	#1,PMM_X		; fog bit (1,2,4,10)
+P32_BL:		BIT	PMM_X,R4
+		BEQ	P32_BN
+		CALL	PMM_SET_PX
+P32_BN:		INC	R5
+		ASL	R3
+		ASL	R3
+		ASL	PMM_X
+		CMP	PMM_X,#20
+		BLT	P32_BL
+		CALL	PMM_PACK
+P32_ST:		CALL	PMM_STOR
+		CMP	PMM_C,#8.
+		BLT	P32_CL
+		RETURN
+
+PMM_PACK:	MOV	PMM_P2,R0
+		SWAB	R0
+		BIS	PMM_P1,R0
+		RETURN
+PMM_STOR:	MOV	PMM_DT,@#177010
+		MOV	R0,@#177014
+		INC	PMM_DT
+		INC	PMM_C
+		RETURN
+
+; PMM_SET_PX - R5 = local PMB_ROW ptr, R3 = pixel bitmask -> set PMM_P1/P2.
+PMM_SET_PX:	CLR	R0
+		BISB	@R5,R0
+		ADD	#LAND_OF,R0
+		CALL	PP_RD_B
+		BIC	#177760,R0		; map 0377 (non-ground) -> 15 (0)
+		ADD	PMM_TBASE,R0
+		MOVB	PMT_LCOL(R0),R1		; 0, 2, or 3 (<128 -> never sign-extends)
+		BEQ	2$			; Sand/Dunes (~60% of map): fast skip!
+		ASR	R1
+		BCC	1$
+		BIS	R3,PMM_P1
+1$:		TST	R1
+		BEQ	2$
+		BIS	R3,PMM_P2
+2$:		RETURN
+
+; PMM_FOG_T - R0 = x, R1 = y -> Z=1 fogged, Z=0 unveiled.  Clobbers R0-R3.
+PMM_FOG_T:	MOV	R0,R2
+		BIC	#177770,R2
+		ADD	PMM_TBASE,R2
+		CLR	R3
+		BISB	PMT_BIT(R2),R3
+		ASH	#-3,R0
+		ASH	#3,R1
+		ADD	R1,R0
+		ADD	#MAP_FOG,R0
+		CALL	PP_RD_B
+		BIT	R3,R0
+		RETURN
+
+; ---- Mode 2: Full 64x64 HUD radar render at MM_VRAM (Planes 0+1+2) ----
+PMM_DRAW:	MOV	#MM_ONLINE,R0
+		CALL	PP_RD_W
+		MOV	R0,PMM_ONL
+		MOV	#MIS_HEADER+10.,R0
+		CALL	PP_RD_B
+		MOV	R0,PMM_PLH
+		TST	PMM_ONL
+		BNE	PMD_ON
+		CALL	PMM_CLR_BOX		; offline: clear all 3 planes to black
+		JMP	PMD_STR
+
+PMD_ON:		CMP	PMM_MAPW,#32.
+		BEQ	PMD_ON32
+		; ---- 64x64 online background: interior rows 1..62 (0 & 63 = border) ----
+		MOV	#WIN_MM_BASE+8.,PMM_MI
+		MOV	#MM_VRAM+BAR_STRIDE,PMM_VR
+		MOV	#1,PMM_N
+PMD_64L:	MOV	#PMB_FG,R2
+		MOV	#4.,R3
+		CALL	PMD_RD_ROW
+		CALL	PMD_BLIT8
+		ADD	#BAR_STRIDE,PMM_VR
+		INC	PMM_N
+		BIT	#17,PMM_N		; yield IRQs every 16 rows
+		BNE	3$
+		CALL	PMM_YIELD
+3$:		CMP	PMM_N,#63.
+		BLT	PMD_64L
+		BR	PMD_STR
+
+PMD_ON32:	; ---- 32x32 online background: 32 map rows -> interior screen rows 1..62 ----
+		MOV	#WIN_MM_BASE,PMM_MI
+		MOV	#MM_VRAM,PMM_VR
+		CLR	PMM_N			; map row my = 0..31
+PMD_32L:	MOV	#PMB_FOG4,R2
+		MOV	#2.,R3
+		CALL	PMD_RD_ROW
+		MOV	PMM_BASE,R2
+		ADD	#PMB_FG,R2
+		MOV	R2,R4
+		ADD	#<PMB_FOG4-PMB_FG>,R4
+		MOV	#4.,R3
+2$:		CLR	R0
+		BISB	(R4)+,R0
+		MOV	R0,R1
+		BIC	#177760,R1
+		ADD	PMM_TBASE,R1
+		MOVB	PMT_DBL(R1),(R2)+
+		ASH	#-4,R0
+		ADD	PMM_TBASE,R0
+		MOVB	PMT_DBL(R0),(R2)+
+		SOB	R3,2$
+		TST	PMM_N
+		BEQ	3$
+		CALL	PMD_BLIT8
+3$:		ADD	#BAR_STRIDE,PMM_VR
+		CMP	PMM_N,#31.
+		BEQ	4$
+		CALL	PMD_BLIT8
+4$:		ADD	#BAR_STRIDE,PMM_VR
+		INC	PMM_N
+		BIT	#7,PMM_N		; yield IRQs every 8 map rows (16 screen rows)
+		BNE	5$
+		CALL	PMM_YIELD
+5$:		CMP	PMM_N,#32.
+		BLT	PMD_32L
+		BR	PMD_STR
+
+; PMD_RD_ROW - bulk-read 8 WIN_MM_BASE words -> PMB_RTMP + R3 MAP_FOG words -> R2.
+PMD_RD_ROW:	MOV	R2,-(SP)
+		MOV	R3,-(SP)
+		MOV	PMM_MI,R0
+		ADD	#8.,PMM_MI
+		MOV	#PMB_RTMP,R2
+		MOV	#8.,R3
+		CALL	PMM_RBLK
+		MOV	PMM_N,R0
+		ASL	R0
+		ASL	R0
+		ADD	#MAP_FOG/2,R0
+		MOV	(SP)+,R3
+		MOV	(SP)+,R2
+		JMP	PMM_RBLK
+
+; PMD_BLIT8 - blit 8 bytes of PMB_FG (P0) + 8 words of PMB_RTMP (P1+P2) to PMM_VR.
+PMD_BLIT8:	MOV	#177010,R0
+		MOV	#177012,R1
+		MOV	#177014,R5
+		MOV	PMM_VR,@R0
+		MOV	PMM_BASE,R3
+		ADD	#PMB_RTMP,R3
+		MOV	R3,R2
+		ADD	#<PMB_FG-PMB_RTMP>,R2
+		MOV	#8.,R4
+1$:		MOVB	(R2)+,@R1
+		MOV	(R3)+,@R5
+		INC	@R0
+		SOB	R4,1$
+		RETURN
+
+		; ---- 2) Overlay active structures (byte-span fills) ----
+PMD_STR:	MOV	#STRUCTS,PMM_P
+		MOV	#MAX_STRUCT,PMM_I
+PMS_LP:		JSR	R5,PMM_FW
+		.WORD	O_FLAGS
+		BIT	#1,R0
+		BEQ	PMS_NX
+		JSR	R5,PMM_FB
+		.WORD	O_HOUSE
+		CMP	R0,PMM_PLH
+		BNE	PMS_EN
+		MOV	#3.,R0			; player structure = bright white
+		BR	PMS_DIM
+PMS_EN:		TST	PMM_ONL
+		BEQ	PMS_NX
+		MOV	#2.,R0			; enemy structure = bright red
+PMS_DIM:	CALL	PMM_SETCOL
+		CALL	PMM_LD_XY
+		JSR	R5,PMM_FB
+		.WORD	O_TYPE
+		ADD	#ST_DIM_T,R0		; packed (h<<4)|w (0 MULs, 1 bus read!)
+		CALL	PP_RD_B
+		MOV	R0,R1
+		BIC	#177774,R1
+		MOV	R1,PMM_W
+		ASH	#-4,R0
+		MOV	R0,PMM_H
+		CMP	PMM_CWORD,#177777	; player struct (white)? always show
+		BEQ	PMS_SC
+		MOV	PMM_X,R0		; enemy struct: NW corner OR centre unveiled!
+		MOV	PMM_Y,R1
+		CALL	PMM_FOG_T
+		BNE	PMS_SC
+		MOV	PMM_W,R0
+		ASR	R0
+		ADD	PMM_X,R0
+		MOV	PMM_H,R1
+		ASR	R1
+		ADD	PMM_Y,R1
+		CALL	PMM_FOG_T
+		BEQ	PMS_NX
+PMS_SC:		CMP	PMM_MAPW,#32.
+		BNE	PMS_P0
+		ASL	PMM_X
+		ASL	PMM_Y
+		ASL	PMM_W
+		ASL	PMM_H
+PMS_P0:		CALL	PMM_FILL
+PMS_NX:		ADD	#S_STRIDE,PMM_P
+		DEC	PMM_I
+		BNE	PMS_LP
+
+		; ---- 3) Overlay active units & viewport box (online only) ----
+		TST	PMM_ONL
+		BNE	PMU_GO
+		JMP	PMD_BRD
+PMU_GO:		CALL	PMM_YIELD		; yield IRQs before unit/border overlays
+		MOV	#UNITS,PMM_P
+		MOV	#U_CAP,PMM_I
+PMU_LP:		JSR	R5,PMM_FW
+		.WORD	O_FLAGS
+		BIT	#1,R0
+		BEQ	PMU_NX
+		BIT	#10,R0			; hidden/docked/carried
+		BNE	PMU_NX
+		JSR	R5,PMM_FB
+		.WORD	O_TYPE
+		CMP	R0,#18.			; 0..17 = real units
+		BLT	PMU_OK
+		CMP	R0,#25.			; skip projectiles 18..24 (incl. SonicBlast 24!)
+		BNE	PMU_NX
+		CALL	PMM_LD_XY		; Sandworm (25): hostile & fog-gated
+		BR	PMU_EN
+PMU_OK:		CALL	PMM_LD_XY
+		JSR	R5,PMM_FB
+		.WORD	O_HOUSE
+		CMP	R0,#3.			; Fremen allied with Atreides
+		BNE	1$
+		MOV	#1,R0
+1$:		CMP	R0,PMM_PLH
+		BNE	PMU_EN
+		MOV	#3.,R0
+		BR	PMU_PL
+PMU_EN:		MOV	PMM_X,R0
+		MOV	PMM_Y,R1
+		CALL	PMM_FOG_T
+		BEQ	PMU_NX
+		MOV	#2.,R0
+PMU_PL:		CALL	PMM_SETCOL
+		CMP	PMM_MAPW,#32.
+		BNE	PMU_P1
+		ASL	PMM_X
+		ASL	PMM_Y
+		MOV	#2,PMM_W
+		MOV	#2,PMM_H
+		CALL	PMM_FILL
+		BR	PMU_NX
+PMU_P1:		MOV	PMM_X,R0
+		MOV	PMM_Y,R1
+		CALL	PMM_PLOT
+PMU_NX:		ADD	#U_STRIDE,PMM_P
+		DEC	PMM_I
+		BNE	PMU_LP
+
+		; ---- 4) Camera viewport hollow bright yellow rectangle ----
+		MOV	#1.,R0
+		CALL	PMM_SETCOL
+		MOV	#MM_CAM_X,R0
+		CALL	PP_RD_W
+		ASH	#-5,R0
+		MOV	R0,PMM_X
+		MOV	#MM_CAM_Y,R0
+		CALL	PP_RD_W
+		ASH	#-5,R0
+		MOV	R0,PMM_Y
+		MOV	#VIEW_TW,R2
+		MOV	#VIEW_TH,R3
+		CMP	PMM_MAPW,#32.
+		BNE	PMV_64
+		ASL	PMM_X
+		ASL	PMM_Y
+		ASL	R2
+		ASL	R3
+PMV_64:		ADD	PMM_X,R2
+		DEC	R2
+		MOV	R2,PMM_W
+		ADD	PMM_Y,R3
+		DEC	R3
+		MOV	R3,PMM_H
+		; Top & bottom edges via fast byte-span PMM_HSPAN
+		MOV	PMM_X,R0
+		MOV	PMM_Y,R1
+		MOV	PMM_W,R5
+		CALL	PMM_HSPAN
+		MOV	PMM_X,R0
+		MOV	PMM_H,R1
+		MOV	PMM_W,R5
+		CALL	PMM_HSPAN
+		; Left & right vertical edges (interior rows PMM_Y+1 .. PMM_H-1)
+		MOV	PMM_H,R5
+		SUB	PMM_Y,R5
+		DEC	R5
+		BLE	PMD_BRD
+		MOV	R5,-(SP)
+		MOV	PMM_X,R0
+		MOV	PMM_Y,R1
+		INC	R1
+		CALL	PMM_VEDGE
+		MOV	(SP)+,R5
+		MOV	PMM_W,R0
+		MOV	PMM_Y,R1
+		INC	R1
+		CALL	PMM_VEDGE
+
+		; ---- 5) 1-px outer border (yellow online, red offline; 0 PMM_PLOT!) ----
+PMD_BRD:	CALL	PMM_YIELD
+		MOV	#1.,R0
+		TST	PMM_ONL
+		BNE	1$
+		INC	R0
+1$:		CALL	PMM_SETCOL
+		MOV	#MM_VRAM,R2
+		CALL	PMB_HROW		; top row y=0 (8 opaque words)
+		MOV	#MM_VRAM+<63.*BAR_STRIDE>,R2
+		CALL	PMB_HROW		; bottom row y=63 (8 opaque words)
+		CLR	R0
+		MOV	#1,R1
+		MOV	#62.,R5
+		CALL	PMM_VEDGE		; left edge x=0, y=1..62 (clobbers R5!)
+		MOV	#63.,R0
+		MOV	#1,R1
+		MOV	#62.,R5
+		BR	PMM_VEDGE		; right edge x=63, y=1..62
+
+PMB_HROW:	MOV	R2,@#177010
+		MOV	#8.,R3
+1$:		CLRB	@#177012
+		MOV	PMM_CWORD,@#177014
+		INC	@#177010
+		SOB	R3,1$
+		RETURN
+
+; PMM_SETCOL - R0 = 1 (yel), 2 (red), 3 (wht) -> set PMM_CWORD & PMM_CINV.
+PMM_SETCOL:	ASL	R0
+		ADD	PMM_TBASE,R0
+		MOV	PMT_COL-2(R0),R0
+		MOV	R0,PMM_CWORD
+		COM	R0
+		MOV	R0,PMM_CINV
+		RETURN
+
+; PMM_YADDR - R1 = y (0..63) -> R2 = MM_VRAM + y * 40.  Preserves R0,R3-R5.
+PMM_YADDR:	ASH	#3,R1			; y * 8
+		MOV	R1,R2
+		ASL	R1			; y * 32
+		ASL	R1
+		ADD	R1,R2			; y * 40 (replaces 55-cycle MUL!)
+		ADD	#MM_VRAM,R2
+		RETURN
+
+; PMM_PLOT - plot 1 bright pixel at minimap (R0=mx, R1=my) via PMM_VEDGE.
+PMM_PLOT:	CMP	R0,#64.
+		BHIS	PMP_RT
+		CMP	R1,#64.
+		BHIS	PMP_RT
+		MOV	#1,R5
+		; fall through into PMM_VEDGE
+
+; PMM_VEDGE - 1-px vertical line at x=R0, y=R1 for R5 rows (R5 > 0).
+PMM_VEDGE:	CALL	PMM_YADDR		; R2 = MM_VRAM + y*40 (preserves R0,R5)
+		MOV	R0,R1
+		ASH	#-3,R1
+		ADD	R1,R2
+		BIC	#177770,R0
+		ADD	PMM_TBASE,R0
+		CLR	R3
+		BISB	PMT_BIT(R0),R3
+		MOV	R5,R0			; PMM_BMOD preserves R0,R2,R3
+1$:		CALL	PMM_BMOD
+		ADD	#BAR_STRIDE,R2
+		SOB	R0,1$
+PMP_RT:		RETURN
+
+; PMM_FILL - fill rect (PMM_X, PMM_Y, PMM_W, PMM_H) using byte-span PMM_HSPAN.
+PMM_FILL:	MOV	PMM_X,PMM_OX
+		ADD	PMM_W,PMM_OX
+		DEC	PMM_OX			; x1 = PMM_X + PMM_W - 1
+		MOV	PMM_Y,PMM_OY
+		MOV	PMM_H,PMM_N
+		BLE	9$
+1$:		MOV	PMM_X,R0
+		MOV	PMM_OY,R1
+		MOV	PMM_OX,R5
+		CALL	PMM_HSPAN
+		INC	PMM_OY
+		DEC	PMM_N
+		BNE	1$
+9$:		RETURN
+
+; PMM_HSPAN - draw horizontal span R0=x0..R5=x1 (inclusive) on row R1=y.
+PMM_HSPAN:	CMP	R1,#64.
+		BHIS	PHS_RT
+		TST	R0
+		BPL	1$
+		CLR	R0
+1$:		CMP	R5,#63.
+		BLE	2$
+		MOV	#63.,R5
+2$:		CMP	R0,R5
+		BGT	PHS_RT
+		CALL	PMM_YADDR		; R2 = MM_VRAM + y*40 (preserves R0,R5)
+		MOV	R0,R1
+		BIC	#177770,R1
+		ADD	PMM_TBASE,R1
+		CLR	R3
+		BISB	PMT_LMASK(R1),R3	; lm (bits x0&7 .. 7)
+		MOV	R5,R1
+		BIC	#177770,R1
+		ADD	PMM_TBASE,R1
+		CLR	R4
+		BISB	PMT_LMASK+1(R1),R4	; ~rm (bits > x1&7)
+		ASH	#-3,R0			; c0 (0..7)
+		ASH	#-3,R5			; c1 (0..7)
+		ADD	R0,R2
+		CMP	R0,R5
+		BNE	3$
+		BIC	R4,R3			; single byte: mask = lm & rm
+		BR	PMM_BMOD
+3$:		MOV	R4,-(SP)		; save ~rm across PMM_BMOD
+		MOV	R5,R1			; R1 = c1 (preserved by PMM_BMOD)
+		CALL	PMM_BMOD		; left partial byte
+		INC	R2
+		INC	R0
+		MOV	#377,R3			; middle full bytes (fast opaque!)
+4$:		CMP	R0,R1
+		BGE	5$
+		CALL	PMM_BMOD
+		INC	R2
+		INC	R0
+		BR	4$
+5$:		BIC	(SP)+,R3		; rm = 377 & ~(~rm)
+		; fall through into PMM_BMOD
+
+; PMM_BMOD - apply PMM_CWORD/PMM_CINV to pixel mask R3 at VRAM addr R2.
+; Clears P0 bits in R3 when PMM_ONL != 0.  Preserves R0-R3; clobbers R4,R5.
+PMM_BMOD:	MOV	R2,@#177010
+		CMP	R3,#377			; opaque full-byte fast path (0 reads!)
+		BNE	1$
+		TST	PMM_ONL
+		BEQ	0$
+		CLRB	@#177012
+0$:		MOV	PMM_CWORD,@#177014
+		RETURN
+1$:		TST	PMM_ONL
+		BEQ	2$
+		MOVB	@#177012,R4
+		BICB	R3,R4
+		MOVB	R4,@#177012
+2$:		MOV	@#177014,R5
+		MOV	R3,R4
+		SWAB	R4
+		BIS	R3,R4			; (R3<<8) | R3
+		BIC	R4,R5			; clear masked pixels in P1+P2
+		BIC	PMM_CINV,R4		; R4 &= PMM_CWORD
+		BIS	R4,R5
+		MOV	R5,@#177014
+PHS_RT:		RETURN
+
+; Compact field-read helpers for PMM_P (saves ~60 B in PPU code)
+PMM_FW:		MOV	PMM_P,R0
+		ADD	(R5)+,R0
+		CALL	PP_RD_W
+		RTS	R5
+PMM_FB:		MOV	PMM_P,R0
+		ADD	(R5)+,R0
+		CALL	PP_RD_B
+		RTS	R5
+PMM_LD_XY:	JSR	R5,PMM_FB
+		.WORD	O_POSX+1
+		MOV	R0,PMM_X
+		JSR	R5,PMM_FB
+		.WORD	O_POSY+1
+		MOV	R0,PMM_Y
+		RETURN
+
+		.EVEN
+PMM_TAB:	.BYTE	1,2,4,10,20,40,100,200				; +0  PMT_BIT
+		.BYTE	0,3,14,17,60,63,74,77,300,303,314,317,360,363,374,377 ; +8 PMT_DBL
+		.BYTE	0,2,0,0,2,2,2,2,3,3,2,2,2,2,3,0			; +24 PMT_LCOL
+		.BYTE	377,376,374,370,360,340,300,200,0,0		; +40 PMT_LMASK (+pad)
+		.WORD	000377, 177400, 177777				; +50 PMT_COL
+
+		.EVEN
+PP_END:		.WORD	0		; end sentinel (symaddr needs an addr)
+
+; --------------------------------------------------------------------------------------------

@@ -1,0 +1,129 @@
+; =========================================================================
+; path.mac - S3 unit occupancy + PPU COMMAND_14 pathfinder stub (Phase 1).
+;
+; PATH_FIND delegates to PPU foreground COMMAND_14 (K1 cmd 6, src/ppu.mac),
+; which reads MAP_ICON/LAND_OF/MOV_UNIT/MOV_LAND/UNITS via @#177010/177014
+; and writes U_ROUTE[16] + U_ROUTEI=0 + U_ROUTEN back to CPU RAM (~1 KB
+; CPU RAM reclaimed).  UNIT_OCC stays resident for START_STEP/EH_FINDSP/
+; FIND_PARK.
+; =========================================================================
+
+; PATH_FIND - R0 = unit record.  Plan U_ROUTE[16] towards U_GOALX/Y via PPU
+; COMMAND_14 (synchronous).  Sets U_ROUTEN and U_ROUTEI = 0.  Preserves R0.
+PATH_FIND:
+	MOV	R0,PF_ARG
+	MOV	#6,R0
+	CALL	SEND_WAIT_R0
+	MOV	PF_ARG,R0
+	RETURN
+PF_ARG:	.WORD	0
+
+; UNIT_OCC - R0 = square (ty*64+tx), R1 = unit record to skip (0 = none,
+; -1 = player's build placement: enemy-side infantry does not block).
+; Returns R0 = 1 (Z=0) if another visible ground unit occupies or is
+; stepping into square R0, else R0 = 0 (Z=1).  Preserves R1..R5.
+UNIT_OCC:
+	TST	R1			; Sandworm (type 25) mover slithers beneath ground units
+	BLE	1$			; 0 / -1: not a unit address
+	CMPB	O_TYPE(R1),#25.
+	BNE	1$
+	CLR	R0
+	RETURN
+1$:	MOV	R2,-(SP)
+	MOV	R3,-(SP)
+	MOV	R4,-(SP)
+	MOV	R5,-(SP)
+	MOV	R0,R4
+	BIC	#177700,R4		; R4 = tx (0..63)
+	MOV	R0,R5
+	ASH	#-6,R5			; R5 = ty (0..63)
+	MOV	POOL_BASE,R2
+	MOV	#U_CAP,R3
+UO_LP:	MOV	O_FLAGS(R2),R0
+	BIC	#177766,R0		; active (bit 0) and not hidden/docked/carried (bit 3)
+	DEC	R0
+	BNE	UO_NX
+	CMP	R2,R1			; skip self
+	BEQ	UO_NX
+	; Fast coordinate-first filter: idle checks O_POSX/Y; mid-step checks
+	; BOTH destination (U_DESTX/Y) and exact source (dest - sgn(U_STEPX/Y))
+	; so W/N/NW/NE/SW steps hold their source tile until ARRIVED!
+	TSTB	U_SPEED(R2)
+	BNE	UO_DST
+	CMPB	O_POSX+1(R2),R4
+	BNE	UO_NX
+	CMPB	O_POSY+1(R2),R5
+	BEQ	UO_CHK
+	BR	UO_NX
+UO_DST:	CMPB	U_DESTX+1(R2),R4
+	BNE	UO_SRC
+	CMPB	U_DESTY+1(R2),R5
+	BEQ	UO_CHK
+UO_SRC:	MOVB	U_DESTX+1(R2),R0
+	TST	U_STEPX(R2)
+	BEQ	2$
+	BMI	3$
+	DEC	R0
+	DEC	R0
+3$:	INC	R0
+2$:	CMPB	R0,R4
+	BNE	UO_NX
+	MOVB	U_DESTY+1(R2),R0
+	TST	U_STEPY(R2)
+	BEQ	4$
+	BMI	5$
+	DEC	R0
+	DEC	R0
+5$:	INC	R0
+4$:	CMPB	R0,R5
+	BNE	UO_NX
+UO_CHK:	MOVB	O_TYPE(R2),R0
+	CMP	R0,#25.			; Sandworm (type 25) burrows beneath
+	BEQ	UO_NX
+	ASH	#3,R0
+	CMPB	MOV_UNIT(R0),#4.	; winger (Carryall/Thopter & all bullets)
+	BEQ	UO_NX
+	TST	R1
+	BEQ	UO_HIT
+	TSTB	MOV_UNIT(R0)
+	BNE	UO_HIT
+	TST	R1
+	BPL	UO_CRUSH
+	MOVB	O_HOUSE(R2),R1
+	CALL	HOUSE_SIDE		; own and allied (Fremen) infantry block
+	CMP	R1,#7
+	MOV	#-1,R1			; (MOV keeps C) restore the sentinel
+	BCS	UO_HIT			; side < 7: player's
+UO_NX:	ADD	#U_STRIDE,R2
+	DEC	R3
+	BNE	UO_LP
+	CLR	R0
+	BR	UO_RET
+UO_HIT:	MOV	#1,R0
+UO_RET:	MOV	(SP)+,R5
+	MOV	(SP)+,R4
+	MOV	(SP)+,R3
+	MOV	(SP)+,R2
+	TST	R0
+	RETURN
+UO_CRUSH:
+	; M7-3 S3: tracked (mt=1) & Harvester (mt=2) may enter enemy foot (mt=0) square to crush
+	MOVB	O_TYPE(R1),R0
+	ASH	#3,R0
+	MOVB	MOV_UNIT(R0),R0
+	DEC	R0
+	CMP	R0,#1
+	BHI	UO_HIT			; wheeled (3) / foot (0) cannot crush
+UO_CR:	MOV	R1,-(SP)
+	MOVB	O_HOUSE(R2),R1
+	CALL	HOUSE_SIDE
+	MOV	R1,R0			; occupant side
+	MOV	(SP),R1
+	MOVB	O_HOUSE(R1),R1
+	CALL	HOUSE_SIDE		; mover side
+	CMP	R1,R0			; MD: never crush allied infantry
+	BEQ	UO_CRN
+	MOV	(SP)+,R1		; restore mover ptr
+	BR	UO_NX			; enemy foot unit -> enterable (crush!)
+UO_CRN:	MOV	(SP)+,R1		; restore mover ptr (allied -> blocked!)
+	BR	UO_HIT

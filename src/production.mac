@@ -1,0 +1,1600 @@
+; =========================================================================
+; production.mac - the S6 build loop: the ConYard produces a building.
+;
+; Faithful to the cartridge's build tick (spec S6 section C), mirrored by
+; tools/s6_model.py which verify cross-checks:
+;   * a build counts down from buildTime << 8 in 1/256 build ticks; each
+;     build tick (S1: every tickStructureStructure = 30 game ticks) pays
+;     buildCredits*256/buildTime (math_div_shl8) plus the 1/256 remainder
+;     carried in S_BCREM, pays min(slice, credits), and takes away the
+;     builder's speed - 256 at full health;
+;   * a house with some credits pays what it has and progresses at full
+;     speed; 0 credits whose slice rounds to 0 also progresses; 0 credits
+;     with a paying slice puts the structure onHold (S_FLAGS2 bit 0),
+;     which any credit arriving later clears ($00C3A8);
+;   * at countdown 0 the cartridge sets state 2 and waits for a manual
+;     placement - as built: the blueprint (MIS_BSTAMP) is laid on the map
+;     as a ghost at the ring scan's first valid anchor and follows the
+;     cursor over valid cells; ФИКС places it there (FILL_STRUCT), АР2
+;     over the ConYard cancels with the whole S_PAID refund (MD rule).
+;   * the item flow is the cartridge's menu: A (ФИКС) on the player's
+;     idle ConYard opens the build menu (a status-bar text panel - the
+;     clock stops while it is open); up/down pick, A builds (prerequisite
+;     H_BUILT & req == req, duplicates allowed), АР2 backs out.
+;
+; v1 scope: speed is a constant 256 (damage does not slow production),
+; H_BUILT is a per-house word (the cartridge's is a 19-bit long, per
+; side for the computer), and only the ConYard builds (types 9 and 12).
+; The touch-base requirement (struct_check_location's 16-around table) is
+; not enforced and no construction-site animation is drawn (the progress
+; readout stands in for it).
+;
+; Assembly notes: every label here is NAMED - macro11's numeric N$ local
+; labels expand to N$<lsb> and lsb bumps at every named label definition,
+; so a named label between a reference and its N$ definition breaks the
+; branch ("Bad branch target").  And a conditional branch only reaches
+; +-127 words: the long exits go through JMP (full range), guarded by an
+; inverted near branch (PD_C*/PL_T* trampolines).
+; =========================================================================
+
+PROD_DIV = 30.			; game ticks per build tick (S1: S1's
+				; tickStructureStructure is 30)
+PALACE_TYPE = 2.		; Palace (free repair per S6)
+CONYARD_TYPE = 8.		; Construction Yard
+WIND_TYPE = 9.			; Windtrap (repair updates power)
+BARRACKS_TYPE = 10.		; Barracks (Atr/Ord infantry)
+STARPORT_TYPE = 11.		; Starport (CHOAM market + Frigate delivery, M6+)
+WOR_TYPE = 7.			; WOR (Hark/Ord troopers)
+LFACT_TYPE = 3.			; Light Factory (Trike/Raider/Quad)
+HFACT_TYPE = 4.			; Heavy Factory (Tank/Harv/Launcher/Siege/Special)
+HITECH_TYPE = 5.		; Hi-Tech Factory (Carryall)
+REPAIR_TYPE = 13.		; Repair Facility (3x2 vehicle repair bay, M5+)
+WALL_TYPE = 14.			; Wall (1x1 terrain tile)
+TURRET_TYPE = 15.		; Gun Turret (range 5, dmg 20)
+RTURRET_TYPE = 16.		; Rocket Turret (range 7, dmg 30)
+MCV_TYPE = 17.			; Mobile Construction Vehicle (deploys -> ConYard)
+
+; SET_BUILT - R1 = structure type (0..18), R4 = house record: set bit R1 in
+; 32-bit H_BUILT (0..15) / H_BUILTH (16..18).  Preserves R0,R2,R4.  Clobbers R1,R5.
+SET_BUILT:
+		MOV	R4,R3
+		CMP	R1,#16.
+		BLT	1$
+		SUB	#16.,R1
+		TST	(R3)+
+1$:		MOV	#1,R5
+		ASH	R1,R5
+		BIS	R5,H_BUILT(R3)
+		RETURN
+
+PROD_INIT:
+		MOV	#1,PROG_DIRTY
+		JSR	R5,FOR_STRUCTS
+		.WORD	PI_ONE
+		RETURN
+PI_ONE:		CALL	OBJ_HOUSE_OF
+		MOVB	O_TYPE(R0),R1
+		BR	SET_BUILT
+
+; FACT_COUNT - R1 = factory O_TYPE (7/10/3) -> R1 = number of items in MIS_FACT
+; matching that factory type.  4 B items: word0 ft|ut<<4|time<<9.
+; Preserves R0.  Clobbers R2,R3,R4.
+FACT_COUNT:
+		MOV	R1,R4
+		CLR	R1
+		MOV	#MIS_FACT,R2
+		MOV	(R2)+,R3		; total MIS_FACT entries
+		BEQ	FC_RET
+		MOV	R4,-(SP)
+FC_LP:		MOVB	(R2),R4
+		BIC	#177760,R4		; ft low nibble
+		CMP	R4,(SP)
+		BNE	FC_NX
+		INC	R1
+FC_NX:		CMP	(R2)+,(R2)+		; +4 B (word-aligned MIS_FACT entry)
+		SOB	R3,FC_LP
+		TST	(SP)+
+FC_RET:		RETURN
+
+; (YARD_CAN_REP, MENU_BASE_CNT, MENU_ITEM_CNT live in ov_menu.mac for M7-0 RAM.)
+
+; TOGGLE_REPAIR - R0 = player structure: toggle SF_REPAIR on/off.
+; Refuses with SFX_ERROR if undamaged or house has 0 credits (except Palace).
+; Returns R0 = 1 (click consumed).  Clobbers R0-R5.
+TOGGLE_REPAIR:
+		BIT	#SF_REPAIR,S_FLAGS2(R0)
+		BEQ	TR_ON
+		BIC	#SF_REPAIR,S_FLAGS2(R0)
+		CALL	HOV_INV		; refresh status bar row 2
+		CALL	SFX_CLK
+		BR	TR_RET
+TR_ON:		CALL	CMB_ST_OF
+		CMP	O_HP(R0),(R1)		; true type_hp (MD S6 $00C0D2)
+		BGE	TR_ERR
+		CMPB	O_TYPE(R0),#PALACE_TYPE
+		BEQ	TR_SET
+		CALL	OBJ_HOUSE_OF		; preserves R0
+		TST	H_CREDITS(R4)
+		BEQ	TR_ERR
+TR_SET:		BIS	#SF_REPAIR,S_FLAGS2(R0)
+		CALL	HOV_INV		; refresh status bar row 2
+		CALL	SFX_SEL
+		BR	TR_RET
+TR_ERR:		CALL	SFX_ERR
+TR_RET:		MOV	#1,R0
+		RETURN
+
+; BUILD_START - A (FIRE) edge over any player structure opens the resident
+; structure modal (MENU_OPEN = 1, MENU_YARD = structure) for building, unit
+; production, Starport CHOAM, ConYard Place/Cancel, Palace Launch, Repair Bay
+; Eject, and Repair/Stop Repair (never silently toggles repair on single click).
+; When a unit is selected, clicking a non-builder (Refinery/Repair Bay/etc.)
+; falls through to FIRE_CLICK so unit docking/move orders work cleanly.
+; Returns R0 = 1 if click handled, 0 otherwise.  Clobbers R0-R5.
+BUILD_START:
+		CALL	STRUCT_AT_CURSOR
+		TST	R0
+		BEQ	BS_NO
+		TST	SELECTED
+		BMI	BS_OPEN			; no unit selected -> always open modal
+		MOV	R0,-(SP)
+		CALL	YARD_IS_BUILDER
+		MOV	(SP)+,R0
+		TST	R1
+		BEQ	BS_NO			; unit selected on non-builder -> FIRE_CLICK
+BS_OPEN:	MOV	R0,MENU_YARD
+		CALL	MENU_IS_BLD		; idle builder (Mode A)?
+		BNE	BS_GO
+		CALL	MENU_BUILD_ACTS		; Mode B: R1 = actions (incl EXIT)
+		CMP	R1,#2			; >= 1 real action besides EXIT?
+		BLT	BS_NO
+BS_GO:		CLR	MENU_SEL
+		MOV	#1,MENU_OPEN
+		CALL	SFX_CLK
+		MOV	#1,R0
+		RETURN
+BS_NO:		CLR	R0
+		RETURN
+
+; (YARD_ITEM_OK & FACT_ITEM_OK live in RAM0-cached ov_menu.mac alongside their sole callers.)
+
+; UNIT_CAP_OK - B3-16 S2/S6: R0 = factory/Starport, R1 = unit type (0..17) ->
+; R1 = 1 ok (Z=0), 0 capped or pool full (Z=1; R3 = 0 when the house is at its
+; own H_MAXUNIT).  Preserves R0,R2.  Clobbers R1,R3-R5.
+UNIT_CAP_OK:
+		MOV	R2,-(SP)
+		MOV	R1,-(SP)		; save unit type
+		CALL	OBJ_HOUSE_OF		; R1 = house, R4 = house rec
+		CALL	HOUSE_UNIT_CNT		; R2 = house ground units, R3 = total slots
+		CALL	OBJ_OWN_PL		; (R1 clobbered)
+		BEQ	1$
+		ADD	#2,R3			; AI stops two slots early: the player can build
+1$:		MOV	(SP),R1			; unit type
+		CMP	R1,#2.			; Carryall (0) & Thopter (1) exempt from H_MAXUNIT
+		BLT	2$
+		CMP	R1,#18.
+		BGE	2$
+		TST	H_MAXUNIT(R4)
+		BEQ	2$
+		CMP	R2,H_MAXUNIT(R4)
+		BLT	2$
+		CLR	R3
+		BR	UCO_NO
+2$:		CMP	R3,#U_CAP
+		BGE	UCO_NO
+UCO_OK:		TST	(SP)+
+		MOV	(SP)+,R2
+		MOV	#1,R1
+		RETURN
+UCO_NO:		TST	(SP)+
+		MOV	(SP)+,R2
+		CLR	R1
+		RETURN
+
+; YARD_IS_BUILDER - R0 = player structure -> R1 = 1 if builder with >=1 item
+; (ConYard / Barracks / WOR / LightFactory / HeavyFactory / HiTech), else 0.
+; Preserves R0.  Clobbers R1-R4.
+YARD_IS_BUILDER:
+		MOVB	O_TYPE(R0),R1
+		CMP	R1,#CONYARD_TYPE
+		BEQ	YIB_YES
+		CMP	R1,#STARPORT_TYPE
+		BNE	1$
+		TST	CHOAM_N
+		BEQ	YIB_NO
+		TST	FRIG_BUSY
+		BEQ	YIB_YES
+		BR	YIB_NO
+1$:		MOV	#1,R2
+		ASH	R1,R2
+		BIT	#2270,R2		; bits 3(LF),4(HF),5(HiT),7(WOR),10(Bar)
+		BEQ	YIB_NO
+		CALL	FACT_COUNT		; R1 = item count (preserves R0)
+		TST	R1
+		BEQ	YIB_NO
+YIB_YES:	MOV	#1,R1
+		RETURN
+YIB_NO:		CLR	R1
+		RETURN
+
+; STRUCT_AT_CURSOR - R0 = any active player structure whose layout contains
+; the cursor cell, or 0.  Clobbers R0-R5.
+STRUCT_AT_CURSOR:
+		CALL	CUR_CELL
+		MOV	R0,R4
+		MOV	R1,R5
+		CALL	STRUCT_AT_SQ
+		TST	R0
+		BEQ	SA_NONE
+		CALL	OBJ_OWN_PL
+		BEQ	SA_RET
+SA_NONE:	CLR	R0
+SA_RET:		RETURN
+
+; BUILD_READY - R0 = the active placement ConYard (PC_YD) if still alive
+; and in state 2 (ready), else 0.  Clobbers R0.
+BUILD_READY:
+		MOV	PC_YD,R0		; M5: use the active placement ConYard
+		BEQ	1$
+		BIT	#1,O_FLAGS(R0)
+		BEQ	2$
+		CMPB	O_TYPE(R0),#CONYARD_TYPE
+		BNE	2$
+		CMP	S_STATE(R0),#2
+		BEQ	1$
+2$:		CLR	R0
+1$:		RETURN
+
+; AP2_PRESS - the B (ФИКС) edge, in priority:
+;   1. close the build menu;
+;   2. exit placement mode (GHOST_ON -> 0, keeping the ready building waiting
+;      in state 2 so the player can move units or press B on ConYard to refund);
+;   3. cancel an active/waiting build when cursor is over the player's builder;
+;   4. deselect the unit.  Clobbers R0-R5.
+AP2_PRESS:
+AP_PAL:		TST	PAL_TGT			; cancel Death Hand target-pick mode
+		BEQ	AP_0
+		CLR	PAL_TGT
+		JMP	SFX_CLK
+AP_0:		TST	GHOST_ON
+		BEQ	AP_1
+		CALL	GHOST_OFF
+		JMP	SFX_CLK
+AP_1:		CALL	STRUCT_AT_CURSOR	; over player struct? -> cancel/eject
+		TST	R0
+		BEQ	AP_DES
+		CALL	TRY_CANCEL
+		TST	R0
+		BNE	AP_END
+AP_DES:		MOV	#-1,SELECTED
+AP_END:		RETURN
+
+; TRY_CANCEL - R0 = player structure at cursor: stop repair / eject Repair
+; Facility vehicle / cancel active or waiting build with 100% refund.
+; Resident (Phase 3): zero disk I/O.  Returns R0 = 1 handled, 0 none.
+TRY_CANCEL:
+		BIT	#SF_REPAIR,S_FLAGS2(R0)
+		BEQ	TC_REP
+		BIC	#SF_REPAIR,S_FLAGS2(R0)
+		CALL	HOV_INV
+TC_CLK:		CALL	SFX_CLK
+TC_OK:		MOV	#1,R0
+		RETURN
+TC_REP:		CMPB	O_TYPE(R0),#REPAIR_TYPE
+		BNE	TC_BLD
+		CMP	S_STATE(R0),#2
+		BNE	TC_NO
+		MOVB	S_LINKED(R0),R1
+		BEQ	TC_NO
+		MOV	R0,PD_ST
+		MOV	R1,R0
+		CALL	UNIT_AT1
+		MOV	R0,R1
+		CALL	REP_RELEASE
+		TST	R0
+		BNE	TC_CLK
+		CALL	SFX_ERR			; bay exits boxed in & no Carryall
+		BR	TC_OK
+TC_BLD:		CMPB	O_TYPE(R0),#STARPORT_TYPE
+		BEQ	TC_NO
+		CALL	YARD_IS_BUILDER
+		TST	R1
+		BEQ	TC_NO
+		TST	S_STATE(R0)
+		BEQ	TC_NO
+		CALL	PROD_REFUND
+		BR	TC_CLK
+TC_NO:		CLR	R0
+		RETURN
+; PROD_REFUND - R0 = builder: refund S_PAID(R0) (clamped 32000) & clear build state.
+PROD_REFUND:
+		CALL	OBJ_HOUSE_OF
+		ADD	S_PAID(R0),H_CREDITS(R4)
+		CMP	H_CREDITS(R4),#32000.	; H4: cap below 32768 (16-bit signed safe)
+		BLOS	1$
+		MOV	#32000.,H_CREDITS(R4)
+1$:		JMP	PROD_CLR_ST		; H10: keep SF_REPAIR, clear build/upg
+
+; HOUSE_OF - R1 = house id (0..5) -> R4 = &HOUSES[R1].  Preserves R0-R3,R5.
+HOUSE_OF:
+		MOV	R1,R4
+		ASH	#3,R4		; 8*h
+		ADD	R1,R4		; 9*h
+		ASL	R4		; 18*h = H_STRIDE
+		ADD	#HOUSES,R4
+		RETURN
+
+; STRUCT_FSM_TICK - unified 30-tick structure state machine (called by BATTLE_SCHED).
+STRUCT_FSM_TICK:
+		MOV	#1,PROG_DIRTY	; refresh status bar builder %/READY once per 30 ticks
+		INC	PAL_HALF	; toggles every 30 ticks -> 60-tick Palace cadence
+		BIT	#1,PAL_HALF
+		BNE	PT_NC
+		CALL	CHOAM_TICK	; M6-4: 60-tick CHOAM price/stock timers
+PT_NC:		JSR	R5,FOR_STRUCTS
+		.WORD	STRUCT_FSM_ONE
+PT_9:		RETURN
+STRUCT_FSM_ONE:
+		MOV	R0,-(SP)
+		; 1) 60-tick Palace recharge & Starport delivery (even PAL_HALF)
+		BIT	#1,PAL_HALF
+		BNE	PT_NP
+		CMPB	O_TYPE(R0),#PALACE_TYPE
+		BNE	PT_SP
+		TST	S_STATE(R0)
+		BNE	PT_NP
+		CALL	PAL_TICK
+		BR	PT_NR
+PT_SP:		CMPB	O_TYPE(R0),#STARPORT_TYPE
+		BNE	PT_NP
+		CMP	S_STATE(R0),#1
+		BNE	PT_NP
+		CALL	STARPORT_TICK
+PT_NR:		MOV	(SP),R0
+PT_NP:		TST	S_STATE(R0)
+		BNE	1$
+		BIT	#SF_REPAIR,S_FLAGS2(R0)
+		BEQ	2$
+1$:		CALL	PROD_ONE
+2$:		MOV	(SP)+,R0
+		BIT	#1,O_FLAGS(R0)		; still active?
+		BEQ	PT_9
+		JMP	AIF_ONE			; enemy AI repair/Palace/rebuild/factory
+
+; PROD_ONE - R0 = structure record: one build tick (cartridge S6 priority:
+; A upgrading -> B repairing -> D Repair Facility vehicle -> C producing).
+; Clobbers R0-R5.
+PROD_ONE:
+		MOV	R0,PD_ST
+		CALL	OBJ_HOUSE_OF		; R4 = house record
+		MOV	R4,PD_HH
+		BIT	#SF_UPG,S_FLAGS2(R0)	; S6 Sec A: Upgrading > Repairing > Producing!
+		BNE	PD_UPG
+		BIT	#SF_REPAIR,S_FLAGS2(R0)
+		BEQ	PD_NREP
+		JMP	PROD_REPAIR
+PD_NREP:	CMPB	O_TYPE(R0),#REPAIR_TYPE
+		BNE	PD_NP2
+		JMP	PROD_REP_VEH
+PD_NP2:		CMPB	O_TYPE(R0),#PALACE_TYPE
+		BEQ	PD_END			; Palace S_STATE=1 is specialReady
+		CMPB	O_TYPE(R0),#STARPORT_TYPE
+		BEQ	PD_END			; Starport S_STATE=1 ticked above
+PD_UPG:		CMP	S_STATE(R0),#1
+		BNE	PD_END			; idle or waiting-ready
+		TST	S_COUNTDN(R0)		; already 100% paid (spawn blocked by unit cap)?
+		BEQ	PD_C4			; retry spawn without re-charging credits!
+		; onHold resume: any credits clear it ($00C3A8)
+		MOV	H_CREDITS(R4),R5
+		BIT	#1,S_FLAGS2(R0)
+		BEQ	PD_C3
+		TST	R5
+		BEQ	PD_END			; still on hold: no progress
+		BIC	#1,S_FLAGS2(R0)
+PD_C3:		; --- the slice: cost = buildCredits*256/buildTime ---
+		MOV	S_OBJTYPE(R0),R1
+		BIT	#SF_UPG,S_FLAGS2(R0)	; M7-3 S6: structure upgrade?
+		BEQ	PD_C3N
+		CALL	CMB_ST_TY
+		MOV	2(R1),R2		; buildCredits
+		ASR	R2			; 50% total cost over 10 ticks
+		MOV	#10.,R3
+		BR	PD_CD
+PD_C3N:		BIT	#SF_UNIT,S_FLAGS2(R0)	; unit factory build?
+		BNE	PD_CU
+		CALL	CMB_ST_TY
+		MOV	2(R1),R2		; buildCredits
+		MOV	10.(R1),R3		; buildTime (DECIMAL dot!)
+		BR	PD_CD
+PD_CU:		CALL	CMB_OF
+		MOV	6(R1),R2		; unit buildCredits
+		MOVB	11.(R1),R3		; unit buildTime in CMB_UNIT+11 (0..26 < 128)
+PD_CD:		CALL	DIV_SHL8		; R0 = cost (halving while b > 255)
+		MOV	#256.,PD_SPD		; human speed = 256
+		MOV	R0,R2			; base cost slice
+		MOV	PD_ST,R0
+		CALL	OBJ_OWN_PL		; human house? (preserves R0,R2)
+		BEQ	PD_CS
+		MOV	FE_MISSION,R1		; S6 AI campaign build speed: min(256, m*20+75)
+		MUL	#20.,R1			; odd dest R1 -> 20 * FE_MISSION
+		ADD	#75.,R1
+		CMP	R1,#256.
+		BGE	PD_CS
+		MOV	R1,PD_SPD
+		MOV	R1,R0			; R0 = AI speed (<256), R2 = base cost
+		CALL	MUL_SHR8		; R1 = (base_cost * speed + 80) >> 8
+		MOV	R1,R2
+PD_CS:		MOV	R2,R3
+		MOV	PD_ST,R0		; the record
+		ADD	S_BCREM(R0),R3		; R3 = cost + carried remainder
+		MOV	R3,R2
+		ASH	#-8.,R2			; R2 = pay = cost >> 8
+		MOV	PD_HH,R4
+		MOV	H_CREDITS(R4),R5	; credits
+		BEQ	PD_2
+		BIT	#SF_UPG,S_FLAGS2(R0)	; S6 Sec A: upgrades require full pay (no leniency!)
+		BNE	PD_2
+		CMP	R2,R5			; Section C leniency: pay >= credits?
+		BLT	PD_2
+		MOV	R5,R2			; pay what it has
+PD_2:		CMP	R2,R5			; pay > credits -> wait without advancing!
+		BLE	PD_3
+		BIS	#1,S_FLAGS2(R0)		; onHold: stop, wait for money
+PD_END:		RETURN
+PD_3:		BIC	#177400,R3		; & $FF
+		MOV	R3,S_BCREM(R0)		; the remainder carries
+		SUB	R2,R5
+		MOV	R5,H_CREDITS(R4)
+		ADD	R2,S_PAID(R0)		; the cancel refunds what was paid
+		MOV	S_COUNTDN(R0),R1
+		SUB	PD_SPD,R1
+		BPL	PD_4
+		CLR	R1
+PD_4:		MOV	R1,S_COUNTDN(R0)
+		BNE	PD_END			; still building
+		; --- complete: upgrade / unit factory / ConYard ready ---
+PD_C4:		BIT	#SF_UPG,S_FLAGS2(R0)
+		BEQ	PD_C4N
+		JMP	UPGRADE_DONE		; M7-3 S6: resident upgrade complete
+PD_C4N:		BIT	#SF_UNIT,S_FLAGS2(R0)
+		BNE	SPAWN_UNIT_FACT
+		CALL	OBJ_OWN_PL
+		BNE	PD_AIC
+		CLR	S_BCREM(R0)
+		MOV	#2,S_STATE(R0)
+		JMP	GHOST_START		; R0 = the player yard
+PD_AIC:		JMP	AI_REB_PLACE		; M6-5/Phase 3 resident (R0 = yard)
+
+; ---- SPAWN_UNIT_FACT: spawn completed unit from factory R0 ----
+SPAWN_UNIT_FACT:
+		MOV	R0,PD_ST
+		MOV	S_OBJTYPE(R0),R1
+		CALL	UNIT_CAP_OK		; enforce H_MAXUNIT & U_CAP
+		BNE	SUF_CAP_OK
+		; No room: the unit waits in the factory.  If the pool is the limit,
+		; the AI sends out one garrison unit instead, once per finished unit
+		; (S_PAID marks it).
+		TST	R3
+		BEQ	SUF_NO
+		MOV	PD_ST,R0
+		CALL	OBJ_OWN_PL		; R1 = house
+		BEQ	SUF_NO
+		TST	S_PAID(R0)
+		BEQ	SUF_NO
+		CLR	S_PAID(R0)
+		JMP	GARRISON_OUT
+SUF_CAP_OK:	CALL	FIND_SPAWN_SQ
+		BMI	SUF_NO
+		MOV	R0,HE_SQ		; save spawn cell
+		CALL	OBJ_ALLOC		; R0 = new unit slot (or 0 full)
+		TST	R0
+		BEQ	SUF_NO
+		MOV	PD_ST,R1
+		MOV	S_OBJTYPE(R1),R2
+		MOVB	O_HOUSE(R1),R3
+		MOV	HE_SQ,R1
+		CALL	UNIT_INIT		; sets type, house, max HP, pos, U_SEEN; Z=1 iff player
+		MOVB	#128.,U_FACE(R0)	; face South out of factory (note: MOVB clobbers Z!)
+		MOVB	#ACT_HUNT,U_ACTION(R0)
+		CMP	R3,MIS_HEADER+10.
+		BNE	1$
+		MOVB	#ACT_GUARD,U_ACTION(R0)
+1$:		CMPB	O_TYPE(R0),#1		; Carryall (0) & Thopter (1) (both player & AI!)
+		BGT	2$
+		MOVB	#ACT_STOP,U_ACTION(R0)
+		MOVB	O_TYPE(R0),U_AMOUNT(R0)	; Carryall=0; Thopter=1 (break-off first, unit.emc:1624)
+2$:		CALL	UNFOG_UNIT		; gates on OBJ_IS_PL internally
+		MOV	PD_ST,R0
+		BR	PROD_CLR_ST
+SUF_NO:		RETURN
+
+; PROD_CLR_ST - clear active build state on structure R0 (preserves R0, keeps SF_REPAIR).
+PROD_CLR_ST:	MOV	#1,PROG_DIRTY
+		CMP	S_STATE(R0),#2
+		BNE	1$
+		CALL	CY_REDRAW_RDY		; erase READY badge on ConYard
+1$:		CLR	S_STATE(R0)
+		MOV	#-1,S_OBJTYPE(R0)
+		CLR	S_PAID(R0)
+		CLR	S_BCREM(R0)
+		BIC	#<1+SF_UNIT+SF_UPG>,S_FLAGS2(R0)
+		RETURN
+; CY_REDRAW_RDY - dirty 2x2 ConYard R0 & refresh hover bar so READY badge updates.
+; Preserves R0; clobbers R1-R5.
+CY_REDRAW_RDY:	MOV	R0,-(SP)
+		CALL	OBJ_XY			; R1=ax, R2=ay
+		MOV	R1,R0
+		MOV	R2,R1
+		MOV	R0,R2
+		INC	R2
+		MOV	R1,R3
+		INC	R3
+		CALL	DIRTY_RECT
+		CALL	HOV_INV
+		MOV	(SP)+,R0
+		BIS	#4,O_FLAGS(R0)
+		RETURN
+; PROD_START - start build on R0: R3=objtype, R1=countdn, R2=S_FLAGS2 BIS mask.
+PROD_START:	CALL	PROD_CLR_ST
+		MOV	R3,S_OBJTYPE(R0)
+		MOV	R1,S_COUNTDN(R0)
+		BIS	R2,S_FLAGS2(R0)
+		INC	S_STATE(R0)
+		RETURN
+
+; ---- UPGRADE_DONE: R0 = structure whose 10-tick upgrade completed ----
+; Increments S_UPG (Ordos HeavyFactory skips 2->3); morphs Ordos Barracks lvl 2
+; into WOR (7, 800 HP) and LightFactory lvl 2 into HeavyFactory (4, 1200 HP).
+UPGRADE_DONE:
+		MOV	R0,PD_ST
+		CALL	PROD_CLR_ST
+		CALL	HOV_INV
+		INC	S_UPG(R0)
+		MOVB	O_TYPE(R0),R1
+		CMP	R1,#HFACT_TYPE		; Ordos HeavyFactory skips lvl 2 -> 3
+		BNE	1$
+		CMPB	O_HOUSE(R0),#2
+		BNE	9$
+		CMP	S_UPG(R0),#2
+		BNE	9$
+		INC	S_UPG(R0)
+		BR	9$
+1$:		CMP	R1,#BARRACKS_TYPE	; Ordos Barracks lvl 2 -> morph to WOR
+		BNE	2$
+		CMP	S_UPG(R0),#2
+		BLT	9$
+		MOV	#WOR_TYPE,R2
+		MOV	#800.,R3
+		BR	3$
+2$:		CMP	R1,#LFACT_TYPE		; LightFactory lvl 2 -> morph to HeavyFactory
+		BNE	9$
+		CMP	S_UPG(R0),#2
+		BLT	9$
+		MOV	#HFACT_TYPE,R2
+		MOV	#1200.,R3
+3$:		MOVB	R2,O_TYPE(R0)
+		CLR	S_UPG(R0)
+		BIC	#SF_REPAIR,S_FLAGS2(R0)	; morphed building starts at full HP (no stale REPAIR)
+		MOV	R3,O_HP(R0)
+		MOV	R3,S_HPMAX(R0)
+		; H6: restamp morphed structure's MIS_BSTAMP tiles into MAP_ICON!
+		MOV	R2,-(SP)
+		CALL	OBJ_CELL
+		MOV	R1,FS_AN		; anchor cell (ay*64+ax)
+		MOV	(SP)+,R3		; morphed O_TYPE
+		CALL	BS_FIND
+		CALL	FS_STAMP
+		CALL	PROD_REBUILD_BUILT	; H6: clear stale old bit + set new bit
+		CALL	STORAGE_RECOUNT
+9$:		JMP	SFX_SEL
+
+; PROD_REBUILD_BUILT - clear H_BUILT/H_BUILTH for all 6 houses and recompute
+; from active STRUCTS (called from UPGRADE_DONE and STRUCT_DIE).
+PROD_REBUILD_BUILT:
+		MOV	#HOUSES,R0
+		MOV	#6.,R1
+PRB_L:		CLR	H_BUILT(R0)
+		CLR	H_BUILTH(R0)
+		ADD	#H_STRIDE,R0
+		SOB	R1,PRB_L
+		JMP	PROD_INIT
+
+; STRUCT_DIM_R - R1 = structure type (0..18) -> R1 = w, R2 = h (cells).
+; Preserves R0,R3,R4,R5.  20 B LUT avoids hardware MUL #14 on every lookup.
+STRUCT_DIM_R:
+		BIC	#177400,R1
+		MOVB	ST_DIM_T(R1),R2		; packed (h<<4)|w (all <= 063 octal)
+		MOV	R2,R1
+		BIC	#177774,R1		; w (1..3)
+		ASH	#-4,R2			; h (1..3)
+		RETURN
+ST_DIM_T:	.BYTE	17.,34.,51.,35.,35.,34.,34.,34.,34.,34.
+		.BYTE	34.,51.,35.,35.,17.,17.,17.,34.,34.,0
+
+; STRUCT_DIM - R1 = structure type -> PL_W, PL_H = layout width/height
+; in cells.  Preserves R0,R3,R4,R5.  Clobbers R1,R2.
+STRUCT_DIM:
+		CALL	STRUCT_DIM_R
+		MOV	R1,PL_W
+		MOV	R2,PL_H
+		RETURN
+
+; ST_ADD_DIM - R0 = structure record, R3 = sx, R4 = sy -> R3 += sw, R4 += sh.
+; Preserves R0,R5.  Clobbers R1,R2.
+ST_ADD_DIM:
+		MOVB	O_TYPE(R0),R1
+		CALL	STRUCT_DIM_R
+		ADD	R1,R3			; sx + sw
+		ADD	R2,R4			; sy + sh
+		RETURN
+
+; STRUCT_AT_SQ - R4 = tx, R5 = ty -> R0 = active STRUCTS ptr covering (tx,ty)
+; (or 0 if none).  Preserves R4, R5.  Clobbers R0, R1, R2, R3.
+STRUCT_AT_SQ:
+		MOV	#STRUCTS,R0
+		MOV	#MAX_STRUCT,R2
+SAS_L:		BIT	#1,O_FLAGS(R0)
+		BEQ	SAS_N
+		MOVB	O_POSX+1(R0),R3		; sx
+		NEG	R3
+		ADD	R4,R3			; dx = tx - sx
+		CMP	R3,#3.			; coarse 3x3 reject (all structs <= 3x3!)
+		BHIS	SAS_N
+		MOVB	O_POSY+1(R0),R1		; sy
+		NEG	R1
+		ADD	R5,R1			; dy = ty - sy
+		CMP	R1,#3.
+		BHIS	SAS_N
+		MOV	R2,-(SP)
+		MOV	R1,-(SP)		; (SP) = dy
+		MOVB	O_TYPE(R0),R1
+		CALL	STRUCT_DIM_R		; R1=w, R2=h (preserves R0,R3,R4,R5)
+		CMP	R3,R1			; dx < w?
+		BGE	SAS_NO
+		CMP	(SP),R2			; dy < h?
+		BGE	SAS_NO
+		CMP	(SP)+,(SP)+		; drop dy + saved R2
+		RETURN
+SAS_NO:		TST	(SP)+
+		MOV	(SP)+,R2
+SAS_N:		ADD	#S_STRIDE,R0
+		SOB	R2,SAS_L
+		CLR	R0
+		RETURN
+
+; CHECK_CELL - PL_SX/PL_SY = map cell -> R0 = 1 buildable / 0 blocked.
+; Checks:
+;   1. on the 32x32 map;
+;   2. buildable landscape (building bit: rock 4/5, concrete 10., rubble 13.);
+;   3. no active structure in STRUCTS covers (PL_SX, PL_SY);
+;   4. no active ground unit (skipping docked Harvesters and bullets) stands
+;      on or is stepping into (PL_SX, PL_SY).
+; Clobbers R0-R5.
+CHECK_CELL:
+		CMP	PL_SX,MIS_MAP_W		; unsigned: rejects <0 and >=W
+		BHIS	CC_NO
+		MOV	PL_SY,R1
+		CMP	R1,MIS_MAP_W
+		BHIS	CC_NO
+		; --- buildable landscape (4, 5, 10., 13. - DECIMAL dots!) ---
+		ASH	#6,R1
+		ADD	PL_SX,R1
+		MOV	R1,-(SP)		; save sq for UNIT_OCC
+		CALL	LAND_AT_SQ
+		CMP	R1,#4.
+		BEQ	CC_STR
+		CMP	R1,#5.
+		BEQ	CC_STR
+		CMP	R1,#10.
+		BNE	CC_RBL
+		CMP	PL_TYPE,#1		; Slab (0) / Slab4 (1) cannot stack on Slab
+		BLE	CC_NO1
+		CMP	PL_TYPE,#CONYARD_TYPE	; MCV deploy: reject enemy GEN slabs
+		BNE	CC_STR
+		MOV	(SP),R1
+		CMPB	MAP_ICON(R1),MIS_SLAB_IC
+		BNE	CC_NO1
+		BR	CC_STR
+CC_RBL:		CMP	R1,#13.
+		BEQ	CC_STR
+CC_NO1:		TST	(SP)+
+CC_NO:		CLR	R0
+		RETURN
+		; --- no overlap with any active structure ---
+CC_STR:		MOV	PL_SX,R4
+		MOV	PL_SY,R5
+		CALL	STRUCT_AT_SQ
+		TST	R0
+		BNE	CC_NO1
+		; --- no overlap with any active ground unit (current or dest) ---
+		MOV	(SP)+,R0		; sq
+		MOV	CC_SKP,R1		; 0 = any unit blocks, -1 = not enemy infantry
+		CALL	UNIT_OCC
+		BNE	CC_NO
+		BR	CT_YES
+
+; CHECK_TOUCH - PL_CX/PL_CY = candidate anchor, PL_W/PL_H = candidate dims:
+; R0 = 1 iff at least one active player structure touches the candidate's
+; 1-cell Chebyshev ring (identical to S6 struct_check_location's 16-around
+; table: sx <= cx+cw && cx <= sx+sw && sy <= cy+ch && cy <= sy+sh).
+; Clobbers R0-R5.
+CHECK_TOUCH:
+		MOV	PL_CX,R1
+		ADD	PL_W,R1
+		MOV	R1,PL_X1		; cx + cw
+		MOV	PL_CY,R1
+		ADD	PL_H,R1
+		MOV	R1,PL_Y1		; cy + ch
+		MOV	#STRUCTS,R0
+		MOV	#MAX_STRUCT,R5		; R5 preserved by OBJ_OWN_PL & ST_ADD_DIM!
+CT_L:		BIT	#1,O_FLAGS(R0)
+		BEQ	CT_N
+		CALL	OBJ_OWN_PL
+		BNE	CT_N			; enemy structures don't connect
+		MOVB	O_POSX+1(R0),R3; sx
+		CMP	R3,PL_X1		; sx > cx + cw?
+		BGT	CT_N
+		MOVB	O_POSY+1(R0),R4; sy
+		CMP	R4,PL_Y1		; sy > cy + ch?
+		BGT	CT_N
+		CALL	ST_ADD_DIM
+		CMP	PL_CX,R3		; cx > sx + sw?
+		BGT	CT_N
+		CMP	PL_CY,R4		; cy > sy + sh?
+		BGT	CT_N
+CT_YES:		MOV	#1,R0			; touches player base!
+		RETURN
+CT_N:		ADD	#S_STRIDE,R0
+		SOB	R5,CT_L
+		; Also accept the player's own Concrete/Wall tiles (base universal
+		; tile indices) in the footprint/ring; enemy GEN variants use
+		; distinct tile indices so CHECK_TOUCH rejects them.
+		CMP	PL_X1,MIS_MAP_M1
+		BLE	CT_T1
+		MOV	MIS_MAP_M1,PL_X1
+CT_T1:		CMP	PL_Y1,MIS_MAP_M1
+		BLE	CT_T2
+		MOV	MIS_MAP_M1,PL_Y1
+CT_T2:		MOV	PL_CX,R5
+		DEC	R5
+		BGE	CT_T3
+		CLR	R5			; R5 = x0
+CT_T3:		MOV	PL_CY,R3
+		DEC	R3
+		BGE	CT_TY
+		CLR	R3			; R3 = y
+CT_TY:		CMP	R3,PL_Y1
+		BGT	CT_NO
+		MOV	R3,R0
+		ASH	#6,R0
+		ADD	R5,R0
+		ADD	#MAP_ICON,R0		; hoist row ptr out of X loop
+		MOV	R5,R2			; R2 = x
+CT_TX:		CMP	R2,PL_X1
+		BGT	CT_NY
+		CMPB	(R0),MIS_SLAB_IC	; player's own Concrete Slab
+		BEQ	CT_YES
+		CMPB	(R0)+,MIS_WALL_IC	; player's own Wall
+		BEQ	CT_YES
+		INC	R2
+		BR	CT_TX
+CT_NY:		INC	R3
+		BR	CT_TY
+CT_NO:		CLR	R0
+		RETURN
+
+; EVAL_PLACE / CHECK_ANCHOR - PL_CX/PL_CY = candidate anchor, R3 = building
+; type: evaluates every cell of the w x h footprint plus base connectivity.
+; Sets PL_W, PL_H, PL_MASK (bit oy*PL_W+ox = 1 iff connected AND cell is
+; buildable, unveiled, and not enemy concrete), and returns R0 = 1 iff ALL
+; cells valid & connected.  Clobbers R0-R5.
+CHECK_ANCHOR:
+EVAL_PLACE:
+		MOV	R3,PL_TYPE
+		MOV	R3,R1
+		CALL	STRUCT_DIM		; sets PL_W, PL_H
+		CLR	PL_MASK
+		CALL	CHECK_TOUCH
+		MOV	R0,PL_ALL		; disconnected -> skip all w*h cell checks!
+		BNE	0$
+		RETURN
+0$:		MOV	#1,PL_BIT
+		MOV	#-1,CC_SKP		; player may build over enemy infantry
+		CLR	PL_OY
+EP_YL:		CMP	PL_OY,PL_H
+		BGE	EP_DONE
+		CLR	PL_OX
+EP_XL:		CMP	PL_OX,PL_W
+		BGE	EP_YN
+		MOV	PL_CX,R0
+		ADD	PL_OX,R0
+		MOV	R0,PL_SX
+		MOV	PL_CY,R0
+		ADD	PL_OY,R0
+		MOV	R0,PL_SY
+		CALL	CHECK_CELL		; checks bounds, land, structs, units
+		TST	R0
+		BEQ	EP_BAD
+		MOV	PL_SX,R0
+		MOV	PL_SY,R1
+		CMP	PL_TYPE,#1		; Slab/Slab4 can pave under fog
+		BLE	1$
+		CALL	FOG_TEST		; MD S6: buildings cannot be placed under fog
+		BEQ	EP_BAD
+		ASH	#6,R1
+		ADD	R0,R1
+		CMPB	MAP_ICON(R1),MIS_SLAB_IC ; player concrete -> always ok
+		BEQ	1$
+		CALL	LAND_AT_SQ		; enemy concrete (land 10 != MIS_SLAB_IC)?
+		CMP	R1,#10.
+		BEQ	EP_BAD
+1$:		BIS	PL_BIT,PL_MASK		; connected & cell valid: ok
+		BR	EP_NX
+EP_BAD:		CLR	PL_ALL
+EP_NX:		ASL	PL_BIT
+		INC	PL_OX
+		BR	EP_XL
+EP_YN:		INC	PL_OY
+		BR	EP_YL
+EP_DONE:	CMP	PL_TYPE,#1		; M7-3 S6: Slab4 (2x2) partial fit!
+		BNE	EP_RET
+		; Pass 1: check if >= 1 valid cell in PL_MASK touches own base
+		; (in a 2x2, all 4 cells are 8-adjacent, so any 1 touching cell
+		; connects all remaining valid cells in Pass 2 - exact MD rule!)
+		TST	PL_MASK
+		BEQ	EP_NO4
+		MOV	PL_CX,-(SP)
+		MOV	PL_CY,-(SP)
+		MOV	#1,PL_W
+		MOV	#1,PL_H
+		CLR	PL_ALL			; reuse as pass-1 hit flag
+		MOV	#1,PL_BIT
+		CLR	PL_OX			; cell index 0..3 (ox = i&1, oy = i>>1)
+EP4_LP:		BIT	PL_BIT,PL_MASK
+		BEQ	EP4_NX
+		MOV	PL_OX,R0
+		BIC	#177776,R0
+		ADD	2(SP),R0		; saved PL_CX + (i & 1)
+		MOV	R0,PL_CX
+		MOV	PL_OX,R0
+		ASR	R0
+		ADD	(SP),R0			; saved PL_CY + (i >> 1)
+		MOV	R0,PL_CY
+		CALL	CHECK_TOUCH
+		TST	R0
+		BEQ	EP4_NX
+		MOV	#1,PL_ALL
+EP4_NX:		ASL	PL_BIT
+		INC	PL_OX
+		CMP	PL_OX,#4.
+		BLT	EP4_LP
+		MOV	(SP)+,PL_CY
+		MOV	(SP)+,PL_CX
+		MOV	#2,PL_W
+		MOV	#2,PL_H
+		TST	PL_ALL
+		BNE	EP_RET
+EP_NO4:		CLR	PL_MASK
+		CLR	PL_ALL
+EP_RET:		MOV	PL_ALL,R0
+		RETURN
+
+; ---- Phase 3 resident placement, stamping & enemy rebuild (0 disk I/O) ----
+
+; PLACE_AT_CURSOR - R0 = ready player ConYard: validate & place building.
+; Returns R0 = new Refinery ptr (for HOUSE_ENSURE) or 0.
+PLACE_AT_CURSOR:
+		MOV	R0,PC_YD
+		CALL	CUR_CELL
+		MOV	R0,PL_CX
+		MOV	R1,PL_CY
+		MOV	PC_YD,R0
+		MOV	S_OBJTYPE(R0),R3
+		CALL	CHECK_ANCHOR
+		TST	R0
+		BEQ	PC_ERR
+		MOV	PL_CY,R1
+		ASH	#6,R1
+		ADD	PL_CX,R1
+		MOV	R1,PC_AN
+		MOV	PC_YD,R0
+		CALL	FILL_STRUCT
+		TST	R0
+		BEQ	PC_ERR
+		JSR	R5,SFX_I
+		.WORD	SFX_PLACE
+		MOV	R0,PC_NEW
+		CALL	GHOST_OFF
+		MOV	PC_NEW,R0
+		CMPB	O_TYPE(R0),#REF_TYPE
+		BEQ	PC_RET
+		CLR	R0
+PC_RET:		RETURN
+PC_ERR:		CALL	SFX_ERR
+		CLR	R0
+		RETURN
+
+; FILL_STRUCT - R0 = ConYard, PC_AN = anchor cell: place Slab/Slab4/Wall or
+; allocate & initialize new structure with slab-scaled HP & MIS_BSTAMP icons.
+FILL_STRUCT:
+		MOV	R0,FS_YD
+		MOV	PC_AN,FS_AN
+		MOV	S_OBJTYPE(R0),R1
+		BEQ	FS_SLAB
+		CMP	R1,#1
+		BEQ	FS_SL4
+		CMP	R1,#WALL_TYPE
+		BNE	FS_ALLOC
+		MOV	MIS_WALL_IC,R3
+		BR	FS_TERR
+FS_SL4:		; M7-3 S6: partial Slab4 placement - pave only valid bits in PL_MASK
+		MOV	#FS4_OFF,R5
+		MOV	#1,R2			; bit mask 1, 2, 4, 8
+FS4_LP:		MOVB	(R5)+,R4		; byte offset 0, 1, 64, 65 (< 128)
+		BIT	R2,PL_MASK
+		BEQ	FS4_NX
+		ADD	FS_AN,R4
+		MOVB	MIS_SLAB_IC,MAP_ICON(R4)
+		MOV	R2,-(SP)
+		MOV	R5,-(SP)
+		CALL	FS_DIRTY_SQ
+		MOV	(SP)+,R5
+		MOV	(SP)+,R2
+FS4_NX:		ASL	R2
+		CMP	R2,#16.
+		BLT	FS4_LP
+		MOV	#2,R2
+		BR	FS_TUNF
+FS4_OFF:	.BYTE	0,1,64.,65.
+		.EVEN
+FS_SLAB:	MOV	MIS_SLAB_IC,R3
+FS_TERR:	MOV	FS_AN,R4
+		MOVB	R3,MAP_ICON(R4)
+		CALL	FS_DIRTY_SQ
+		CALL	FCI_ALL			; a Wall lands on enemy infantry
+		MOV	#1,R2
+FS_TUNF:	MOV	FS_AN,R0
+		MOV	R0,R1
+		BIC	#177700,R0
+		ASH	#-6,R1
+		CALL	UNFOG_RADIUS
+		MOV	FS_YD,R0
+		JMP	PROD_CLR_ST		; returns R0 = FS_YD (nonzero)
+FS_ALLOC:	CALL	STRUCT_ALLOC		; zeroed slot, O_FLAGS=7, S_OBJTYPE=-1
+		TST	R0
+		BNE	FS_7
+		RETURN
+FS_7:		MOV	R0,FS_SL
+		MOV	FS_YD,R1
+		MOVB	S_OBJTYPE(R1),O_TYPE(R0)
+		MOVB	O_HOUSE(R1),O_HOUSE(R0)
+		MOV	FS_AN,R1
+		CALL	OBJ_SQ_XY
+		MOV	R0,R2			; OBJ_SQ_XY clobbers R2 -> reload after!
+		CALL	CMB_ST_OF
+		MOV	(R1),R1
+		MOV	R1,O_HP(R2)
+		MOV	R1,S_HPMAX(R2)
+		; B3-7 S6 struct_upgrade_by_mission ($0293C4) on player placement
+		CMPB	O_TYPE(R2),#LFACT_TYPE	; Harkonnen LightFactory starts lvl 1
+		BNE	FS_U0
+		TSTB	O_HOUSE(R2)
+		BNE	FS_U0
+		MOV	#1,S_UPG(R2)
+FS_U0:		MOVB	O_HOUSE(R2),R1
+		CMP	R1,MIS_HEADER+10.
+		BNE	FS_U1
+		MOVB	O_TYPE(R2),R0
+		CMP	R0,#HITECH_TYPE		; HiTech: +1 in M8-M9 (non-Hark)
+		BNE	2$
+		TST	R1
+		BEQ	FS_U1
+		CMP	FE_MISSION,#8.
+		BLT	FS_U1
+		MOV	#1,S_UPG(R2)
+		BR	FS_U1
+2$:		CMP	R0,#LFACT_TYPE		; LightFactory: M4->lvl 1, M5+->auto-morph HF!
+		BNE	FS_U1
+		CMP	FE_MISSION,#4.
+		BLT	FS_U1
+		BNE	3$
+		MOV	#1,S_UPG(R2)
+		BR	FS_U1
+3$:		MOVB	#HFACT_TYPE,O_TYPE(R2)
+		MOV	CMB_STRUCT+<4.*CMB_STRUCT_SZ>,R0
+		MOV	R0,O_HP(R2)		; full 1200 HP when placed on all 6 slabs
+		MOV	R0,S_HPMAX(R2)
+		MOV	FE_MISSION,R0
+		SUB	#5.,R0			; M5->+0, M6->+1, M7->+2, M8-9->+3
+		ADD	S_UPG(R2),R0		; Hark LF->HF started at +1
+		MOV	#3.,R3			; cap: 3 (Atreides/Harkonnen), 1 (Ordos)
+		CMP	R1,#2.
+		BNE	4$
+		MOV	#1,R3
+4$:		CMP	R0,R3
+		BLE	5$
+		MOV	R3,R0
+5$:		MOV	R0,S_UPG(R2)
+FS_U1:		MOV	FS_SL,R0		; B3-13 S4: newly built Palace starts S_COUNTDN=0
+		MOVB	O_TYPE(R0),R3		; use final type (after LF->HF auto-morph!)
+		CALL	BS_FIND
+		; M7-3 S6: initial building HP depends on concrete slabs underneath
+		MOV	PS_N,R3			; total layout cells S
+		BEQ	FS_SD
+		CLR	R2			; n_noslab counter
+		MOV	PS_PT,R0		; keep ptr in R0 (LAND_AT_SQ preserves R0!)
+		MOV	R3,R5
+FS_SC:		CLR	R1
+		BISB	(R0),R1
+		ADD	FS_AN,R1
+		CALL	LAND_AT_SQ
+		CMP	R1,#10.			; Concrete (land 10)?
+		BEQ	FS_SC1
+		INC	R2
+FS_SC1:		TST	(R0)+
+		SOB	R5,FS_SC
+		TST	R2			; all cells on concrete -> full HP!
+		BEQ	FS_ST
+		CALL	DIV_SHL8		; R0 = (n_noslab * 256) / S
+		MOV	FS_SL,R4
+		MOV	S_HPMAX(R4),R2
+		ASR	R2			; max_hp >> 1
+		CALL	MUL_SHR8		; R1 = ((max_hp >> 1) * frac + 80) >> 8
+		MOV	S_HPMAX(R4),R0
+		SUB	R1,R0
+		BGT	FS_SHP
+		MOV	#1,R0
+FS_SHP:		MOV	R0,O_HP(R4)
+FS_ST:		CALL	FS_STAMP
+FS_SD:		CALL	ST_REGISTER
+		MOV	FS_YD,R0
+		CALL	PROD_CLR_ST
+		MOV	FS_SL,R0
+		RETURN
+
+; ST_REGISTER - register newly placed structure FS_SL (H_BUILT, storage/power, unfog).
+ST_REGISTER:	MOV	FS_SL,R0
+		CALL	OBJ_HOUSE_OF
+		MOVB	O_TYPE(R0),R1		; use final type (after LF->HF auto-morph!)
+		CALL	SET_BUILT
+		CALL	STORAGE_RECOUNT
+		MOV	FS_SL,R0
+		JMP	UNFOG_STRUCT
+
+; BS_FIND - R3 = structure type -> PS_PT / PS_N in MIS_BSTAMP.
+; Compact format: count(w); per type type(b), n(b); n x (offset(b), icon(b)).
+BS_FIND:
+		MOV	#MIS_BSTAMP,R0
+		MOV	(R0)+,R2
+		BEQ	BSF_N
+BSF_L:		MOVB	1(R0),R5
+		CMPB	(R0),R3
+		BEQ	BSF_H
+		ASL	R5			; n * 2 B/entry
+		ADD	R5,R0
+		TST	(R0)+
+		SOB	R2,BSF_L
+BSF_N:		CLR	PS_N
+		RETURN
+BSF_H:		MOV	R5,PS_N
+		TST	(R0)+
+		MOV	R0,PS_PT
+		RETURN
+
+; FS_STAMP - stamp PS_N pairs at PS_PT anchored at FS_AN & dirty each tile.
+FS_STAMP:	TST	PS_N
+		BEQ	2$
+1$:		MOV	PS_PT,R1
+		CLR	R4
+		BISB	(R1)+,R4		; offset 0..130 (unsigned)
+		ADD	FS_AN,R4
+		MOVB	(R1)+,MAP_ICON(R4)
+		MOV	R1,PS_PT
+		CALL	FS_DIRTY_SQ
+		DEC	PS_N
+		BNE	1$
+; FCI_ALL - infantry standing on or stepping into a square that has just
+; become Wall/Structure is crushed: death FX, score & refs, no blast.
+2$:
+FCI_ALL:	JSR	R5,FOR_U32
+		.WORD	FCI_ONE
+		RETURN
+FCI_ONE:	BIT	#10,O_FLAGS(R0)		; skip hidden/carried/docked infantry!
+		BNE	9$
+		CALL	MOV_OF_U
+		TSTB	(R3)			; foot (movementType 0) only
+		BNE	9$
+		CALL	OBJ_CELL
+		CALL	FCI_T
+		BLOS	8$
+		TSTB	U_SPEED(R0)
+		BEQ	9$
+		MOVB	U_DESTX+1(R0),R1	; mid-step: the square it is entering
+		MOVB	U_DESTY+1(R0),R2
+		ASH	#6,R2
+		ADD	R2,R1
+		CALL	FCI_T
+		BHI	9$
+8$:		MOV	R0,UD_UNIT
+		JMP	UD_DIE_NOBL
+9$:		RETURN
+FCI_T:		CALL	LAND_AT_SQ		; C|Z = 1 if Wall (11) or Structure (12)
+		SUB	#11.,R1
+		CMP	R1,#1
+		RETURN
+
+; FS_DIRTY_SQ - R4 = sq (y<<6|x) -> DIRTY_TILE(x, y).
+FS_DIRTY_SQ:	MOV	R4,R0
+		JMP	DIRTY_SQ_R0
+
+; AI_REB_PLACE - R0 = enemy ConYard: place rebuilt structure at saved anchor.
+AI_REB_PLACE:
+		MOV	R0,FS_YD
+		MOVB	S_LINKED(R0),R1
+		BEQ	ARP_ID
+		DEC	R1
+		ASL	R1
+		ASL	R1
+		ADD	#AI_REB_TAB,R1
+		MOV	R1,-(SP)		; keep slot ptr across CHK_RECT
+		MOV	2(R1),R2
+		MOV	R2,PC_AN
+		MOV	R2,R1
+		BIC	#177700,R1
+		MOV	R1,PL_CX
+		ASH	#-6,R2
+		MOV	R2,PL_CY
+		MOV	S_OBJTYPE(R0),R1
+		MOV	R1,PL_TYPE
+		CALL	STRUCT_DIM
+		CALL	CHK_RECT
+		BEQ	ARP_BLK			; blocked: abandon if struct covers cell
+		MOV	FS_YD,R0
+		CALL	FILL_STRUCT		; R0 = new struct or 0 if STRUCTS pool full
+		TST	R0
+		BNE	ARP_CLR			; placed! (FILL_STRUCT called PROD_CLR_ST)
+ARP_WAIT:	TST	(SP)+
+		MOV	FS_YD,R0
+		RETURN				; S_STATE=1/S_COUNTDN=0 retries next tick
+ARP_BLK:	; Wait ONLY if a transient ground unit blocks (PL_SX, PL_SY);
+		; any structure OR Wall (land 11) / non-buildable terrain abandons!
+		MOV	PL_SY,R0
+		ASH	#6,R0
+		ADD	PL_SX,R0
+		CLR	R1
+		CALL	UNIT_OCC
+		BNE	ARP_WAIT		; transient unit on rubble: keep retrying
+		MOV	FS_YD,R0
+		CALL	PROD_REFUND		; MD S6: refund paid credits & free yard!
+ARP_CLR:	MOV	(SP)+,R1		; AI_REB_TAB slot ptr
+		MOV	FS_YD,R0
+		CLRB	S_LINKED(R0)
+		CLR	(R1)
+		CLR	2(R1)
+		RETURN
+ARP_ID:		MOV	FS_YD,R0
+		JMP	PROD_CLR_ST
+; CHK_RECT - check all PL_W x PL_H cells at (PL_CX, PL_CY) via CHECK_CELL.
+; Returns R0 = 1 (Z=0) if all pass, 0 (Z=1) on first blocked cell.
+CHK_RECT:	CLR	CC_SKP			; AI rebuild / MCV: any unit blocks
+		CLR	PL_OY
+CHR_YL:		CMP	PL_OY,PL_H
+		BGE	CHR_OK
+		CLR	PL_OX
+CHR_XL:		CMP	PL_OX,PL_W
+		BGE	CHR_YN
+		MOV	PL_CX,PL_SX
+		ADD	PL_OX,PL_SX
+		MOV	PL_CY,PL_SY
+		ADD	PL_OY,PL_SY
+		CALL	CHECK_CELL
+		TST	R0
+		BEQ	CHR_RT
+		INC	PL_OX
+		BR	CHR_XL
+CHR_YN:		INC	PL_OY
+		BR	CHR_YL
+CHR_OK:		MOV	#1,R0
+CHR_RT:		RETURN
+
+; ---- placement mode (state 2: green/red area cursor overlay) ----
+;
+; GHOST_ON = 1 while a ready building waits for placement.  MAP_ICON is
+; NEVER mutated until FILL_STRUCT places the real building; instead,
+; sprites.mac (DRAW_PLACE_CUR) draws a per-cell w x h valid/invalid area
+; cursor over the cursor's cell, and CURSOR_SYNC repairs its footprint
+; cleanly when it moves or exits placement mode.
+
+; GHOST_START - R0 = yard record, called when a build hits state 2 (PD_C4).
+GHOST_START:
+		TST	PAL_TGT			; Death Hand targeting active -> READY badge only!
+		BNE	1$
+		TST	GHOST_ON		; don't hijack an active 1st ConYard placement!
+		BNE	1$
+		MOV	R0,PC_YD
+		MOV	S_OBJTYPE(R0),GHOST_TYPE
+		MOV	#1,GHOST_ON
+		BIS	#4,CUR_FLAG
+1$:		JMP	CY_REDRAW_RDY		; show READY badge on ConYard + hover bar
+
+; GHOST_OFF - the ready building is gone (placed or cancelled): leave
+; placement mode; CURSOR_SYNC repairs the old area cursor footprint.
+GHOST_OFF:
+		CLR	GHOST_ON
+		CLR	PC_YD
+		BIS	#4,CUR_FLAG
+		RETURN
+
+PROD_CLK:	.WORD	0
+; Persistent placement/menu state (read across frames by sprites.mac/hud.mac)
+PL_W:		.WORD	0		; EVAL_PLACE: candidate layout dims
+PL_H:		.WORD	0
+PL_CX:		.WORD	0		; candidate anchor cell
+PL_CY:		.WORD	0
+PL_MASK:	.WORD	0		; per-cell validity bitmask (bit oy*w+ox)
+MENU_OPEN:	.WORD	0		; 1 while the build modal is up
+MENU_YARD:	.WORD	0		; the active builder structure
+MENU_SEL:	.WORD	0		; the selected item index
+MENU_WAS:	.WORD	0		; MENU_OPEN last pass (edge: redraw)
+PC_YD:		.WORD	0		; the ready yard record
+GHOST_ON:	.WORD	0		; 1 while placement mode is active
+GHOST_TYPE:	.WORD	0		; ready building's structure type
+PL_DX:		.WORD	0		; last drawn anchor cell x
+PL_DY:		.WORD	0		; last drawn anchor cell y
+PL_DW:		.WORD	0		; last drawn width (cells)
+PL_DH:		.WORD	0		; last drawn height (cells)
+PL_DMASK:	.WORD	0		; last drawn per-cell validity mask
+; Production intra-tick scratch aliases SPR_MSCRATCH+38..125
+PD_ST   = SPR_MSCRATCH+70.
+PD_HH   = SPR_MSCRATCH+72.
+PD_SPD  = SPR_MSCRATCH+74.		; PROD_ONE build speed (<=256)
+PL_TYPE = SPR_MSCRATCH+80.		; intra-EVAL_PLACE/MCV/AI_REB_PLACE only
+PC_AN   = SPR_MSCRATCH+102.
+PC_NEW  = SPR_MSCRATCH+104.
+HE_REF  = SPR_MSCRATCH+106.
+HE_HO   = SPR_MSCRATCH+108.
+HE_SQ   = SPR_MSCRATCH+110.
+FS_YD   = SPR_MSCRATCH+112.
+FS_AN   = SPR_MSCRATCH+114.
+BS_ST   = SPR_MSCRATCH+118.
+PR_MAX  = SPR_MSCRATCH+120.
+PR_U    = SPR_MSCRATCH+122.
+PAL_CNT = SPR_MSCRATCH+124.
+PL_X1   = SPR_MSCRATCH+38.
+PL_Y1   = SPR_MSCRATCH+40.
+PL_SX   = SPR_MSCRATCH+42.
+PL_SY   = SPR_MSCRATCH+44.
+PL_OX   = SPR_MSCRATCH+46.
+PL_OY   = SPR_MSCRATCH+48.
+PL_ALL  = SPR_MSCRATCH+50.
+PL_BIT  = SPR_MSCRATCH+52.
+PS_PT   = SPR_MSCRATCH+54.
+PS_N    = SPR_MSCRATCH+56.
+FS_SL   = SPR_MSCRATCH+58.
+CC_SKP  = SPR_MSCRATCH+60.
+
+; MCV_DEPLOY - M6-1/Phase 3 resident MCV -> ConYard deployment (0 disk I/O).
+; R0 = MCV unit record.
+MCV_DEPLOY:
+		MOV	R0,MCV_U
+		CALL	OBJ_XY			; R1=mx, R2=my
+		MOV	R1,PL_X1
+		MOV	R2,PL_Y1
+		BIS	#10,O_FLAGS(R0)		; hide self so CHECK_CELL skips it
+		MOV	#CONYARD_TYPE,PL_TYPE	; Concrete Slabs are buildable
+		MOV	#2,PL_W
+		MOV	#2,PL_H
+		CLR	MCV_I
+MCV_TRY:	MOV	MCV_I,R1
+		CMP	R1,#4.
+		BGE	MCV_NO
+		ASL	R1			; 2 bytes per (dx, dy) candidate
+		MOVB	MCV_OFFS(R1),R2
+		ADD	PL_X1,R2
+		MOV	R2,PL_CX		; candidate ax
+		MOVB	MCV_OFFS+1(R1),R2
+		ADD	PL_Y1,R2
+		MOV	R2,PL_CY		; candidate ay
+		CALL	CHK_RECT
+		BNE	MCV_ALLOC
+		INC	MCV_I
+		BR	MCV_TRY
+MCV_NO:		MOV	MCV_U,R0
+		BIC	#10,O_FLAGS(R0)		; restore MCV visibility
+		JMP	SFX_ERR
+MCV_ALLOC:	CALL	STRUCT_ALLOC		; R0 = zeroed slot, O_FLAGS=7, S_OBJTYPE=-1
+		TST	R0
+		BEQ	MCV_NO
+		MOV	R0,FS_SL
+		MOVB	#CONYARD_TYPE,O_TYPE(R0)
+		MOV	MCV_U,R1
+		MOVB	O_HOUSE(R1),O_HOUSE(R0)
+		MOV	PL_CY,R1
+		ASH	#6,R1
+		ADD	PL_CX,R1
+		MOV	R1,-(SP)		; save anchor cell for MAP_ICON stamp
+		CALL	OBJ_SQ_XY
+		MOV	CMB_STRUCT+<CONYARD_TYPE*CMB_STRUCT_SZ>,R1
+		MOV	R1,O_HP(R0)
+		MOV	R1,S_HPMAX(R0)
+		CMP	FE_MISSION,#7.		; MD S6: MCV ConYard starts lvl 1 from M7+
+		BLT	1$
+		MOV	#1,S_UPG(R0)
+1$:		MOV	MCV_U,R0
+		CALL	UNIT_REMOVE_SILENT	; clear SELECTED, refs, Carryalls & free MCV
+		CALL	HOV_INV
+		MOV	(SP)+,R4		; anchor cell
+		MOVB	MIS_CY_IC,MAP_ICON(R4)
+		MOVB	MIS_CY_IC+1,MAP_ICON+1(R4)
+		MOVB	MIS_CY_IC+2,MAP_ICON+64.(R4)
+		MOVB	MIS_CY_IC+3,MAP_ICON+65.(R4)
+		MOV	PL_CX,R0		; exact 2x2 ConYard rect (MCV already dirtied)
+		MOV	R0,R2
+		INC	R2
+		MOV	PL_CY,R1
+		MOV	R1,R3
+		INC	R3
+		CALL	MM_DIRTY_RECT
+		CALL	ST_REGISTER
+		JSR	R5,SFX_I
+		.WORD	SFX_PLACE
+		RETURN
+MCV_OFFS:	.BYTE	0,0,-1,0,0,-1,-1,-1
+MCV_I   = SPR_MSCRATCH+74.
+MCV_U   = SPR_MSCRATCH+76.
+
+; PROD_REPAIR - M6-2 S6 section B: one repair tick for structure PD_ST
+; (house PD_HH).  Resident (Phase 0): 0 disk I/O and 0 music pauses!
+PROD_REPAIR:
+		MOV	PD_ST,R0
+		CALL	CMB_ST_OF
+		MOV	(R1),R3			; true type_hp (MD S6 $00C0D2)
+		MOV	2(R1),R5		; buildCredits
+		MOV	R3,PR_MAX
+		CMP	O_HP(R0),R3
+		BGE	PR_FIN			; already at full type_hp -> stop repair
+		CLR	R1			; Palace repair cost = 0
+		CMPB	O_TYPE(R0),#PALACE_TYPE
+		BEQ	PR_PAY
+		MOV	#8.,R2			; math_div_shl8(type_hp, 8)
+		CALL	DIV_SHL8		; R0 = 2048 / type_hp
+		MOV	R5,R2			; buildCredits
+		CALL	MUL_SHR8		; R1 = (buildCredits * ratio + 80) >> 8
+PR_PAY:		MOV	PD_HH,R4
+		CMP	R1,H_CREDITS(R4)
+		BGT	PR_CLR			; out of credits -> stop repair
+		SUB	R1,H_CREDITS(R4)
+		MOV	PD_ST,R0
+		MOV	#14.,R2			; player heals +14 HP/tick
+		CALL	OBJ_OWN_PL
+		BEQ	PR_ADD
+		MOV	#6.,R2			; AI heals +6 (<M4) or +8 (M4+, MD S6)
+		CMP	FE_MISSION,#4.
+		BLT	PR_ADD
+		MOV	#8.,R2
+PR_ADD:		ADD	R2,O_HP(R0)
+		CMP	O_HP(R0),PR_MAX
+		BLT	PR_WT
+PR_DONE:	MOV	PR_MAX,O_HP(R0)		; R0 = PD_ST on all paths (HOV_INV preserves R0)
+PR_FIN:		BIC	#<SF_REPAIR+1>,S_FLAGS2(R0) ; clear repairing & onHold
+		CALL	HOV_INV
+PR_WT:		CMPB	O_TYPE(R0),#WIND_TYPE
+		BNE	PR_RET
+		JMP	STORAGE_RECOUNT		; restored Windtrap updates power
+PR_RET:		RETURN
+PR_CLR:		MOV	PD_ST,R0
+		BIC	#SF_REPAIR,S_FLAGS2(R0)
+		JMP	HOV_INV
+
+; PROD_REP_VEH - M6-2 S6 section D: one repair tick for vehicle docked in
+; Repair Facility PD_ST (state 2, S_LINKED = slot+1).  MD rule: cost =
+; (buildCredits * 2 + 80) >> 8, paid when cost <= credits; heals +14 HP/tick;
+; ejects via REP_RELEASE at max HP or out of credits.  Clobbers R0-R5.
+PROD_REP_VEH:
+		MOV	PD_ST,R0
+		CMP	S_STATE(R0),#2
+		BNE	PRV_RET
+		MOVB	S_LINKED(R0),R1
+		BEQ	PRV_CLR			; self-heal S_STATE==2 with S_LINKED==0
+		MOV	R1,R0
+		CALL	UNIT_AT1		; R0 = docked vehicle
+		MOV	R0,PR_U
+		BIT	#1,O_FLAGS(R0)
+		BNE	PRV_OK
+PRV_CLR:	MOV	PD_ST,R0		; vehicle gone -> idle bay
+		CLR	S_STATE(R0)
+		CLRB	S_LINKED(R0)
+		RETURN
+PRV_OK:		CALL	MOV_OF_U		; R3 = &MOV_UNIT[type] (preserves R0)
+		MOV	4(R3),PR_MAX		; vehicle max HP
+		CMP	O_HP(R0),PR_MAX		; already 100% HP (boxed in)? never drain credits!
+		BGE	PRV_EJ
+		MOVB	O_TYPE(R0),R1
+		CALL	CMB_OF
+		MOV	6(R1),R2		; unit buildCredits
+		ASL	R2			; * 2
+		ADD	#80.,R2
+		ASH	#-8.,R2			; MD math_mul_shr8(cost, 2)
+		MOV	PD_HH,R4
+		CMP	R2,H_CREDITS(R4)	; H8/S6: hold in bay if credits < cost (no loop!)
+		BGT	PRV_RET
+		SUB	R2,H_CREDITS(R4)
+		MOV	PR_U,R1
+		ADD	#14.,O_HP(R1)
+		CMP	O_HP(R1),PR_MAX
+		BLT	PRV_RET
+		MOV	PR_MAX,O_HP(R1)
+PRV_EJ:		MOV	PR_U,R1
+		BR	REP_RELEASE
+PRV_RET:	RETURN
+
+; REP_RELEASE - eject vehicle R1 from Repair Facility PD_ST (or summon
+; Carryall if exits blocked).  Checks exit BEFORE releasing the bay; when a
+; Carryall is summoned, sets S_STATE=3 keeping the vehicle visibly parked on
+; the pad until CA_A_PR lifts it off.  Returns R0 = 1 ejected/Carryall, 0 boxed in.
+REP_RELEASE:
+		MOV	R1,PR_U
+		CLR	EH_H			; no occupied-cell fallback (lets Carryall fetch-back run!)
+		MOV	PD_ST,R0
+		CALL	FIND_PARK		; free passable adjacent cell (or -1)
+		TST	R0
+		BPL	RR_GO
+		; M7-3 S6 (BUILD.EMC w61): bay exits blocked -> summon Carryall fetch-back!
+		MOV	PD_ST,R0
+		MOV	PR_U,R1
+		CALL	CARRY_SUMMON_RELEASE
+		TST	R0
+		BEQ	RR_RET			; R0=0: boxed in & no Carryall -> stay docked
+		MOV	PD_ST,R0
+		MOV	#3.,S_STATE(R0)		; awaiting Carryall pickup (CA_A_PR releases!)
+		CALL	HOV_INV
+		BR	RR_OK
+RR_GO:		MOV	R0,-(SP)		; save park sq
+		MOV	PR_U,R0
+		MOV	PD_ST,R1
+		CALL	PAD_RELEASE
+		MOV	PR_U,R1
+		MOV	(SP)+,R0
+		CALL	RR_POS
+RR_OK:		MOV	#1,R0
+		RETURN
+; RR_POS - R0 = map square, R1 = unit ptr: place on sq, unhide & set order.
+RR_POS:		MOV	R0,R2
+		MOV	R1,R0
+		MOV	R2,R1
+		CALL	UNIT_SQ_XY		; preserves R0
+		MOV	R0,R1
+RR_UNH:		BIC	#10,O_FLAGS(R1)		; unhide vehicle
+		BIS	#4,O_FLAGS(R1)
+		MOVB	#ACT_GUARD,U_ACTION(R1)
+		CMPB	O_TYPE(R1),#THOPTER_TYPE ; MD unit.emc:1624: delivered Thopter breaks off first
+		BNE	1$
+		MOVB	#1,U_AMOUNT(R1)
+		BR	RR_ST
+1$:		CMPB	O_TYPE(R1),#HARV_TYPE
+		BEQ	RR_ST
+		CMPB	O_TYPE(R1),#MCV_TYPE
+		BNE	RR_RET
+RR_ST:		MOVB	#ACT_STOP,U_ACTION(R1)
+RR_RET:		RETURN
+
+; =========================================================================
+; M6-3 Palace superweapons (S4/S6):
+;   * PAL_CD[house]: cartridge specialDelay + specialCountDown in 60-tick steps
+;     (Hark 300+400=700, Atr 180+50=230, Ord 240+125=365, Frem 480, Sard 900, Merc 540).
+;   * PAL_WPN[house]: 1 Death Hand, 2 Fremen, 3 Saboteur.
+; =========================================================================
+
+; PAL_TICK - R0 = charging Palace (S_STATE == 0): advance 60-tick recharge.
+; (PAL_INIT_ST, PAL_SPAWN_U, PAL_CLICK, AI_PALACE_FIRE, PAL_LAUNCH_DH live
+; in ov_act.mac / ov_mis.mac for M7-0 RAM.)
+PAL_TICK:
+		TST	S_COUNTDN(R0)
+		BLE	PTK_RDY
+		DEC	S_COUNTDN(R0)
+		BGT	PTK_RET
+PTK_RDY:	CLR	S_COUNTDN(R0)
+		MOV	#1,S_STATE(R0)		; specialReady!
+		CALL	HOV_INV		; refresh status bar row 2
+		CALL	OBJ_OWN_PL
+		BNE	PTK_RET
+		JMP	SFX_SEL
+PTK_RET:	RETURN
+
+PAL_TGT:	.WORD	0
+PAL_HALF:	.WORD	0
+
+; ---- M6-4: Starport CHOAM market & Frigate delivery (S6) ----
+; (MC_CHOAM lives in ov_menu.mac for M7-0 RAM.)
+
+; CHOAM_ROLL - roll 60%..160% CHOAM prices for all CHOAM_N entries.
+; Resident (Phase 3): called at mission start (ov_mis) and from CHOAM_TICK.
+CHOAM_ROLL:
+		MOV	CHOAM_N,R2
+		BEQ	CHR_RET
+		MOV	#CHOAM_TAB,R3
+CHR_LP:		MOVB	(R3),R1
+		CALL	CMB_OF
+		MOV	6(R1),R4		; buildCredits (0..900)
+		MOV	#51.,R0
+		CALL	RANDOM
+		MOV	R0,R5
+		MOV	#51.,R0
+		CALL	RANDOM
+		ADD	R0,R5
+		ADD	#60.,R5			; pct = 60..160
+		MUL	R5,R4			; 32-bit R4:R5 = buildCredits * pct
+		DIV	#100.,R4		; R4 = price (<= 1440)
+		MOV	R4,2(R3)
+		CMP	(R3)+,(R3)+		; +4 B (word-aligned CHOAM_TAB entry)
+		SOB	R2,CHR_LP
+CHR_RET:	RETURN
+
+; CHOAM_TICK - every 60 game ticks: re-roll prices every 300 steps (18000
+; ticks) and restock +1 (cap 10) on one random offer every 30 steps (1800).
+CHOAM_TICK:
+		TST	CHOAM_N
+		BEQ	CTK_RET
+		INC	CHOAM_PCLK
+		CMP	CHOAM_PCLK,#300.
+		BLT	CTK_R
+		CLR	CHOAM_PCLK
+		CALL	CHOAM_ROLL
+CTK_R:		INC	CHOAM_RCLK
+		CMP	CHOAM_RCLK,#30.
+		BLT	CTK_RET
+		CLR	CHOAM_RCLK
+		MOV	CHOAM_N,R0
+		CALL	RANDOM
+		ASL	R0
+		ASL	R0
+		ADD	#CHOAM_TAB,R0
+		CMPB	1(R0),#10.
+		BGE	CTK_RET
+		INCB	1(R0)
+CTK_RET:	RETURN
+
+; STARPORT_TICK - R0 = Starport (S_STATE == 1): count down every 60 ticks,
+; then summon temporary Frigate via resident STARPORT_LAUNCH.
+STARPORT_TICK:
+		TST	FRIG_BUSY		; wait while another Frigate is en route
+		BNE	SPT_RET
+		DEC	S_COUNTDN(R0)
+		BGT	SPT_RET
+STARPORT_LAUNCH:
+		MOV	R0,PD_ST
+		CALL	FIND_SPAWN_SQ
+		BMI	SPT_WT
+		MOV	R0,HE_SQ
+		MOV	PD_ST,R0
+		MOV	S_OBJTYPE(R0),CA_DTY
+		MOV	#1,CA_FRIG
+		CALL	CARRY_DELIVER_UNIT	; R0 = 1 launched, 0 pool full
+		TST	R0
+		BEQ	SPT_WT
+		MOV	PD_ST,R0
+		JMP	PROD_CLR_ST
+SPT_WT:		MOV	PD_ST,R0
+		MOV	#1,S_COUNTDN(R0)	; retry next 60-tick step
+SPT_RET:	RETURN
+
+; FIND_SPAWN_SQ - find free perimeter sq for PD_ST (or pad anchor for boxed-in
+; flyers Carryall/Thopter <= 1) -> R0 = sq (>=0) or -1 (sets N).  Clobbers R0-R5.
+FIND_SPAWN_SQ:	MOV	PD_ST,R0
+		CLR	EH_H
+		CALL	FIND_PARK		; R0 = free adjacent cell (or -1)
+		TST	R0
+		BPL	1$
+		MOV	PD_ST,R0		; boxed-in flyers (Carryall/Thopter) spawn over pad!
+		CMP	S_OBJTYPE(R0),#1
+		BGT	2$
+		CALL	OBJ_CELL
+		MOV	R1,R0			; sets N=0 (sq >= 0)
+1$:		RETURN
+2$:		MOV	#-1,R0
+		RETURN
+
+CHOAM_N:	.WORD	0
+CHOAM_PCLK:	.WORD	0
+CHOAM_RCLK:	.WORD	0
+CHOAM_TAB:	.BLKB	32.			; up to 8 x (type(b), stock(b), price(w))

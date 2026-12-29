@@ -1,0 +1,426 @@
+# units.txt - pixel directory for units.bmp.
+# The sprite atlas: one SOURCE frame per cell (a unit facing on
+# a house palette line, or a fixed-sheet bullet/explosion/
+# cursor).  sprite_gen composes + anchors + encodes these.  Co-
+# ordinates: top-left origin, pointing at the frame's own w x h
+# (3 px gutters are never read).  'transparent' is the marker:
+# pixels painted with it become sprite mask (not drawn).
+#   tile <name> <x> <y> <w> <h>   a real frame (name = cartridge
+#                                  frame id, or <id>@<line>)
+#   fake <name> <x> <y> <w> <h>   a reference swatch, never baked
+transparent = ff00ff
+
+tile 0@0 3 3 28 32   # Carryall frame, Harkonnen
+tile 1@0 34 3 31 30   # Carryall frame, Harkonnen
+tile 2@0 68 3 32 28   # Carryall frame, Harkonnen
+tile 3@0 103 3 31 30   # Carryall frame, Harkonnen
+tile 4@0 137 3 28 32   # Carryall frame, Harkonnen
+tile 5@0 168 3 31 30   # Carryall frame, Harkonnen
+tile 6@0 202 3 32 28   # Carryall frame, Harkonnen
+tile 7@0 3 38 31 30   # Carryall frame, Harkonnen
+tile 8@0 37 38 28 32   # Carryall loaded frame, Harkonnen
+tile 9@0 68 38 31 30   # Carryall loaded frame, Harkonnen
+tile 10@0 102 38 32 28   # Carryall loaded frame, Harkonnen
+tile 11@0 137 38 31 30   # Carryall loaded frame, Harkonnen
+tile 12@0 171 38 28 32   # Carryall loaded frame, Harkonnen
+tile 13@0 202 38 31 30   # Carryall loaded frame, Harkonnen
+tile 14@0 3 73 32 28   # Carryall loaded frame, Harkonnen
+tile 15@0 38 73 31 30   # Carryall loaded frame, Harkonnen
+tile 16@0 72 73 24 21   # Thopter frame, Harkonnen
+tile 19@0 99 73 19 18   # Thopter frame, Harkonnen
+tile 22@0 121 73 21 24   # Thopter frame, Harkonnen
+tile 25@0 145 73 19 18   # Thopter frame, Harkonnen
+tile 28@0 167 73 24 21   # Thopter frame, Harkonnen
+tile 31@0 194 73 19 18   # Thopter frame, Harkonnen
+tile 34@0 216 73 21 24   # Thopter frame, Harkonnen
+tile 37@0 3 106 19 18   # Thopter frame, Harkonnen
+tile 40@0 25 106 16 15   # Infantry frame, Harkonnen
+tile 43@0 44 106 13 16   # Infantry frame, Harkonnen
+tile 46@0 60 106 16 15   # Infantry frame, Harkonnen
+tile 49@0 79 106 13 16   # Infantry frame, Harkonnen
+tile 52@0 95 106 16 15   # Troopers frame, Harkonnen
+tile 55@0 114 106 15 16   # Troopers frame, Harkonnen
+tile 58@0 132 106 16 15   # Troopers frame, Harkonnen
+tile 61@0 151 106 15 16   # Troopers frame, Harkonnen
+tile 64@0 169 106 8 7   # Soldier frame, Harkonnen
+tile 67@0 180 106 5 8   # Soldier frame, Harkonnen
+tile 70@0 188 106 8 7   # Soldier frame, Harkonnen
+tile 73@0 199 106 5 8   # Soldier frame, Harkonnen
+tile 76@0 207 106 8 7   # Trooper frame, Harkonnen
+tile 79@0 218 106 7 8   # Trooper frame, Harkonnen
+tile 82@0 228 106 8 7   # Trooper frame, Harkonnen
+tile 85@0 239 106 7 8   # Trooper frame, Harkonnen
+tile 100@0 3 127 15 18   # Deviator frame, Harkonnen
+tile 101@0 21 127 21 20   # Deviator frame, Harkonnen
+tile 102@0 45 127 18 15   # Deviator frame, Harkonnen
+tile 103@0 66 127 21 20   # Deviator frame, Harkonnen
+tile 104@0 90 127 15 18   # Deviator frame, Harkonnen
+tile 105@0 108 127 21 20   # Deviator frame, Harkonnen
+tile 106@0 132 127 18 15   # Deviator frame, Harkonnen
+tile 107@0 153 127 21 20   # Deviator frame, Harkonnen
+tile 249@0 177 127 16 18   # Tank frame, Harkonnen
+tile 250@0 196 127 12 18   # Tank frame, Harkonnen
+tile 258@0 211 127 22 22   # Tank frame, Harkonnen
+tile 251@0 236 127 15 15   # Tank frame, Harkonnen
+tile 259@0 3 152 18 16   # Tank frame, Harkonnen
+tile 252@0 24 152 18 12   # Tank frame, Harkonnen
+tile 260@0 45 152 22 22   # Tank frame, Harkonnen
+tile 253@0 70 152 15 15   # Tank frame, Harkonnen
+tile 261@0 88 152 16 18   # Tank frame, Harkonnen
+tile 254@0 107 152 12 18   # Tank frame, Harkonnen
+tile 262@0 122 152 22 22   # Tank frame, Harkonnen
+tile 255@0 147 152 15 15   # Tank frame, Harkonnen
+tile 263@0 165 152 18 16   # Tank frame, Harkonnen
+tile 256@0 186 152 18 12   # Tank frame, Harkonnen
+tile 264@0 207 152 22 22   # Tank frame, Harkonnen
+tile 257@0 232 152 15 15   # Tank frame, Harkonnen
+tile 265@0 3 177 22 20   # SiegeTank frame, Harkonnen
+tile 266@0 28 177 14 19   # SiegeTank frame, Harkonnen
+tile 274@0 45 177 24 24   # SiegeTank frame, Harkonnen
+tile 267@0 72 177 18 18   # SiegeTank frame, Harkonnen
+tile 275@0 93 177 20 22   # SiegeTank frame, Harkonnen
+tile 268@0 116 177 19 14   # SiegeTank frame, Harkonnen
+tile 276@0 138 177 24 24   # SiegeTank frame, Harkonnen
+tile 269@0 165 177 18 18   # SiegeTank frame, Harkonnen
+tile 277@0 186 177 22 20   # SiegeTank frame, Harkonnen
+tile 270@0 211 177 14 19   # SiegeTank frame, Harkonnen
+tile 278@0 228 177 24 24   # SiegeTank frame, Harkonnen
+tile 271@0 3 204 18 18   # SiegeTank frame, Harkonnen
+tile 279@0 24 204 20 22   # SiegeTank frame, Harkonnen
+tile 272@0 47 204 19 14   # SiegeTank frame, Harkonnen
+tile 280@0 69 204 24 24   # SiegeTank frame, Harkonnen
+tile 273@0 96 204 18 18   # SiegeTank frame, Harkonnen
+tile 108@0 117 204 19 22   # Devastator frame, Harkonnen
+tile 109@0 139 204 24 24   # Devastator frame, Harkonnen
+tile 110@0 166 204 22 19   # Devastator frame, Harkonnen
+tile 111@0 191 204 24 24   # Devastator frame, Harkonnen
+tile 112@0 218 204 19 22   # Devastator frame, Harkonnen
+tile 113@0 3 231 24 24   # Devastator frame, Harkonnen
+tile 114@0 30 231 22 19   # Devastator frame, Harkonnen
+tile 115@0 55 231 24 24   # Devastator frame, Harkonnen
+tile 116@0 82 231 15 18   # SonicTank frame, Harkonnen
+tile 117@0 100 231 21 20   # SonicTank frame, Harkonnen
+tile 118@0 124 231 18 15   # SonicTank frame, Harkonnen
+tile 119@0 145 231 21 20   # SonicTank frame, Harkonnen
+tile 120@0 169 231 15 18   # SonicTank frame, Harkonnen
+tile 121@0 187 231 21 20   # SonicTank frame, Harkonnen
+tile 122@0 211 231 18 15   # SonicTank frame, Harkonnen
+tile 123@0 232 231 21 20   # SonicTank frame, Harkonnen
+tile 124@0 3 258 13 15   # RaiderTrike frame, Harkonnen
+tile 126@0 19 258 14 14   # RaiderTrike frame, Harkonnen
+tile 128@0 36 258 15 13   # RaiderTrike frame, Harkonnen
+tile 130@0 54 258 14 14   # RaiderTrike frame, Harkonnen
+tile 132@0 71 258 13 15   # RaiderTrike frame, Harkonnen
+tile 134@0 87 258 14 14   # RaiderTrike frame, Harkonnen
+tile 136@0 104 258 15 13   # RaiderTrike frame, Harkonnen
+tile 138@0 122 258 14 14   # RaiderTrike frame, Harkonnen
+tile 140@0 139 258 14 14   # Quad frame, Harkonnen
+tile 142@0 156 258 16 16   # Quad frame, Harkonnen
+tile 144@0 175 258 14 14   # Quad frame, Harkonnen
+tile 146@0 192 258 16 16   # Quad frame, Harkonnen
+tile 148@0 211 258 14 14   # Quad frame, Harkonnen
+tile 150@0 228 258 16 16   # Quad frame, Harkonnen
+tile 152@0 3 277 14 14   # Quad frame, Harkonnen
+tile 154@0 20 277 16 16   # Quad frame, Harkonnen
+tile 156@0 39 277 18 31   # Harvester frame, Harkonnen
+tile 157@0 60 277 28 27   # Harvester frame, Harkonnen
+tile 158@0 91 277 31 18   # Harvester frame, Harkonnen
+tile 159@0 125 277 28 27   # Harvester frame, Harkonnen
+tile 160@0 156 277 18 31   # Harvester frame, Harkonnen
+tile 161@0 177 277 28 27   # Harvester frame, Harkonnen
+tile 162@0 208 277 31 18   # Harvester frame, Harkonnen
+tile 163@0 3 311 28 27   # Harvester frame, Harkonnen
+tile 164@0 34 311 15 24   # MCV frame, Harkonnen
+tile 165@0 52 311 24 24   # MCV frame, Harkonnen
+tile 166@0 79 311 24 15   # MCV frame, Harkonnen
+tile 167@0 106 311 24 24   # MCV frame, Harkonnen
+tile 168@0 133 311 15 24   # MCV frame, Harkonnen
+tile 169@0 151 311 24 24   # MCV frame, Harkonnen
+tile 170@0 178 311 24 15   # MCV frame, Harkonnen
+tile 171@0 205 311 24 24   # MCV frame, Harkonnen
+tile 319@0 232 311 14 14   # house marker orb (frame 319), Harkonnen
+tile 0@1 3 341 28 32   # Carryall frame, Atreides
+tile 1@1 34 341 31 30   # Carryall frame, Atreides
+tile 2@1 68 341 32 28   # Carryall frame, Atreides
+tile 3@1 103 341 31 30   # Carryall frame, Atreides
+tile 4@1 137 341 28 32   # Carryall frame, Atreides
+tile 5@1 168 341 31 30   # Carryall frame, Atreides
+tile 6@1 202 341 32 28   # Carryall frame, Atreides
+tile 7@1 3 376 31 30   # Carryall frame, Atreides
+tile 8@1 37 376 28 32   # Carryall loaded frame, Atreides
+tile 9@1 68 376 31 30   # Carryall loaded frame, Atreides
+tile 10@1 102 376 32 28   # Carryall loaded frame, Atreides
+tile 11@1 137 376 31 30   # Carryall loaded frame, Atreides
+tile 12@1 171 376 28 32   # Carryall loaded frame, Atreides
+tile 13@1 202 376 31 30   # Carryall loaded frame, Atreides
+tile 14@1 3 411 32 28   # Carryall loaded frame, Atreides
+tile 15@1 38 411 31 30   # Carryall loaded frame, Atreides
+tile 16@1 72 411 24 21   # Thopter frame, Atreides
+tile 19@1 99 411 19 18   # Thopter frame, Atreides
+tile 22@1 121 411 21 24   # Thopter frame, Atreides
+tile 25@1 145 411 19 18   # Thopter frame, Atreides
+tile 28@1 167 411 24 21   # Thopter frame, Atreides
+tile 31@1 194 411 19 18   # Thopter frame, Atreides
+tile 34@1 216 411 21 24   # Thopter frame, Atreides
+tile 37@1 3 444 19 18   # Thopter frame, Atreides
+tile 40@1 25 444 16 15   # Infantry frame, Atreides
+tile 43@1 44 444 13 16   # Infantry frame, Atreides
+tile 46@1 60 444 16 15   # Infantry frame, Atreides
+tile 49@1 79 444 13 16   # Infantry frame, Atreides
+tile 52@1 95 444 16 15   # Troopers frame, Atreides
+tile 55@1 114 444 15 16   # Troopers frame, Atreides
+tile 58@1 132 444 16 15   # Troopers frame, Atreides
+tile 61@1 151 444 15 16   # Troopers frame, Atreides
+tile 64@1 169 444 8 7   # Soldier frame, Atreides
+tile 67@1 180 444 5 8   # Soldier frame, Atreides
+tile 70@1 188 444 8 7   # Soldier frame, Atreides
+tile 73@1 199 444 5 8   # Soldier frame, Atreides
+tile 76@1 207 444 8 7   # Trooper frame, Atreides
+tile 79@1 218 444 7 8   # Trooper frame, Atreides
+tile 82@1 228 444 8 7   # Trooper frame, Atreides
+tile 85@1 239 444 7 8   # Trooper frame, Atreides
+tile 100@1 3 465 15 18   # Deviator frame, Atreides
+tile 101@1 21 465 21 20   # Deviator frame, Atreides
+tile 102@1 45 465 18 15   # Deviator frame, Atreides
+tile 103@1 66 465 21 20   # Deviator frame, Atreides
+tile 104@1 90 465 15 18   # Deviator frame, Atreides
+tile 105@1 108 465 21 20   # Deviator frame, Atreides
+tile 106@1 132 465 18 15   # Deviator frame, Atreides
+tile 107@1 153 465 21 20   # Deviator frame, Atreides
+tile 249@1 177 465 16 18   # Tank frame, Atreides
+tile 250@1 196 465 12 18   # Tank frame, Atreides
+tile 258@1 211 465 22 22   # Tank frame, Atreides
+tile 251@1 236 465 15 15   # Tank frame, Atreides
+tile 259@1 3 490 18 16   # Tank frame, Atreides
+tile 252@1 24 490 18 12   # Tank frame, Atreides
+tile 260@1 45 490 22 22   # Tank frame, Atreides
+tile 253@1 70 490 15 15   # Tank frame, Atreides
+tile 261@1 88 490 16 18   # Tank frame, Atreides
+tile 254@1 107 490 12 18   # Tank frame, Atreides
+tile 262@1 122 490 22 22   # Tank frame, Atreides
+tile 255@1 147 490 15 15   # Tank frame, Atreides
+tile 263@1 165 490 18 16   # Tank frame, Atreides
+tile 256@1 186 490 18 12   # Tank frame, Atreides
+tile 264@1 207 490 22 22   # Tank frame, Atreides
+tile 257@1 232 490 15 15   # Tank frame, Atreides
+tile 265@1 3 515 22 20   # SiegeTank frame, Atreides
+tile 266@1 28 515 14 19   # SiegeTank frame, Atreides
+tile 274@1 45 515 24 24   # SiegeTank frame, Atreides
+tile 267@1 72 515 18 18   # SiegeTank frame, Atreides
+tile 275@1 93 515 20 22   # SiegeTank frame, Atreides
+tile 268@1 116 515 19 14   # SiegeTank frame, Atreides
+tile 276@1 138 515 24 24   # SiegeTank frame, Atreides
+tile 269@1 165 515 18 18   # SiegeTank frame, Atreides
+tile 277@1 186 515 22 20   # SiegeTank frame, Atreides
+tile 270@1 211 515 14 19   # SiegeTank frame, Atreides
+tile 278@1 228 515 24 24   # SiegeTank frame, Atreides
+tile 271@1 3 542 18 18   # SiegeTank frame, Atreides
+tile 279@1 24 542 20 22   # SiegeTank frame, Atreides
+tile 272@1 47 542 19 14   # SiegeTank frame, Atreides
+tile 280@1 69 542 24 24   # SiegeTank frame, Atreides
+tile 273@1 96 542 18 18   # SiegeTank frame, Atreides
+tile 108@1 117 542 19 22   # Devastator frame, Atreides
+tile 109@1 139 542 24 24   # Devastator frame, Atreides
+tile 110@1 166 542 22 19   # Devastator frame, Atreides
+tile 111@1 191 542 24 24   # Devastator frame, Atreides
+tile 112@1 218 542 19 22   # Devastator frame, Atreides
+tile 113@1 3 569 24 24   # Devastator frame, Atreides
+tile 114@1 30 569 22 19   # Devastator frame, Atreides
+tile 115@1 55 569 24 24   # Devastator frame, Atreides
+tile 116@1 82 569 15 18   # SonicTank frame, Atreides
+tile 117@1 100 569 21 20   # SonicTank frame, Atreides
+tile 118@1 124 569 18 15   # SonicTank frame, Atreides
+tile 119@1 145 569 21 20   # SonicTank frame, Atreides
+tile 120@1 169 569 15 18   # SonicTank frame, Atreides
+tile 121@1 187 569 21 20   # SonicTank frame, Atreides
+tile 122@1 211 569 18 15   # SonicTank frame, Atreides
+tile 123@1 232 569 21 20   # SonicTank frame, Atreides
+tile 124@1 3 596 13 15   # RaiderTrike frame, Atreides
+tile 126@1 19 596 14 14   # RaiderTrike frame, Atreides
+tile 128@1 36 596 15 13   # RaiderTrike frame, Atreides
+tile 130@1 54 596 14 14   # RaiderTrike frame, Atreides
+tile 132@1 71 596 13 15   # RaiderTrike frame, Atreides
+tile 134@1 87 596 14 14   # RaiderTrike frame, Atreides
+tile 136@1 104 596 15 13   # RaiderTrike frame, Atreides
+tile 138@1 122 596 14 14   # RaiderTrike frame, Atreides
+tile 140@1 139 596 14 14   # Quad frame, Atreides
+tile 142@1 156 596 16 16   # Quad frame, Atreides
+tile 144@1 175 596 14 14   # Quad frame, Atreides
+tile 146@1 192 596 16 16   # Quad frame, Atreides
+tile 148@1 211 596 14 14   # Quad frame, Atreides
+tile 150@1 228 596 16 16   # Quad frame, Atreides
+tile 152@1 3 615 14 14   # Quad frame, Atreides
+tile 154@1 20 615 16 16   # Quad frame, Atreides
+tile 156@1 39 615 18 31   # Harvester frame, Atreides
+tile 157@1 60 615 28 27   # Harvester frame, Atreides
+tile 158@1 91 615 31 18   # Harvester frame, Atreides
+tile 159@1 125 615 28 27   # Harvester frame, Atreides
+tile 160@1 156 615 18 31   # Harvester frame, Atreides
+tile 161@1 177 615 28 27   # Harvester frame, Atreides
+tile 162@1 208 615 31 18   # Harvester frame, Atreides
+tile 163@1 3 649 28 27   # Harvester frame, Atreides
+tile 164@1 34 649 15 24   # MCV frame, Atreides
+tile 165@1 52 649 24 24   # MCV frame, Atreides
+tile 166@1 79 649 24 15   # MCV frame, Atreides
+tile 167@1 106 649 24 24   # MCV frame, Atreides
+tile 168@1 133 649 15 24   # MCV frame, Atreides
+tile 169@1 151 649 24 24   # MCV frame, Atreides
+tile 170@1 178 649 24 15   # MCV frame, Atreides
+tile 171@1 205 649 24 24   # MCV frame, Atreides
+tile 319@1 232 649 14 14   # house marker orb (frame 319), Atreides
+tile 0@3 3 679 28 32   # Carryall frame, Ordos
+tile 1@3 34 679 31 30   # Carryall frame, Ordos
+tile 2@3 68 679 32 28   # Carryall frame, Ordos
+tile 3@3 103 679 31 30   # Carryall frame, Ordos
+tile 4@3 137 679 28 32   # Carryall frame, Ordos
+tile 5@3 168 679 31 30   # Carryall frame, Ordos
+tile 6@3 202 679 32 28   # Carryall frame, Ordos
+tile 7@3 3 714 31 30   # Carryall frame, Ordos
+tile 8@3 37 714 28 32   # Carryall loaded frame, Ordos
+tile 9@3 68 714 31 30   # Carryall loaded frame, Ordos
+tile 10@3 102 714 32 28   # Carryall loaded frame, Ordos
+tile 11@3 137 714 31 30   # Carryall loaded frame, Ordos
+tile 12@3 171 714 28 32   # Carryall loaded frame, Ordos
+tile 13@3 202 714 31 30   # Carryall loaded frame, Ordos
+tile 14@3 3 749 32 28   # Carryall loaded frame, Ordos
+tile 15@3 38 749 31 30   # Carryall loaded frame, Ordos
+tile 16@3 72 749 24 21   # Thopter frame, Ordos
+tile 19@3 99 749 19 18   # Thopter frame, Ordos
+tile 22@3 121 749 21 24   # Thopter frame, Ordos
+tile 25@3 145 749 19 18   # Thopter frame, Ordos
+tile 28@3 167 749 24 21   # Thopter frame, Ordos
+tile 31@3 194 749 19 18   # Thopter frame, Ordos
+tile 34@3 216 749 21 24   # Thopter frame, Ordos
+tile 37@3 3 782 19 18   # Thopter frame, Ordos
+tile 40@3 25 782 16 15   # Infantry frame, Ordos
+tile 43@3 44 782 13 16   # Infantry frame, Ordos
+tile 46@3 60 782 16 15   # Infantry frame, Ordos
+tile 49@3 79 782 13 16   # Infantry frame, Ordos
+tile 52@3 95 782 16 15   # Troopers frame, Ordos
+tile 55@3 114 782 15 16   # Troopers frame, Ordos
+tile 58@3 132 782 16 15   # Troopers frame, Ordos
+tile 61@3 151 782 15 16   # Troopers frame, Ordos
+tile 64@3 169 782 8 7   # Soldier frame, Ordos
+tile 67@3 180 782 5 8   # Soldier frame, Ordos
+tile 70@3 188 782 8 7   # Soldier frame, Ordos
+tile 73@3 199 782 5 8   # Soldier frame, Ordos
+tile 76@3 207 782 8 7   # Trooper frame, Ordos
+tile 79@3 218 782 7 8   # Trooper frame, Ordos
+tile 82@3 228 782 8 7   # Trooper frame, Ordos
+tile 85@3 239 782 7 8   # Trooper frame, Ordos
+tile 100@3 3 803 15 18   # Deviator frame, Ordos
+tile 101@3 21 803 21 20   # Deviator frame, Ordos
+tile 102@3 45 803 18 15   # Deviator frame, Ordos
+tile 103@3 66 803 21 20   # Deviator frame, Ordos
+tile 104@3 90 803 15 18   # Deviator frame, Ordos
+tile 105@3 108 803 21 20   # Deviator frame, Ordos
+tile 106@3 132 803 18 15   # Deviator frame, Ordos
+tile 107@3 153 803 21 20   # Deviator frame, Ordos
+tile 249@3 177 803 16 18   # Tank frame, Ordos
+tile 250@3 196 803 12 18   # Tank frame, Ordos
+tile 258@3 211 803 22 22   # Tank frame, Ordos
+tile 251@3 236 803 15 15   # Tank frame, Ordos
+tile 259@3 3 828 18 16   # Tank frame, Ordos
+tile 252@3 24 828 18 12   # Tank frame, Ordos
+tile 260@3 45 828 22 22   # Tank frame, Ordos
+tile 253@3 70 828 15 15   # Tank frame, Ordos
+tile 261@3 88 828 16 18   # Tank frame, Ordos
+tile 254@3 107 828 12 18   # Tank frame, Ordos
+tile 262@3 122 828 22 22   # Tank frame, Ordos
+tile 255@3 147 828 15 15   # Tank frame, Ordos
+tile 263@3 165 828 18 16   # Tank frame, Ordos
+tile 256@3 186 828 18 12   # Tank frame, Ordos
+tile 264@3 207 828 22 22   # Tank frame, Ordos
+tile 257@3 232 828 15 15   # Tank frame, Ordos
+tile 265@3 3 853 22 20   # SiegeTank frame, Ordos
+tile 266@3 28 853 14 19   # SiegeTank frame, Ordos
+tile 274@3 45 853 24 24   # SiegeTank frame, Ordos
+tile 267@3 72 853 18 18   # SiegeTank frame, Ordos
+tile 275@3 93 853 20 22   # SiegeTank frame, Ordos
+tile 268@3 116 853 19 14   # SiegeTank frame, Ordos
+tile 276@3 138 853 24 24   # SiegeTank frame, Ordos
+tile 269@3 165 853 18 18   # SiegeTank frame, Ordos
+tile 277@3 186 853 22 20   # SiegeTank frame, Ordos
+tile 270@3 211 853 14 19   # SiegeTank frame, Ordos
+tile 278@3 228 853 24 24   # SiegeTank frame, Ordos
+tile 271@3 3 880 18 18   # SiegeTank frame, Ordos
+tile 279@3 24 880 20 22   # SiegeTank frame, Ordos
+tile 272@3 47 880 19 14   # SiegeTank frame, Ordos
+tile 280@3 69 880 24 24   # SiegeTank frame, Ordos
+tile 273@3 96 880 18 18   # SiegeTank frame, Ordos
+tile 108@3 117 880 19 22   # Devastator frame, Ordos
+tile 109@3 139 880 24 24   # Devastator frame, Ordos
+tile 110@3 166 880 22 19   # Devastator frame, Ordos
+tile 111@3 191 880 24 24   # Devastator frame, Ordos
+tile 112@3 218 880 19 22   # Devastator frame, Ordos
+tile 113@3 3 907 24 24   # Devastator frame, Ordos
+tile 114@3 30 907 22 19   # Devastator frame, Ordos
+tile 115@3 55 907 24 24   # Devastator frame, Ordos
+tile 116@3 82 907 15 18   # SonicTank frame, Ordos
+tile 117@3 100 907 21 20   # SonicTank frame, Ordos
+tile 118@3 124 907 18 15   # SonicTank frame, Ordos
+tile 119@3 145 907 21 20   # SonicTank frame, Ordos
+tile 120@3 169 907 15 18   # SonicTank frame, Ordos
+tile 121@3 187 907 21 20   # SonicTank frame, Ordos
+tile 122@3 211 907 18 15   # SonicTank frame, Ordos
+tile 123@3 232 907 21 20   # SonicTank frame, Ordos
+tile 124@3 3 934 13 15   # RaiderTrike frame, Ordos
+tile 126@3 19 934 14 14   # RaiderTrike frame, Ordos
+tile 128@3 36 934 15 13   # RaiderTrike frame, Ordos
+tile 130@3 54 934 14 14   # RaiderTrike frame, Ordos
+tile 132@3 71 934 13 15   # RaiderTrike frame, Ordos
+tile 134@3 87 934 14 14   # RaiderTrike frame, Ordos
+tile 136@3 104 934 15 13   # RaiderTrike frame, Ordos
+tile 138@3 122 934 14 14   # RaiderTrike frame, Ordos
+tile 140@3 139 934 14 14   # Quad frame, Ordos
+tile 142@3 156 934 16 16   # Quad frame, Ordos
+tile 144@3 175 934 14 14   # Quad frame, Ordos
+tile 146@3 192 934 16 16   # Quad frame, Ordos
+tile 148@3 211 934 14 14   # Quad frame, Ordos
+tile 150@3 228 934 16 16   # Quad frame, Ordos
+tile 152@3 3 953 14 14   # Quad frame, Ordos
+tile 154@3 20 953 16 16   # Quad frame, Ordos
+tile 156@3 39 953 18 31   # Harvester frame, Ordos
+tile 157@3 60 953 28 27   # Harvester frame, Ordos
+tile 158@3 91 953 31 18   # Harvester frame, Ordos
+tile 159@3 125 953 28 27   # Harvester frame, Ordos
+tile 160@3 156 953 18 31   # Harvester frame, Ordos
+tile 161@3 177 953 28 27   # Harvester frame, Ordos
+tile 162@3 208 953 31 18   # Harvester frame, Ordos
+tile 163@3 3 987 28 27   # Harvester frame, Ordos
+tile 164@3 34 987 15 24   # MCV frame, Ordos
+tile 165@3 52 987 24 24   # MCV frame, Ordos
+tile 166@3 79 987 24 15   # MCV frame, Ordos
+tile 167@3 106 987 24 24   # MCV frame, Ordos
+tile 168@3 133 987 15 24   # MCV frame, Ordos
+tile 169@3 151 987 24 24   # MCV frame, Ordos
+tile 170@3 178 987 24 15   # MCV frame, Ordos
+tile 171@3 205 987 24 24   # MCV frame, Ordos
+tile 319@3 232 987 14 14   # house marker orb (frame 319), Ordos
+tile 281 3 1017 31 31   # fixed-sheet frame
+tile 188 37 1017 5 15   # fixed-sheet frame
+tile 190 45 1017 12 12   # fixed-sheet frame
+tile 192 60 1017 16 5   # fixed-sheet frame
+tile 194 79 1017 12 12   # fixed-sheet frame
+tile 196 94 1017 5 15   # fixed-sheet frame
+tile 198 102 1017 12 12   # fixed-sheet frame
+tile 200 117 1017 16 5   # fixed-sheet frame
+tile 202 136 1017 12 12   # fixed-sheet frame
+tile 220 151 1017 4 4   # bullet (fixed sheet)
+tile 288 158 1017 8 8   # explosion frame 288 (fixed sheet)
+tile 289 169 1017 16 15   # explosion frame 289 (fixed sheet)
+tile 290 188 1017 15 15   # explosion frame 290 (fixed sheet)
+tile 282 206 1017 15 14   # harvest dust frame 282 (fixed sheet)
+tile 283 224 1017 15 16   # harvest dust frame 283 (fixed sheet)
+tile 284 3 1051 16 16   # harvest dust frame 284 (fixed sheet)
+tile 330 22 1051 26 26   # cursor 330 (fixed sheet)
+tile 331 51 1051 26 26   # cursor 331 (fixed sheet)
+fake trans 80 1051 32 32   # transparent-marker reference (ff00ff)
+fake pal_black 115 1051 32 32   # palette slot 0 (000000)
+fake pal_olive 150 1051 32 32   # palette slot 1 (808000)
+fake pal_yellow 185 1051 32 32   # palette slot 2 (ffff00)
+fake pal_blue 220 1051 32 32   # palette slot 3 (0000ff)
+fake pal_red 3 1086 32 32   # palette slot 4 (ff0000)
+fake pal_grey 38 1086 32 32   # palette slot 5 (808080)
+fake pal_white 73 1086 32 32   # palette slot 6 (ffffff)
+fake pal_maroon 108 1086 32 32   # palette slot 7 (800000)

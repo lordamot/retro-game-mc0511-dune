@@ -1,0 +1,85 @@
+; =========================================================================
+; mission.mac - S9 runtime mission-end check and timed REINF table.
+; (MISSION_LOAD / M_SCALE_HP / SP_OPEN / SP_GETW live in disk-streamed
+; src/ov_mis.mac for M6-0 resident CPU RAM headroom.)
+; =========================================================================
+
+END_DIV = 300.				; S9: level-end check cadence
+
+; MISSION_CHECK - S9 game_is_level_finished / game_is_level_won, called
+; every battle pass.  Every END_DIV (300) ticks:
+;   over = (ST_PL == 0)
+;       || (FE_MISSION > 1 && ST_OT == 0)
+;       || ((winFlags & 4) && quota > 0 && HUD_VAL >= quota)
+;   won  = ((loseFlags & 3) && ST_PL != 0 && (FE_MISSION == 1 || ST_OT == 0))
+;       || ((loseFlags & 4) && quota > 0 && HUD_VAL >= quota)
+; Sets LEVEL_OVER = 1 (won) or 2 (lost); on defeat divides SCORE by 10.
+; Clobbers R0-R5.
+MISSION_CHECK:
+	TST	LEVEL_OVER
+	BNE	MC_RET
+	CLR	R2			; ST_PL: player structures with HP > 0
+	CLR	R5			; R5 = ST_OT: enemy structures with HP > 0
+	MOV	#STRUCTS,R0
+	MOV	#MAX_STRUCT,R3
+1$:	BIT	#1,O_FLAGS(R0)
+	BEQ	2$
+	TST	O_HP(R0)
+	BLE	2$
+	CALL	OBJ_OWN_PL
+	BNE	15$
+	INC	R2
+	BR	2$
+15$:	INC	R5
+2$:	ADD	#S_STRIDE,R0
+	SOB	R3,1$
+	MOVB	MIS_HEADER+10.,R1
+	CALL	HOUSE_OF		; R4 = player house (preserves R2,R5!)
+	MOV	H_QUOTA(R4),R4		; creditsQuota
+	TST	R2			; ST_PL == 0 -> mission over
+	BEQ	MC_OVR
+	CMP	FE_MISSION,#1		; M2+: enemy wiped out (ST_OT == 0)?
+	BLE	25$
+	TST	R5
+	BEQ	MC_OVR
+25$:	BIT	#4,MIS_HEADER+6		; winFlags bit 2 (quota)
+	BEQ	MC_RET
+	TST	R4
+	BEQ	MC_RET
+	CMP	HUD_VAL,R4		; shown credits >= quota? (unsigned)
+	BLO	MC_RET
+MC_OVR:	BIT	#3,MIS_HEADER+8.	; loseFlags bits 0-1
+	BEQ	3$
+	TST	R2
+	BEQ	3$
+	CMP	FE_MISSION,#1		; M2+: must have ST_OT == 0 for non-quota win
+	BLE	MC_WON
+	TST	R5
+	BEQ	MC_WON
+3$:	BIT	#4,MIS_HEADER+8.	; loseFlags bit 2 (quota)
+	BEQ	MC_LST
+	TST	R4
+	BEQ	MC_LST
+	CMP	HUD_VAL,R4
+	BLO	MC_LST
+MC_WON:	MOV	#1,LEVEL_OVER		; SFX_VICTORY plays in OVE_END_DRAW after load
+	BR	MC_FIN
+MC_LST:	MOV	#2,LEVEL_OVER		; SFX_DEFEAT plays in OVE_END_DRAW after load
+	MOV	SCORE,R1		; S9: score = score / 10 on defeat
+	BGE	4$
+	CLR	R1
+4$:	CLR	R0
+	DIV	#10.,R0
+	MOV	R0,SCORE
+MC_FIN:	CLR	GHOST_ON
+MC_RET:	RETURN
+
+LEVEL_OVER:	.WORD	0		; S9: 0 playing, 1 won, 2 lost
+END_CLK:	.WORD	0		; S9: 300-tick end-check counter
+
+; Timed REINF table (up to 16 entries x 8 B: house, type, loc, rep, timer, init)
+MAX_REINF = 16.
+REINF_N:	.WORD	0
+REINF_CLK:	.WORD	0
+REINF_TAB:	.BLKB	MAX_REINF*8.
+		.EVEN

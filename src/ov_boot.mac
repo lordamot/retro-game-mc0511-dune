@@ -1,0 +1,173 @@
+; =========================================================================
+; ov_boot.mac - M6-0 disk-streamed boot & mission-asset loader overlay.
+;
+; Assembled at .=OVB_BASE (= BATTLE_ARENA) by tools/build_dune.py and
+; packed into DUNE.DAT (OVB_DAT_BLK, 1 block = 512 B cap).  Streams into
+; BATTLE_ARENA twice:
+;   * OVB_ENTRY   (+0): OVB_BOOT - one-time boot init (universal 194-tile
+;                       P0 -> PPU RAM0, universal gap2 LZ -> WIN_TILE_BASE,
+;                       static 3xAY sound tables -> PPU bank, ov_menu -> RAM0).
+;   * OVB_MIS_VEC (+4): OVB_MIS  - per-mission asset loader (read MIS_DIR,
+;                       record MIS_CPU_BLK/MIS_CPU_W/MIS_OVL_BLK,
+;                       reload universal CPU tables -> TILES_UNI, stream
+;                       shared sprite P0 -> PPU bank and sprite CPU -> gap2).
+;
+; Runs BEFORE frontend.bin (boot) or BEFORE mission cpu_blob loads into
+; BATTLE_ARENA (mission launch), so resident CPU RAM cost is 0 bytes.
+; =========================================================================
+
+		.ASECT
+		.=OVB_BASE
+OVB_ENTRY:	JMP	OVB_BOOT		; +0: one-time boot loader ; lint-ok: R03
+OVB_MIS_VEC:	JMP	OVB_MIS			; +4: per-mission loader ; lint-ok: R03
+
+; ---- OVB_BOOT: universal tiles (RAM0 + gap2) + static 3xAY tables ----
+OVB_BOOT:	MOV	#P0_TILE_BASE,R0
+		MOV	#UNI_TP0_W,R1
+		MOV	#UNI_TP0_BLK,R2
+		CALL	P0_STREAM
+		MOV	#WIN_TILE_BASE,R0
+		MOV	#UNI_WIN_W,R1
+		MOV	#UNI_WIN_BLK,R2
+		CALL	WIN_STREAM
+		TST	AY_FOUND		; upload static 3xAY tables once
+		BEQ	9$
+		MOV	#SND_STAT_DST,R0
+		MOV	#SND_STAT_W,R1
+		MOV	#SND_STAT_BLK,R2
+		CALL	BANK_STREAM
+9$:		CALL	OVB_LOAD_OVU
+		CLR	@#177560		; silence RT-11 terminal after load
+		TST	@#177562
+		MOV	#INTERR_MAIN,@#100	; hook CPU 50 Hz + trap-4 vectors
+		MOV	#TRAP4_ERROR,@#4
+		RETURN
+		; Preload ov_menu.bin (3 blocks = 1536 B) ONCE into PPU RAM0
+		; at P0_OVU_BASE for instant zero-floppy mid-battle swaps!
+OVB_LOAD_OVU:	MOV	#P0_OVU_BASE,R0
+		MOV	#OVU_DAT_W,R1
+		MOV	#OVU_DAT_BLK,R2
+		BR	P0_STREAM
+
+; ---- OVB_MIS: lookup MIS_DIR, reload TILES_UNI, stream mission sprites ----
+OVB_MIS:	TST	MENU_WAS		; Trap 4 mid-modal? restore RAM0 ov_menu!
+		BEQ	0$
+		CLR	MENU_WAS
+		CLR	MENU_OPEN
+		CALL	OVB_LOAD_OVU
+0$:		MOV	#256.,R1		; 512 B MIS_DIR -> P0_STAGE
+		MOV	#DIR_DAT_BLK,R2
+		CALL	RT_READ_RETRY
+		MOV	FE_HOUSE,R1		; 0=Hark, 1=Atr, 2=Ord
+		MUL	#9.,R1			; odd dest: low product in R1
+		ADD	FE_MISSION,R1
+		DEC	R1			; 0..26 mission slot
+		MUL	#14.,R1			; * 14 bytes (7 words) per MIS_DIR entry
+		ADD	#P0_STAGE,R1
+		TST	(R1)			; cpu_blk != 0 (packed in DUNE.DAT)?
+		BNE	1$
+		MOV	#1,FE_MISSION		; safety fallback -> M1
+		MOV	FE_HOUSE,R1
+		MUL	#126.,R1		; 9 * 14 bytes
+		ADD	#P0_STAGE,R1
+1$:		MOV	(R1)+,MIS_CPU_BLK
+		MOV	(R1)+,MIS_CPU_W
+		MOV	(R1)+,MIS_OVL_BLK
+		MOV	(R1)+,OB_SP0B
+		MOV	(R1)+,OB_SCPUB
+		MOV	(R1)+,OB_SP0W
+		MOV	(R1)+,OB_SCPUW
+		; Restore universal CPU tile + move/cmb tables (after BATTLE_ARENA)
+		MOV	#-1,TCACHE
+		MOV	#UNI_CPU_W,R1
+		MOV	#UNI_CPU_BLK,R2
+		MOV	#TILES_UNI,R3
+		CALL	RT_LOAD_RAW		; P0_STREAM / SONG_PRELOAD / LOAD_MIS_CPU follow
+		; Skip streaming sprites (23..43 floppy blocks!) if same pack already loaded
+		CMP	OB_SP0B,LAST_SPR_PACK
+		BEQ	2$
+		CLR	LAST_SPR_PACK		; invalidate before stream (Trap 4 safety)
+		; Stream shared sprite P0 pack -> PPU bank[0..] in 8-block chunks
+		CLR	R0
+		MOV	OB_SP0W,R1
+		MOV	OB_SP0B,R2
+		CALL	P0_STREAM
+		; Stream shared sprite CPU pack -> Planes 1+2 gap2
+		MOV	#WIN_SPR_BASE,R0
+		MOV	OB_SCPUW,R1
+		MOV	OB_SCPUB,R2
+		CALL	WIN_STREAM
+		MOV	OB_SP0B,LAST_SPR_PACK
+2$:		; Stream battle song into PPU bank now while P0_STAGE (OBJ_POOL) is free,
+		; keeping PP_MUS_CMD = 2 (muted) until MAIN_BEGIN finishes initial render.
+		MOV	#SONG_BATTLE,R0
+		JMP	SONG_PRELOAD
+
+; P0_STREAM - stream R1 words from DUNE.DAT block R2 -> PPU dst R0 in
+; 8-block (2048 w) chunks via free P0_STAGE (RAM0 byte addr if R0 < 0,
+; else PPU bank word offset).
+P0_STREAM:	MOV	R0,OB_OFF
+		MOV	R1,OB_REM
+		BEQ	9$
+		MOV	R2,OB_BLK
+		MOV	#<P0_STAGE/2>,TILESET_SRC
+1$:		MOV	OB_REM,R0
+		MOV	#2048.,OB_UP		; 8-block (4096 B) chunks in 4120 B P0_STAGE
+		CMP	R0,#2048.
+		BGE	2$
+		MOV	R0,OB_UP
+2$:		MOV	OB_UP,R1
+		MOV	OB_BLK,R2
+		CALL	RT_READ_RETRY
+		CALL	TB_K1_SYNC
+		MOV	OB_OFF,TILESET_DST
+		MOV	OB_UP,TILESET_WORDS
+		CALL	SEND_TILESET
+		CALL	PP_WAIT
+		MOV	OB_UP,R0
+		TST	OB_OFF			; RAM0 (>= 100000): byte addr -> *2
+		BPL	3$
+		ASL	R0
+3$:		ADD	R0,OB_OFF
+		ADD	#8.,OB_BLK
+		SUB	OB_UP,OB_REM
+		BGT	1$
+9$:		RETURN
+
+; WIN_STREAM - R0 = window base address, R1 = word count, R2 = DUNE.DAT blk.
+; Reuses OB_OFF/OB_REM/OB_BLK/OB_UP (disjoint from P0_STREAM).
+WIN_STREAM:	MOV	R0,OB_OFF
+		MOV	R1,OB_REM
+		BEQ	9$
+		MOV	R2,OB_BLK
+1$:		MOV	OB_REM,R1
+		CMP	R1,#2048.		; 8-block (4096 B) chunks in free P0_STAGE
+		BLE	2$
+		MOV	#2048.,R1
+2$:		MOV	R1,OB_UP
+		MOV	OB_BLK,R2
+		CALL	RT_READ_RETRY
+		MOV	OB_UP,R1
+		MOV	#176640,R3
+		MOV	OB_OFF,@R3		; latch first window cell
+		ADD	R1,OB_OFF		; advance destination window addr
+		MOV	#P0_STAGE,R4
+5$:		MOV	(R4)+,@#176642
+		INC	@R3
+		SOB	R1,5$
+		ADD	#8.,OB_BLK
+		SUB	OB_UP,OB_REM
+		BGT	1$
+9$:		RETURN
+
+OB_BLK:		.WORD	0
+OB_UP:		.WORD	0
+OB_OFF:		.WORD	0
+OB_REM:		.WORD	0
+OB_SP0B:	.WORD	0
+OB_SCPUB:	.WORD	0
+OB_SP0W:	.WORD	0
+OB_SCPUW:	.WORD	0
+		.EVEN
+OVB_END:	.WORD	0
+		.END	OVB_ENTRY

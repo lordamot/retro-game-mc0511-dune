@@ -1,0 +1,18 @@
+# other.txt - pixel directory for other.bmp.
+# Coordinates: top-left origin, pixels; they point at the 32x32
+# tile itself (each cell carries a 3 px black margin that is
+# never read).  'transparent' is the marker colour: pixels
+# painted with it bake to palette slot 0 (like the cartridge's
+# alpha-0).  Entry kinds:
+#   tile <name> <x> <y> <w> <h> usage=<opt>   a real tile (name =
+#                                  cartridge icon number, or
+#                                  'fog').  usage is the conversion
+#                                  mode; 'plain' =
+#                                  straight to UKNC plane data
+#                                  (more options to come)
+#   fake <name> <x> <y> <w> <h>   a reference swatch, never baked
+transparent = ff00ff
+
+tile fog 3 3 32 32 usage=plain   # fog of war - tile 0, painted over unexplored cells
+fake trans 41 3 32 32   # transparent-marker reference (ff00ff)
+fake pal_black 79 3 32 32   # palette slot 0 (000000)

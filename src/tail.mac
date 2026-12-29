@@ -1,0 +1,4 @@
+; tail.mac - end of assembly.  ppu.mac sits right before this; build_dune.py
+; extracts PP_START..PP_END into DUNE.DAT and truncates DUNE.SAV at PP_START
+; (asserting PP_START <= 136000 octal = 94 blocks, under PROG_TOP = 136556).
+		.END RT_ENTRY

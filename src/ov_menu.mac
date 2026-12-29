@@ -1,0 +1,533 @@
+; =========================================================================
+; ov_menu.mac - Disk-streamed unified Structure / Build / CHOAM modal
+; overlay (3 blocks = 1,536 B @ BATTLE_ARENA, identical slot to ov_end.bin).
+;
+; Assembled at .=OVU_BASE (= BATTLE_ARENA) and packed into DUNE.DAT
+; (OVU_DAT_BLK, 3 blocks = 1,536 B = SPR_POOL..READY_DESC slot; leaves
+; MIS_SPN_BLK..MIS_BSTAMP and MAP_ICON untouched).
+;
+; Entry vectors:
+;   OVU_BASE + 0 : OVMN_OPEN (draw framed box + structure header + rows)
+;   OVU_BASE + 4 : OVMN_DRAW (redraw rows when MENU_SEL changed)
+;   OVU_BASE + 8.: OVMN_KEY  (R0 = key bitmap: Up/Down/A confirm/B exit)
+;
+; Deferred actions (PLACE / CANCEL / LAUNCH / EJECT / REPAIR / STOP REPAIR)
+; store an action code in MENU_ACT (1..5) and clear MENU_OPEN = 0 so HU_MCLS
+; restores SPR_POOL..READY_DESC BEFORE executing MENU_EXEC_ACT.
+; =========================================================================
+
+		.ASECT
+		.=OVU_BASE
+OVU_ENTRY:	JMP	OVMN_OPEN		; +0 ; lint-ok: R03
+OVU_DRAW_VEC:	JMP	OVMN_DRAW		; +4 ; lint-ok: R03
+OVU_KEY_VEC:	JMP	OVMN_KEY		; +8.
+
+MD_ACTS = SPR_MSCRATCH+60.		; up to 4 Mode B action codes (1..7)
+
+; ---- OVMN_OPEN: draw framed modal box + structure name header + footer ----
+OVMN_OPEN:
+	MOV	MENU_YARD,R0
+	MOVB	O_TYPE(R0),R1
+	ASL	R1
+	MOV	NAME_TAB(R1),R3		; header = structure name
+	MOV	#S_HINT,R4
+	CALL	MD_OPEN_HDR
+	MOV	#-1,MD_LAST_SEL
+	CLR	MD_TOP
+	; fall through into OVMN_DRAW
+
+; ---- OVMN_DRAW: draw modal rows when MENU_SEL changed (scrollable >6) ----
+OVMN_DRAW:
+	MOV	MENU_SEL,R0
+	CMP	R0,MD_LAST_SEL
+	BEQ	MD_RET
+	MOV	R0,MD_LAST_SEL
+	CALL	TEXT_ON_MAP
+	CALL	MENU_ITEM_CNT		; R1 = total items
+	TST	R1
+	BLE	MD_RET
+	CMP	R1,#6.
+	BLE	MD_NSCR
+	MOV	MD_TOP,R3
+	CMP	R0,R3
+	BGE	11$
+	MOV	R0,R3
+	BR	12$
+11$:	MOV	R0,R2
+	SUB	#5.,R2
+	CMP	R2,R3
+	BLE	13$
+	MOV	R2,R3
+12$:	MOV	R3,MD_TOP
+	MOV	R1,-(SP)		; save total count across TEXT_ERASE
+	MOV	#MD_Y0+20.,R1
+	CALL	MD_SCR_C2
+	DEC	R5
+	MOV	#MD_W-2,R1
+	MOV	#58.,R2
+	CALL	TEXT_ERASE		; MD_SCR_C2 & TEXT_ERASE preserve R3 (= MD_TOP)!
+	MOV	(SP)+,R1
+13$:	MOV	R3,MD_I
+	ADD	#6.,R3
+	CMP	R3,R1
+	BLE	14$
+	MOV	R1,R3
+14$:	MOV	R3,MD_END
+MD_CMP:	MOV	#MD_Y0+21.,MD_SY
+	MOV	#9.,MD_PITCH
+	BR	MD_GO
+MD_NSCR:
+	CLR	MD_I
+	MOV	R1,MD_END
+	CMP	R1,#4.
+	BGT	MD_CMP			; 5..6 items: compact 9 px
+	MOV	#MD_Y0+26.,MD_SY	; <=4 items: 12 px pitch
+	MOV	#12.,MD_PITCH
+MD_GO:	CALL	MENU_IS_BLD
+	BEQ	MD_ACTS_DR		; R0 = MENU_YARD (preserved by MENU_IS_BLD!)
+	MOVB	O_TYPE(R0),R1
+	CMP	R1,#CONYARD_TYPE
+	BEQ	MD_L
+	CMP	R1,#STARPORT_TYPE
+	BEQ	MD_CHOAM
+	JMP	MD_FACT
+MD_RET:	RETURN
+
+; ---- Mode B: Structure Action Modal (Ready/Busy/Palace/Repair/Other) ----
+MD_ACTS_DR:
+	CALL	MENU_BUILD_ACTS
+1$:	MOV	MD_I,R1
+	MOVB	MD_ACTS(R1),R2
+	ASL	R2
+	MOV	MD_ACT_STR-2(R2),R3
+	CMP	R2,#4			; 1=PLACE, 2=CANCEL -> compose "<ACT> <NAME>"
+	BGT	3$
+	MOV	#PROGBUF,HP_DST
+	CALL	HP_APP
+	MOV	MENU_YARD,R0
+	MOV	#S_UPGRADE,R3
+	BIT	#SF_UPG,S_FLAGS2(R0)
+	BNE	13$
+	MOV	S_OBJTYPE(R0),R1
+	ASL	R1
+	MOV	NAME_TAB(R1),R3
+	BIT	#SF_UNIT,S_FLAGS2(R0)
+	BEQ	13$
+	MOV	UNAME_TAB(R1),R3
+13$:	CALL	HP_APP
+	CLRB	@HP_DST
+	MOV	#PROGBUF,R3
+3$:	CALL	MD_DRAW_R1
+	CALL	MD_STEP
+	BLT	1$
+	RETURN
+MD_ACT_STR:
+	.WORD	S_PLACE,S_CANCEL,S_LAUNCH,S_EJECT,S_REPAIR,S_STOPREP,S_EXIT
+
+; ---- Mode A: ConYard structure list ----
+MD_L:	MOV	MD_I,R0
+	CMP	R0,MIS_YARD		; trailing UPGRADE / REPAIR row?
+	BLT	MD_L1
+	SUB	MIS_YARD,R0		; 0 or 1 trailing slot
+	CALL	MD_DRAW_TRAIL
+	BR	MD_NEXT
+MD_L1:	MOV	#MIS_YARD+2,R2
+	ASL	R0			; i * 4 B (req_lo w, type/req_hi b, time/upg b)
+	ASL	R0
+	ADD	R0,R2
+	MOV	MENU_YARD,R0
+	CALL	YARD_ITEM_OK		; R1 = 1 unlocked, 0 locked (preserves R2)
+	CALL	MD_SET_C
+	MOVB	2(R2),R1
+	BIC	#177740,R1		; type bits 0..4
+	MOV	R1,R2
+	ASL	R2
+	MOV	NAME_TAB(R2),R3
+	CALL	CMB_ST_TY
+	MOV	2(R1),R0		; buildCredits
+MD_RGO:	CALL	MD_DRAW_ROW
+MD_NEXT:
+	CALL	MD_STEP
+	BLT	MD_L
+	RETURN
+
+; ---- Mode A: Starport CHOAM market list (R0 = MENU_YARD from MD_GO) ----
+MD_CHOAM:
+	CALL	OBJ_HOUSE_OF
+	MOV	H_CREDITS(R4),MD_COSTV
+MD_CL:	MOV	MD_I,R0
+	CMP	R0,CHOAM_N
+	BLT	MD_C1
+	CALL	MD_DRAW_REP
+	BR	MD_CNX
+MD_C1:	ASL	R0
+	ASL	R0
+	ADD	#CHOAM_TAB,R0
+	MOV	R0,-(SP)
+	CLR	R1
+	TSTB	1(R0)
+	BEQ	MD_C2
+	CMP	2(R0),MD_COSTV
+	BGT	MD_C2
+	MOVB	(R0),R1
+	MOV	MENU_YARD,R0
+	CALL	UNIT_CAP_OK		; R1 = 1 ok / 0 full
+MD_C2:	CALL	MD_SET_C
+	MOV	(SP),R0
+	MOVB	(R0),R1
+	MOV	2(R0),R0
+	ASL	R1
+	MOV	UNAME_TAB(R1),R3
+	CALL	MD_DRAW_ROW
+	MOV	(SP)+,R1
+	MOVB	1(R1),R0
+	CALL	NUM_STR
+	MOV	#12.,R1
+	CALL	MD_TXT
+MD_CNX:	CALL	MD_STEP
+	BLT	MD_CL
+	RETURN
+
+; ---- Mode A: Unit Factory list (Barracks/WOR/LF/HF/HiTech -> MIS_FACT) ----
+MD_FACT:
+	MOV	R1,MD_FTY
+	CLR	MD_I
+	MOV	#MIS_FACT,R3
+	MOV	(R3)+,MD_FREM
+	BLE	MD_FTR
+MD_FL:	MOV	(R3),R2
+	BIC	#177760,R2		; ft low nibble
+	CMP	R2,MD_FTY
+	BNE	MD_FNX
+	CMP	MD_I,MD_TOP
+	BLT	MD_FSK
+	CMP	MD_I,MD_END
+	BGE	MD_FSK
+	MOV	R3,-(SP)
+	MOV	R3,R2
+	MOV	MENU_YARD,R0
+	CALL	FACT_ITEM_OK		; R1 = 1 unlocked, 0 locked
+	CALL	MD_SET_C
+	CALL	FACT_UT			; R1 = unit type (0..17)
+	MOV	2(R2),R0
+	BIC	#176000,R0		; unit cost
+	ASL	R1
+	MOV	UNAME_TAB(R1),R3
+	CALL	MD_DRAW_ROW
+	MOV	(SP)+,R3
+MD_FSK:	INC	MD_I
+MD_FNX:	CMP	(R3)+,(R3)+
+	DEC	MD_FREM
+	BGT	MD_FL
+MD_FTR:	CLR	-(SP)			; trailing row index (0=UPG/REP, 1=REP)
+MD_FTL:	CMP	MD_I,MD_END
+	BGE	MD_FRT
+	MOV	(SP),R0
+	CALL	MD_DRAW_TRAIL
+	INC	MD_I
+	INC	(SP)
+	BR	MD_FTL
+MD_FRT:	TST	(SP)+
+	RETURN
+
+MD_STEP:
+	INC	MD_I
+	CMP	MD_I,MD_END
+	RETURN
+
+MD_SET_C:
+	MOV	#TXT_SAND,R0
+	TST	R1
+	BNE	1$
+	SWAB	R0			; TXT_SAND(1) -> TXT_RED(400)
+1$:	MOV	R0,MD_COL
+	RETURN
+
+; MD_DRAW_TRAIL - R0 = trailing index (0 = first trailing row, 1 = second).
+MD_DRAW_TRAIL:
+	TST	R0
+	BNE	MD_DRAW_REP
+	CALL	YARD_CAN_UPG		; R0 = upgrade cost (or 0 -> REPAIR, sets Z)
+	BEQ	MD_DRAW_REP
+	MOV	#S_UPGRADE,R3
+	BR	MD_DTR
+MD_DRAW_REP:
+	CALL	YARD_CAN_REP
+	MOV	#S_REPAIR,R3
+	DEC	R0
+	BEQ	MD_DRAW_R1
+	MOV	#S_STOPREP,R3
+MD_DRAW_R1:
+	MOV	#-1,R0
+MD_DTR:	MOV	#TXT_SAND,MD_COL
+MD_DRAW_ROW:
+	MOV	R0,-(SP)		; price (or -1) pushed first
+	MOV	R3,-(SP)		; name string ptr on top
+	MOV	#40,R1			; ' ' + NUL terminator
+	CMP	MD_I,MENU_SEL
+	BNE	1$
+	MOV	#76,R1			; '>' + NUL terminator
+	BIS	#TXT_RED,MD_COL		; SAND(1)->WHITE(401), RED(400)->RED(400)
+1$:	MOV	R1,MD_MARKB
+	MOV	MD_SY,R1
+	ADD	MD_PITCH,MD_SY
+	CALL	MD_SCR_C2
+	MOV	R5,MD_ROW
+	MOV	#MD_MARKB,R3
+	CALL	MD_TXT0			; returns R5 = MD_ROW + 1 (1-char marker)
+	INC	R5			; col +2
+	MOV	(SP)+,R3		; name string ptr
+	CALL	MD_TXT0
+	MOV	(SP)+,R0		; price -> sets N directly (bit 15 = -1)
+	BMI	MD_DRR
+	CALL	NUM_STR
+	MOV	#15.,R1
+MD_TXT:	MOV	MD_ROW,R5
+	ADD	R1,R5
+MD_TXT0:
+	MOV	MD_COL,R4
+	JMP	TEXT_AT
+MD_DRR:	RETURN
+
+; ---- OVMN_KEY: R0 = key bitmap; navigate/confirm/close modal ----
+OVMN_KEY:
+	CALL	KEY_EDGE
+	MOV	R0,R2
+	MOV	#-1,R0
+	BIT	#KEY_UP,R2
+	BNE	MENU_STEP
+	NEG	R0
+	BIT	#KEY_DOWN,R2
+	BNE	MENU_STEP
+	BIT	#KEY_FIRE,R2
+	BNE	MENU_CONFIRM
+	BIT	#KEY_AP2,R2
+	BNE	MC_NO
+	RETURN
+
+MENU_STEP:
+	CALL	MENU_ITEM_CNT		; preserves R0, returns R1 = count
+	TST	R1
+	BLE	MSE_END
+	ADD	MENU_SEL,R0
+	BPL	MSE_1
+	ADD	R1,R0
+MSE_1:	CMP	R0,R1
+	BLT	MSE_3
+	CLR	R0
+MSE_3:	MOV	R0,MENU_SEL
+MSE_END:
+	RETURN
+
+MENU_CONFIRM:
+	CALL	MENU_IS_BLD
+	BNE	MC_BLD_M
+	CALL	MENU_BUILD_ACTS
+	MOV	MENU_SEL,R1
+	MOVB	MD_ACTS(R1),R2
+	CMP	R2,#7			; EXIT
+	BEQ	MC_EX
+	CMP	R2,#6			; STOP REPAIR -> action 5 (TOGGLE_REPAIR)
+	BNE	MC_SET_A
+	DEC	R2
+MC_SET_A: MOV	R2,MENU_ACT		; deferred execution AFTER SWAP_OVU!
+	BR	MC_NO
+MC_EX:	CALL	SFX_CLK
+	BR	MC_NO
+MC_BLD_M:
+	CALL	MENU_BASE_CNT
+	CMP	MENU_SEL,R1
+	BLT	MC_BLD
+	BEQ	MC_TR0
+MC_TRP:	MOV	#5,R2			; deferred TOGGLE_REPAIR
+	BR	MC_SET_A
+MC_TR0:	CALL	YARD_CAN_UPG		; first trailing row: UPGRADE or REPAIR
+	BEQ	MC_TRP
+	MOV	MENU_YARD,R0
+	MOVB	O_TYPE(R0),R3
+	MOV	#<10.*256.>,R1		; MD: 10 build ticks
+	MOV	#SF_UPG,R2
+	BR	MC_START
+MC_BLD:	MOVB	O_TYPE(R0),R1		; R0 = MENU_YARD (preserved by MENU_BASE_CNT!)
+	CMP	R1,#CONYARD_TYPE
+	BNE	MC_N1
+	MOV	MENU_SEL,R2
+	ASL	R2			; 4 B/item
+	ASL	R2
+	ADD	#MIS_YARD+2,R2
+	CALL	YARD_ITEM_OK		; R1 = 1 unlocked, 0 locked
+	BEQ	MC_ERR
+	MOVB	2(R2),R3
+	BIC	#177740,R3		; structure type
+	MOVB	3.(R2),R1
+	BIC	#177700,R1		; buildTime (bits 0..5)
+	SWAB	R1
+	CLR	R2
+	BR	MC_START
+MC_N1:	CMP	R1,#STARPORT_TYPE
+	BEQ	MC_CHOAM
+	MOV	R1,R5
+	MOV	#MIS_FACT,R2
+	MOV	(R2)+,R3
+	BEQ	MC_NO
+	MOV	MENU_SEL,R4
+MC_FL:	MOV	(R2),R1
+	BIC	#177760,R1		; ft low nibble
+	CMP	R1,R5
+	BNE	MC_FN
+	DEC	R4
+	BMI	MC_FH
+MC_FN:	CMP	(R2)+,(R2)+
+	SOB	R3,MC_FL
+	BR	MC_NO
+MC_FH:	CALL	FACT_ITEM_OK		; R1 = 1 unlocked, 0 locked
+	BEQ	MC_ERR
+	CALL	FACT_UT			; R1 = unit type (0..17)
+	MOV	R1,R3
+	MOV	(R2),R1
+	ASH	#-9.,R1			; buildTime
+	SWAB	R1
+MC_UNIT:
+	MOV	#SF_UNIT,R2
+MC_START:
+	CALL	PROD_START
+	CALL	SFX_SEL
+	BR	MC_NO
+MC_ERR:	CALL	SFX_ERR
+MC_NO:	CLR	MENU_OPEN
+	RETURN
+
+; ---- MC_CHOAM: R0 = Starport: confirm purchase of CHOAM_TAB[MENU_SEL] ----
+MC_CHOAM:
+	MOV	MENU_SEL,R2
+	ASL	R2
+	ASL	R2
+	ADD	#CHOAM_TAB,R2
+	TSTB	1(R2)
+	BEQ	MC_ERR
+	MOVB	(R2),R1			; unit type
+	CALL	UNIT_CAP_OK		; refuse if house at H_MAXUNIT or pool full
+	BEQ	MC_ERR
+	CALL	OBJ_HOUSE_OF		; preserves R0, R2
+	MOV	2(R2),R3
+	CMP	R3,H_CREDITS(R4)
+	BGT	MC_ERR
+	SUB	R3,H_CREDITS(R4)
+	DECB	1(R2)
+	MOVB	(R2),R3
+	MOV	#10.,R1
+	BR	MC_UNIT
+
+; YARD_ITEM_OK - R0 = ConYard, R2 = &MIS_YARD item -> R1 = 1 ok / 0 locked.
+YARD_ITEM_OK:
+	MOVB	3.(R2),R1		; time | req_upg<<6
+	ASH	#-6,R1			; req_upg (0/1)
+	CMP	R1,S_UPG(R0)
+	BGT	YIO_NO
+	CALL	OBJ_HOUSE_OF		; preserves R0, R2
+	MOV	(R2),R1			; req_lo
+	BIC	H_BUILT(R4),R1
+	BNE	YIO_NO
+	CLR	R1
+	BISB	2(R2),R1		; type | req_hi<<5
+	MOV	R1,R3
+	ASH	#-5,R3			; req_hi (bits 16..18)
+	BIC	H_BUILTH(R4),R3
+	BNE	YIO_NO
+	BIC	#177740,R1		; structure type (0..18)
+	MOV	#1,R3			; preserve R2 (&MIS_YARD item) for MC_BLD!
+	ASH	R1,R3
+	BIT	#4004,R3		; max 1 Palace (bit 2) / Starport (bit 11)
+	BEQ	2$
+	BIT	R3,H_BUILT(R4)
+	BNE	YIO_NO
+	; Also reject if another ConYard of this house is already building/holding it
+	MOV	#STRUCTS,R3
+	MOV	#MAX_STRUCT,R5
+1$:	BIT	#1,O_FLAGS(R3)
+	BEQ	15$
+	CMPB	O_TYPE(R3),#CONYARD_TYPE
+	BNE	15$
+	CMPB	O_HOUSE(R3),O_HOUSE(R0)
+	BNE	15$
+	CMP	S_OBJTYPE(R3),R1	; idle ConYard holds -1 (never matches 2/11)
+	BEQ	YIO_NO
+15$:	ADD	#S_STRIDE,R3
+	SOB	R5,1$
+2$:	CMP	R1,#REPAIR_TYPE		; Repair requires LF (bit 3) or HF (bit 4)
+	BNE	YIO_OK
+	BIT	#<10+20>,H_BUILT(R4)
+	BEQ	YIO_NO
+YIO_OK:	MOV	#1,R1
+	RETURN
+YIO_NO:	CLR	R1
+	RETURN
+
+; FACT_ITEM_OK - B3-7 S6: R0 = unit factory, R2 = &MIS_FACT item (4 B) ->
+; R1 = 1 unlocked, 0 locked (checks S_UPG, Outpost, HiTech, UNIT_CAP_OK).
+FACT_ITEM_OK:
+	MOV	2(R2),R1
+	ASH	#-10.,R1		; req_upg (0..3)
+	CMP	R1,S_UPG(R0)
+	BGT	YIO_NO
+	CALL	OBJ_HOUSE_OF		; R4 = house (preserves R0, R2)
+	CALL	FACT_UT			; R1 = unit type (0..17)
+	CMP	R1,#17.
+	BEQ	FIO_OP
+	MOV	#1,R3
+	ASH	R1,R3
+	BIT	#14400,R3		; bits 8(Dev),11(Devas),12(Sonic) -> HiTech
+	BNE	FIO_HT
+	BIT	#3200,R3		; bits 7(Laun),9(Tank),10(Siege) -> Outpost
+	BEQ	FIO_OK
+FIO_OP:	BIT	#4,H_BUILTH(R4)		; Outpost (bit 18)
+	BEQ	YIO_NO
+	BR	FIO_OK
+FIO_HT:	BIT	#40,H_BUILT(R4)		; HiTech (bit 5)
+	BEQ	YIO_NO
+FIO_OK:	JMP	UNIT_CAP_OK		; R1 already holds unit type (0..17)!
+
+FACT_UT:
+	MOV	(R2),R1
+	ASH	#-4,R1
+	BIC	#177740,R1
+	RETURN
+
+MENU_BASE_CNT:
+	MOVB	O_TYPE(R0),R1		; R0 = MENU_YARD (from MENU_IS_BLD)
+	CMP	R1,#CONYARD_TYPE
+	BNE	MBC_N1
+	MOV	MIS_YARD,R1
+	RETURN
+MBC_N1:	CMP	R1,#STARPORT_TYPE
+	BNE	MBC_F
+	MOV	CHOAM_N,R1
+	RETURN
+MBC_F:	JMP	FACT_COUNT
+
+MENU_ITEM_CNT:
+	MOV	R0,-(SP)
+	CALL	MENU_IS_BLD
+	BNE	1$
+	CALL	MENU_BUILD_ACTS
+	BR	MIC_NR
+1$:	CALL	MENU_BASE_CNT
+	CALL	YARD_CAN_UPG
+	BEQ	MIC_NU
+	INC	R1
+MIC_NU:	CALL	YARD_CAN_REP
+	BEQ	MIC_NR
+	INC	R1
+MIC_NR:	MOV	(SP)+,R0
+	RETURN
+
+; Overlay-local Mode B strings (0 bytes in DUNE.SAV!)
+S_PLACE:	.ASCIZ	/PLACE /
+S_CANCEL:	.ASCIZ	/CANCEL /
+S_STOPREP:	.ASCIZ	/STOP REPAIR/
+S_LAUNCH:	.ASCIZ	/LAUNCH/
+S_EJECT:	.ASCIZ	/EJECT UNIT/
+S_EXIT:		.ASCIZ	/EXIT/
+		.EVEN
+OVU_END = .
+		.END	OVU_ENTRY

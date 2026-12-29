@@ -1,0 +1,47 @@
+# Module order for the game build = memory order of the final image.
+# tools/build_dune.py concatenates these into build/dune.mac and assembles
+# the result with bin/macro11.  Paths are repo-relative; build/ entries are
+# generated during the build.
+#
+# Layout constraints: boot.mac must stay first (the boot sector pads itself
+# to 1000 octal, where main.mac's entry point LOOP must land), and nothing
+# may sit inside ppu.mac's PP_START..PP_END block (it is copied into PPU
+# RAM at run time and must stay position-independent).
+#
+# M1 set: platform + the 32 px battlefield renderer + mission 1 art/map.
+# The battle engine (objects/game/sim), cursor and front end arrive in M2+
+# and slot in before gamevars.mac.
+src/defs.mac
+src/rt11.mac
+src/main.mac
+src/input.mac
+src/sound.mac
+src/rnd.mac
+src/sync.mac
+src/ppucomm.mac
+src/render.mac
+src/objects.mac
+src/fog.mac
+src/mission.mac
+src/sprites.mac
+src/move.mac
+src/path.mac
+src/economy.mac
+src/carryall.mac
+src/combat.mac
+src/ai.mac
+src/production.mac
+src/hud.mac
+src/menu.mac
+src/minimap.mac
+src/gamevars.mac
+build/music.mac
+build/font8.mac
+build/strings.mac
+src/text.mac
+build/arena.mac
+build/move.mac
+build/cmb.mac
+build/fe_pad.mac
+src/ppu.mac
+src/tail.mac

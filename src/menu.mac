@@ -1,0 +1,163 @@
+; =========================================================================
+; menu.mac - Resident helpers for the unified Structure / Build / CHOAM
+; modal (overlay code lives in RAM0-cached src/ov_menu.mac @ BATTLE_ARENA).
+;
+; Keeps YARD_CAN_UPG, YARD_CAN_REP, MENU_IS_BLD, MENU_BUILD_ACTS, and
+; MENU_EXEC_ACT resident so ov_menu.bin fits cleanly inside the 3-block
+; (1,536 B) overlay slot and deferred actions (Place/Cancel/Launch/Eject/
+; Repair) execute AFTER SWAP_OVU has restored SPR_POOL..READY_DESC.
+; =========================================================================
+
+; MENU_EXEC_ACT - run deferred modal action MENU_ACT (1..5) after
+; SWAP_OVU has restored SPR_POOL..READY_DESC.  Clobbers R0-R5.
+MENU_EXEC_ACT:
+	MOV	MENU_ACT,R2
+	BEQ	MEA_RT
+	CLR	MENU_ACT
+	MOV	MENU_YARD,R0
+	ASL	R2
+	JMP	@MEA_TAB-2(R2)
+MEA_PL:	CALL	GHOST_START
+	JMP	SFX_SEL
+MEA_PA:	MOV	R0,BS_ST
+	JMP	PAL_CLICK
+MEA_TAB: .WORD	MEA_PL,TC_BLD,MEA_PA,TC_REP,TOGGLE_REPAIR
+MEA_RT:	RETURN
+
+MENU_ACT:	.WORD	0		; deferred post-close action (0..5)
+
+; MENU_IS_BLD -> R1 = 1 (Z=0) if MENU_YARD is an idle builder (Mode A),
+; else R1 = 0 (Z=1) for action modal (Mode B).  Clobbers R0-R4.
+MENU_IS_BLD:
+	MOV	MENU_YARD,R0
+	TST	S_STATE(R0)
+	BNE	MIB_NO
+	JMP	YARD_IS_BUILDER
+MIB_NO:	CLR	R1
+	RETURN
+
+; YARD_CAN_UPG -> R0 = upgrade cost (buildCredits/2) if MENU_YARD can upgrade
+; (requires Outpost, matches MD S6 UPG_TAB), else 0.  Preserves R1.
+YARD_CAN_UPG:
+	MOV	R1,-(SP)
+	MOV	MENU_YARD,R5
+	BEQ	YCU_NO
+	MOV	R5,R0
+	CALL	OBJ_HOUSE_OF
+	BIT	#4,H_BUILTH(R4)		; MD S6: requires Outpost (bit 18)
+	BEQ	YCU_NO
+	CMPB	O_TYPE(R5),#CONYARD_TYPE ; MD S6 ($010BA2): ConYard also needs Windtrap!
+	BNE	1$
+	BIT	#1000,H_BUILT(R4)	; bit 9 = WIND_TYPE
+	BEQ	YCU_NO
+1$:	MOV	#1,R4			; house bit (1=Hark, 2=Atr, 4=Ord)
+	ASH	R1,R4
+	MOV	#UPG_TAB,R3
+YCU_L:	MOVB	(R3),R0			; struct_type (0 = end)
+	BEQ	YCU_NO
+	CMPB	R0,O_TYPE(R5)
+	BNE	YCU_N
+	MOVB	1(R3),R2		; required cur S_UPG
+	CMP	R2,S_UPG(R5)
+	BNE	YCU_N
+	BITB	2(R3),R4		; house mask
+	BEQ	YCU_N
+	MOVB	3(R3),R2		; >0: min mission; <0: exact mission (-m)
+	BPL	2$
+	NEG	R2
+	CMP	FE_MISSION,R2
+	BNE	YCU_N
+	BR	3$
+2$:	CMP	FE_MISSION,R2
+	BLT	YCU_N
+3$:	MOV	R0,R1
+	CALL	CMB_ST_TY
+	MOV	2(R1),R0
+	ASR	R0
+	BR	YCU_RT
+YCU_N:	CMP	(R3)+,(R3)+		; +4 B (word-aligned UPG_TAB entry)
+	BR	YCU_L
+YCU_NO:	CLR	R0
+YCU_RT:	MOV	(SP)+,R1
+	TST	R0
+	RETURN
+
+; (struct_type, cur_lvl, house_mask[bit0=H,1=A,2=O], min_mission or -exact_mission)
+UPG_TAB:
+	.BYTE	8.,0,7,6.		; ConYard 0->1 (M6+, RTurret)
+	.BYTE	10.,0,6,2.		; Barracks 0->1 (Atr/Ord M2+, Infantry)
+	.BYTE	10.,1,4,4.		; Barracks 1->2 (Ord M4+, morph -> WOR)
+	.BYTE	7.,0,1,4.		; WOR 0->1 (Hark M4+, Troopers)
+	.BYTE	7.,0,4,6.		; WOR 0->1 (Ord M6+, Troopers)
+	.BYTE	3.,0,7,3.		; LightFactory 0->1 (M3+, Quad)
+	.BYTE	3.,1,7,4.		; LightFactory 1->2 (M4+, morph -> HeavyFactory)
+	.BYTE	4.,0,7,4.		; HeavyFactory 0->1 (M4+, MCV)
+	.BYTE	4.,1,3,5.		; HeavyFactory 1->2 (Hark/Atr M5+, Launcher)
+	.BYTE	4.,1,4,-6.		; HeavyFactory 1->2 (Ordos M6 only, SiegeTank)
+	.BYTE	4.,2,3,-6.		; HeavyFactory 2->3 (Hark/Atr M6 only, SiegeTank)
+	.BYTE	5.,0,6,7.		; HiTech 0->1 (Atr/Ord M7+, Thopter)
+	.BYTE	0
+	.EVEN
+
+; YARD_CAN_REP -> R0 = 0 (undamaged & not repairing), 1 (REPAIR), 2 (STOP REPAIR).
+YARD_CAN_REP:
+	MOV	MENU_YARD,R0
+	BEQ	YCR_NO
+	BIT	#SF_REPAIR,S_FLAGS2(R0)
+	BEQ	1$
+	MOV	#2,R0
+	RETURN
+1$:	MOV	R1,-(SP)		; preserve R1 for MENU_ITEM_CNT
+	CALL	CMB_ST_OF
+	CMP	O_HP(R0),(R1)		; true type_hp (prevents Windtrap low-power deadlock)
+	BGE	2$
+	MOV	(SP)+,R1
+	MOV	#1,R0
+	RETURN
+2$:	MOV	(SP)+,R1
+YCR_NO:	CLR	R0
+	RETURN
+
+; MENU_BUILD_ACTS - populate MD_ACTS[0..count-1] for Mode B -> R1 = count.
+; Preserves R0,R5.  Clobbers R1-R4.
+MD_ACTS = SPR_MSCRATCH+60.
+MENU_BUILD_ACTS:
+	MOV	R0,-(SP)
+	MOV	R5,-(SP)
+	MOV	#MD_ACTS,R5
+	MOV	MENU_YARD,R0
+	MOVB	O_TYPE(R0),R2
+	MOV	S_STATE(R0),R3
+	BEQ	MBA_RP
+	CMP	R2,#PALACE_TYPE
+	BNE	1$
+	MOVB	#3,(R5)+		; LAUNCH
+	BR	MBA_RP
+1$:	CMP	R2,#REPAIR_TYPE
+	BNE	2$
+	CMP	R3,#2
+	BNE	MBA_RP
+	MOVB	#4,(R5)+		; EJECT UNIT
+	BR	MBA_RP
+2$:	CMP	R2,#STARPORT_TYPE
+	BEQ	MBA_RP
+	CMP	R2,#CONYARD_TYPE
+	BNE	3$
+	CMP	R3,#2
+	BNE	3$
+	MOVB	#1,(R5)+		; PLACE <NAME>
+3$:	CALL	YARD_IS_BUILDER		; preserves R0,R5
+	TST	R1
+	BEQ	MBA_RP
+	MOVB	#2,(R5)+		; CANCEL <NAME>
+MBA_RP:	CALL	YARD_CAN_REP		; 0=none, 1=REPAIR, 2=STOP REPAIR (sets Z)
+	BEQ	MBA_EX
+	ADD	#4,R0
+	MOVB	R0,(R5)+
+MBA_EX:	MOVB	#7,(R5)+		; EXIT
+	SUB	#MD_ACTS,R5
+	MOV	R5,R1
+	MOV	(SP)+,R5
+	MOV	(SP)+,R0
+	RETURN
+; (YARD_ITEM_OK, MENU_BASE_CNT, MENU_ITEM_CNT live in RAM0-cached ov_menu.mac!)

@@ -1,0 +1,80 @@
+# Dune II (Mega Drive) - Front Bank Song 0: 'Virgin Intro' (Virgin & Westwood Opening)
+# Extracted from orig/dune2.gen via sega_driver.py (front bank $0D0252, song 0).
+tempo 204
+bars 24
+
+order 0 0 0 0 0 0 0 0 0 1 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+order 1 7 7 16 17 18 18 18 18 19 7 20 21 22 23 24 7 25 26 25 26 25 26 25 27
+order 2 7 7 28 29 28 29 28 30 31 7 32 33 34 35 36 37 38 39 38 39 38 39 38 40
+order 3 7 7 7 7 7 7 18 18 41 42 43 44 43 44 45 46 47 48 47 48 47 48 47 49
+order 4 7 7 7 7 7 7 7 7 7 7 50 51 52 53 54 7 55 56 55 56 55 56 55 57
+order 5 58 59 59 59 59 59 59 59 59 59 60 61 62 63 64 7 65 66 65 66 65 66 65 67
+
+pat 00 @arp C-5:2 A#4:2 F#4:2 E-4:2 D-4:2 E-4:2 F#4:2 A#4:2 C-5:2 A#4:2 F#4:2 E-4:2 D-4:2 E-4:2 F#4:2 A#4:2
+pat 01 @arp_ec C-5:2 A#4:2 F#4:2 E-4:2 D-4:2 E-4:2 F#4:2 A#4:2 C-5:2 A#4:2 F#4:2 E-4:2 D-4:2 E-4:2 F#4:2 A#4:2
+pat 02 @synth C-3:2 C-3:2 C-3:2 C-3:2 G#3:2 G#3:2 G-3:2 G-3:2 D#4:2 D#4:2 D-4:2 D-4:2 D-4:2 D-4:2 G-3:2 G-3:2
+pat 03 @synth C-3:2 C-3:2 G-3:2 G-3:2 G#3:2 G#3:2 G-3:2 G-3:2 D#4:2 D#4:2 D-4:2 D-4:2 C#4:2 C#4:2 C#4:2 C#4:2
+pat 04 @synth C#3:2 C#3:2 C#3:2 C#3:2 A-3:2 A-3:2 G#3:2 G#3:2 E-4:2 E-4:2 D#4:2 D#4:2 D#4:2 D#4:2 G#3:2 G#3:2
+pat 05 @synth D-3:2 D-3:2 A-3:2 A-3:2 A#3:2 A#3:2 A-3:2 A-3:2 F-4:2 F-4:2 F-4:2 F-4:2 G-4:2 G-4:2 G-4:2 G-4:2
+pat 06 @harm F-4:2 W30
+pat 07 W32
+pat 08 @synth F-5:2 D-5:2 C-5:2 D-5:2 G-5:2 D-5:2 F-5:2 D-5:2 C-5:2 D-5:2 G-5:2 D-5:2 F-5:2 D-5:2 C-5:2 D-5:2
+pat 09 @synth G-5:2 D-5:2 F-5:2 D-5:2 C-5:2 D-5:2 G-5:2 D-5:2 F-5:2 D-5:2 C-5:2 D-5:2 G-5:2 D-5:2 F-5:2 G-5:2
+pat 10 @synth A-5:2 W6 A-5:2 W6 A-5:2 W6 A-5:2 W6
+pat 11 @synth G#5:2 W2 G-5:2 W2 F-5:2 W2 G-5:2 W6 G-5:2 W2 F-5:2 D-5:2 F-5:2 G-5:2
+pat 12 @synth A-5:2 W10 C-6:2 W6 G#5:2 W2 G-5:2 W2 F-5:2 W2
+pat 13 W4 @synth F-5:2 W2 G-5:2 W2 F-5:2 W2 G#5:2 W6 G-5:2 W6
+pat 14 @synth A-4:2 G-4:2 A-4:2 C-5:2 D-5:2 C-5:2 D-5:2 F-5:2 G-5:2 F-5:2 G-5:2 G#5:2 C-6:2 A-5:2 C-6:2 D-6:2
+pat 15 @synth F-6:2 W30
+pat 16 W2 @arp_ec C-6:2 W14 F#5:2 W12
+pat 17 W2 @arp_ec G#5:2 W28
+pat 18 @pad C-5:2 W6 F#4:2 W6 A#4:2 W6 F#4:2 W6
+pat 19 OFF W19 @pad C-3:2 W10
+pat 20 @synth C-5:2 W2 G-4:2 G-4:2 G-4:2 W14 A#4:2 W2 G-4:2 W2
+pat 21 @synth G#4:2 W2 C#4:2 C#4:2 C#4:2 W14 F-4:2 W2 G-4:2 W2
+pat 22 @synth G#4:2 W22 F#4:2 W2 E-4:2 W2
+pat 23 @synth A#4:2 W14 C-5:2 W14
+pat 24 @harm D-5:2 W30
+pat 25 @bass_p D-3:2 W6 D-3:2 W2 F-3:2 W10 F-3:2 W2 D-3:2 W2
+pat 26 @bass_p G#3:2 W2 G-3:2 W2 F-3:2 W2 G-3:2 W6 G-3:2 W2 F-3:2 W2 C-3:2 W2
+pat 27 @bass_p G#3:2 W2 G-3:2 W2 F-3:2 W2 G-3:2 W6 G-3:2 W2 A#3:2 W2 D#4:2 W2
+pat 28 @pad C-6:2 W14 F#5:2 W14
+pat 29 @pad G#5:2 W30
+pat 30 @pad G#5:2 W14 @bass_p F#4:2 W14
+pat 31 @bass_d C-2:2 W30
+pat 32 @bass_d C-2:2 W26 F#1:2 W2
+pat 33 @bass_d C-2:2 W22 F#1:2 W6
+pat 34 @bass_d C#2:2 W26 G#1:2 W2
+pat 35 @bass_d D-2:2 W22 A#1:2 W6
+pat 36 @bass_d D-2:2 D-2:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2
+pat 37 @bass_d D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2 D-1:2
+pat 38 @bass_d D-1:2 W6 D-1:2 W2 F-1:2 W10 F-1:2 W2 D-1:2 W2
+pat 39 @bass_d G#1:2 W2 G-1:2 W2 F-1:2 W2 G-1:2 W6 G-1:2 W2 F-1:2 W2 C-1:2 W2
+pat 40 @bass_d G#1:2 W2 G-1:2 W2 F-1:2 W2 G-1:2 W6 G-1:2 W2 A#1:2 W2 D#2:2 W2
+pat 41 @tom_lo D-2:2 W6 D-5:2 D-5:2 D-5:2 W2 D-5:2 D-5:2 D-5:2 D-5:2 D-5:2 W2 D-2:2 W2
+pat 42 @tom_lo D-2:2 W2 D-5:2 D-5:2 D-5:2 W2 D-5:2 D-5:2 D-5:2 D-5:2 D-5:2 D-5:2 D-5:2 W2 @kick D-2:2 W2
+pat 43 @kick D-2:2 W6 @tom_lo D-5:2 D-5:2 D-5:2 W2 D-5:2 D-5:2 D-5:2 D-5:2 D-5:2 W2 @kick D-2:2 W2
+pat 44 @kick D-2:2 W2 @tom_lo D-5:2 D-5:2 D-5:2 W2 D-5:2 D-5:2 D-5:2 D-5:2 D-5:2 D-5:2 D-5:2 W2 @kick D-2:2 W2
+pat 45 @kick D-2:2 W6 D-2:2 W14 D-2:2 W6
+pat 46 W24 @snr_md D-3:2 D-3:2 D-3:2 D-3:2
+pat 47 @kick D-2:2 W4 D-2:2 @snr_md D-3:2 W10 @kick D-2:2 W2 @snr_md D-3:2 W2 @kick D-2:2 W2
+pat 48 W4 @kick D-2:2 W2 @snr_md D-3:2 W6 @kick D-2:2 D-2:2 D-2:2 W2 @snr_md D-3:2 W2 @kick D-2:2 W2
+pat 49 @snr_md D-3:2 @tom_lo D-5:2 D-5:2 D-5:2 @snr_md D-3:2 @tom_lo D-5:2 D-5:2 D-5:2 @snr_md D-3:2 @tom_lo D-5:2 D-5:2 D-5:2 @snr_md D-3:2 W2 D-3:2 D-3:2
+pat 50 @lead G-4:2 W2 D#4:2 D#4:2 D#4:2 W14 G-4:2 W2 D#4:2 W2
+pat 51 @lead F-4:2 W2 C#4:2 C#4:2 C#4:2 W14 C#4:2 W2 D#4:2 W2
+pat 52 @lead F-4:2 W22 D#4:2 W2 C#4:2 W2
+pat 53 @lead F-4:2 W14 G-4:2 W14
+pat 54 @pad A-4:2 W30
+pat 55 @lead A-3:2 W6 A-3:2 W2 C-4:2 W10 C-4:2 W2 A-3:2 W2
+pat 56 @lead D#4:2 W2 D-4:2 W2 C-4:2 W2 D-4:2 W6 D-4:2 W2 C-4:2 W2 G-3:2 W2
+pat 57 @lead D#4:2 W2 D-4:2 W2 C-4:2 W2 D-4:2 W6 D-4:2 W2 F-4:2 W2 A#4:2 W2
+pat 58 W4 @arp_ec C-5:2 A#4:2 F#4:2 E-4:2 D-4:2 E-4:2 F#4:2 A#4:2 C-5:2 A#4:2 F#4:2 E-4:2 D-4:2 E-4:2
+pat 59 @arp_ec F#4:2 A#4:2 C-5:2 A#4:2 F#4:2 E-4:2 D-4:2 E-4:2 F#4:2 A#4:2 C-5:2 A#4:2 F#4:2 E-4:2 D-4:2 E-4:2
+pat 60 @arp_ec C-5:2 W30
+pat 61 @lead C#5:2 W30
+pat 62 @lead D#5:2 W30
+pat 63 @lead F-5:2 W30
+pat 64 @pad F-5:2 W30
+pat 65 @lead A-4:2 W6 A-4:2 W2 C-5:2 W10 C-5:2 W2 A-4:2 W2
+pat 66 @lead D#5:2 W2 D-5:2 W2 C-5:2 W2 D-5:2 W6 D-5:2 W2 C-5:2 W2 G-4:2 W2
+pat 67 @lead D#5:2 W2 D-5:2 W2 C-5:2 W2 D-5:2 W6 D-5:2 W2 F-5:2 W2 A#5:2 W2

@@ -1,0 +1,117 @@
+; =========================================================================
+; rt11.mac - RT-11 SJ entry, art file load and cooperative return.
+; Pattern lifted from ../retro-game-mc0511-darkroom: no raw floppy
+; assumptions, standard .SETTO/.LOOKU/.READW/.PURGE/.EXIT procedures.
+; RT_ENTRY must land at octal 1000 (first code module after defs).
+;
+; DUNE.DAT carries the streamed art: the plane-0 art - the expanded tile
+; blob (uploaded straight into the bank) + sprite mask/data - read
+; in 3-block chunks into P0_STAGE, which TILE_BANK_INIT uploads; then the
+; window-resident tile halves (the structicon family in the gap2 video
+; region - see WINDOW_TILES_INIT in render.mac) at block WIN_DAT_BLK.  The
+; staging is then reused as the object pool (MISSION_LOAD clears it).
+; =========================================================================
+
+		.MCALL	.SETTO,.UNLOC,.DSTAT,.FETCH,.RELEA,.LOOKU,.READW,.PURGE,.PRINT,.EXIT
+
+DAT_BLOCKS = 892.			; phase-clustered DUNE.DAT: Boot+Intro -> Front End -> Battle -> Tutorial
+					; build_dune.py computes this and asserts match
+
+		.=1000
+RT_ENTRY:	JMP	RT_BOOT			; one-shot startup in src/rt11boot.mac
+
+RT_NOPPU:	MOV	#RT_PPERR,R4
+		BR	RT_FREE_ERR
+RT_IOERR:	CLR	RT_IOBUSY
+		MOV	#RT_READERR,R4
+		TST	PP_PROG_ADDR
+		BEQ	RT_FREE_ERR
+		CALL	TB_K1_SYNC		; wait for PP_V100 to re-hook @#330
+		BR	RT_SHUT
+
+; RT_EXIT - cooperative return to the monitor: restore the firmware
+; screen and PPU vectors, free the allocated PPU blocks, restore the
+; CPU vectors and terminal, then .EXIT.
+RT_EXIT:	CLR	R4
+RT_SHUT:	CALL	SEND_1			; firmware screen + line table (sync!)
+RT_FREE_ERR:	CALL	PP_FREE			; release bank + program blocks
+		MOV	RT_VEC100,@#100
+		MOV	RT_VEC4,@#4
+		MOV	RT_TTYCSR,@#177560
+RT_REPORT:	.PURGE	#0
+		MOV	RT_OLDSP,SP
+		TST	R4
+		BEQ	1$
+		.PRINT	R4
+1$:		MOV	#-1,@#52
+		.EXIT
+
+; RT_READ_RETRY - .READW R1 words from block R2 of DK:DUNE.DAT into P0_STAGE.
+; RT_READ_TO    - .READW R1 words from block R2 into CPU address R3.
+; Retries up to 3 times on transient real-floppy hard I/O error 1 (darkroom /
+; dizzy pattern).  Sets RT_IOBUSY=1 while .READW runs so PP_V100 never touches
+; @#330 or starves firmware floppy IRQs.  Jumps to RT_IOERR on persistent error.
+; Clobbers R0,R1,R2,R3 (RT_READ_RETRY sets R3=#P0_STAGE).
+RT_READ_RETRY:	ADD	#255.,R1		; round up to exact 256-word blocks
+		CLRB	R1			; (avoids WDR.SAV partial-sector path)
+		MOV	#P0_STAGE,R3
+RT_READ_TO:	TST	PP_PROG_ADDR		; drain any async PPU cmd before I/O
+		BEQ	0$
+		CALL	PP_WAIT
+0$:		MOV	@#100,-(SP)		; restore RT-11 CPU timer & trap-4
+		MOV	@#4,-(SP)		; during .READW (HDD/FB/XM drivers)
+		MOV	RT_VEC100,@#100
+		MOV	RT_VEC4,@#4
+		CALL	AY_IO_ARM		; silence all 3 AY chips & set RT_IOBUSY=1
+		MOV	#3.,-(SP)		; retry counter on stack (preserves R1..R5)
+1$:		.READW	#RT_AREA,#0,R3,R1,R2
+		BCC	2$
+		CMPB	@#52,#1			; transient hard read error?
+		BNE	RT_IOERR
+		DEC	(SP)
+		BNE	1$
+		BR	RT_IOERR
+2$:		TST	(SP)+
+		CLR	RT_IOBUSY
+		MOV	(SP)+,@#4
+		MOV	(SP)+,@#100
+		RETURN
+
+; RT_LOAD_SPAN - stream R1 total words from DUNE.DAT starting at block R2 into
+; CPU RAM at R3 using one whole-block .READW for all full 256-word blocks, and
+; staging any <256-word tail through P0_STAGE so drivers that round reads up to
+; whole 512-byte sectors can never overwrite past dst + R1*2.  Re-hooks K1.
+; Clobbers R0-R5.
+RT_LOAD_SPAN:	CALL	RT_LOAD_RAW
+		JMP	TB_K1_SYNC
+RT_LOAD_RAW:	MOV	R1,R4			; R4 = remaining words (no K1 re-hook)
+		MOV	R3,R5			; R5 = destination ptr (R2 = block)
+		CMP	R1,#256.		; < 1 full block? stage via P0_STAGE
+		BLO	5$
+		CLRB	R1			; all full 256-word blocks in 1 .READW
+		CALL	RT_READ_TO		; preserves R1,R2,R4,R5
+		SUB	R1,R4
+		BEQ	9$
+		MOV	R1,R0
+		SWAB	R0			; blocks read (R1 low byte 0, <32768)
+		ADD	R0,R2
+		ASL	R1			; words -> bytes
+		ADD	R1,R5
+5$:		TST	R4
+		BEQ	9$
+		MOV	#256.,R1		; read exact 1 block into P0_STAGE
+		CALL	RT_READ_RETRY		; R2=blk, preserves R4,R5
+		MOV	#P0_STAGE,R0
+6$:		MOV	(R0)+,(R5)+		; copy exact remaining words
+		SOB	R4,6$
+9$:		RETURN
+
+RT_OLDSP:	.WORD	0
+RT_TTYCSR:	.WORD	0
+RT_VEC100:	.WORD	0
+RT_VEC4:	.WORD	0
+RT_AREA:	.BLKW	5.			; .READW uses 5w (+2 = block word)
+RR_BLK = RT_AREA+2			; sentinel word checked by verify_build.py
+RT_PPERR:	.ASCIZ	/DUNE: no PPU/
+RT_READERR:	.ASCIZ	/DUNE: read err/
+		.EVEN

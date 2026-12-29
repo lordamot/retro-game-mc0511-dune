@@ -1,0 +1,144 @@
+; =========================================================================
+; defs.mac - global constants: memory map, screen geometry, game limits.
+; See docs/platform.md for the UKNC memory/video background and
+; docs/graphics.md for the co-renderer and the scrolling canvas.
+; =========================================================================
+		.ASECT
+
+; ---- CPU memory map -----------------------------------------------------
+; RT-11 SJ loads DUNE.SAV at 001000 (RT_ENTRY).  The monitor resides above
+; the .SETTO grant (probed: 136556 on orig/RT11BASE.DSK); the engine image
+; incl. the stack pads to PROG_TOP below it (src/tail.mac).  The plane-0
+; art streams from DK:DUNE.DAT into P0_STAGE at start and is uploaded to
+; the PPU bank; that staging then becomes the object pool.
+;
+; Mission 1's CPU-side art and map grid stay resident in the SAV image
+; (baked by tools/art_bake.py from the src/res/tiles BMPs); per-mission
+; loads generalise later.
+
+PROG_TOP  = 136000		; exact 94-block ceiling (<= 136556 grant on RT11BASE,
+				; leaves 366 B extra RT-11 margin on HDD systems)
+
+; NOTE: MACRO-11 evaluates expressions strictly LEFT TO RIGHT with no
+; operator precedence, so every product inside a sum needs <angle
+; brackets>.
+
+; ---- battlefield map ----------------------------------------------------
+; The battlefield grid uses fixed 64-wide stride (sq = ty*64 + tx) in
+; MAP_ICON (4096 B) and MAP_FOG (512 B = 4096 bits).  32x32 missions
+; (M1-M2) occupy the top-left 32x32 quadrant and clamp to runtime bounds
+; MIS_MAP_W / MIS_MAP_M1 / MIS_MAX_PX / MIS_CAM_MX / MIS_CAM_MY /
+; MIS_CANV_MX streamed in BATTLE_ARENA.
+MAP_W    = 64.
+MAP_H    = 64.
+MAP_CELLS = MAP_W*MAP_H		; 4096 cells max (64-stride)
+
+; ---- video --------------------------------------------------------------
+; 320x288 screen (mode word 27): 40 visible bytes per line out of the
+; PF_STRIDE-byte canvas line stride.  All THREE planes carry the picture:
+; the CPU writes planes 1+2 through @#176640/176642, the PPU writes plane 0
+; with its own graphics unit - see docs/graphics.md.
+
+VRAM   = 100000			; video RAM base (plane window addresses)
+VBYTES = 40.			; visible bytes per line in 320 mode
+SCR_H  = 288.			; total lines
+
+MODE_320 = 27			; display control word: 320 mode
+MODE_640 = 7			; display control word: 640 mode
+
+; ---- the scrolling canvas ----------------------------------------------
+; The display controller reads each line's start address from the video
+; line table, so scrolling costs table edits, not pixel copying:
+;   PF_STRIDE bytes per line, of which only 40 (320 px) are displayed
+;     -> 4 bytes = 32 px = 1 tile of horizontal slack, scrolled in
+;        8-px steps by adding a byte offset to every playfield line;
+;   PF_ROWS canvas lines used as a RING (VIEW_TH+1 = 8 tile rows, power of 2)
+;     -> vertical scrolling is unlimited and free: map row R lands on
+;        canvas row R mod 8, so only the new tile row is drawn.
+PF_BASE   = 100000		; playfield canvas base
+PF_STRIDE = 44.			; canvas line stride in bytes (352 px = 11 tiles)
+PF_ROWS   = 256.		; canvas lines in the ring (8 tile rows of 32)
+PF_SLACK  = PF_STRIDE-VBYTES	; horizontal scroll range in bytes (4 B = 1 tile)
+PF_SIZE   = PF_ROWS*PF_STRIDE	; 11264 bytes (026000)
+
+; The status bar & tactical radar share a fixed 64-line bottom HUD strip
+; with its own 40-byte stride, so scrolling never touches the HUD or radar:
+;   cols  0..31 (256x64): hover info, credits, power, 3 builder progress rows
+;   cols 32..39 ( 64x64): tactical minimap / radar (MM_VRAM = BAR_BASE + 32)
+BAR_Y      = 224.		; status bar top line (lines 224..287)
+BAR_H      = 64.		; status bar height (matches 64x64 radar)
+BAR_BASE   = PF_BASE+PF_SIZE	; 0126000
+BAR_STRIDE = 40.
+VRAM_END   = BAR_BASE+<BAR_H*BAR_STRIDE> ; 0133000
+MM_VRAM    = BAR_BASE+32.	; 0126040 - fixed bottom-right 64x64 radar
+
+; ---- the gap2 window region (RAM-unlock) ---------------------------------
+; Above the bar (0133040-0177777 octal, with 32 w = 64 B guard above
+; VRAM_END = 0133000):
+;   Planes 1+2 (via @#176640/176642, 37824 B total):
+;     - WIN_TILE_BASE..0162377 (12000 w = 24000 B): universal RLE tile pool
+;     - WIN_SPR_BASE..0176777  ( 6400 w = 12800 B): active sprite CPU pack
+;     - WIN_MM_BASE..0177777   (  512 w =  1024 B): M7-1 minimap terrain cache
+;   Plane 0 (PPU RAM0 via 177010/177012, stopping at 0177000 PPU I/O page):
+;     - P0_TILE_BASE..0173037  (16384 B = 128 slots): universal P0 tiles
+;     - P0_OVU_BASE..0176037   ( 1536 B = 768 w): cached ov_menu.bin RAM0 swap
+WIN_TILE_BASE = 133040		; 0133040 - universal RLE tiles (gap2, 24000 B)
+WIN_SPR_BASE  = 162400		; 0162400 - 12800 B active sprite CPU pack
+WIN_MM_BASE   = 177000		; 0177000 - 1024 B minimap terrain P1+P2 cache
+P0_TILE_BASE  = 133040		; 0133040 - plane-0 RAM0 universal tile bank (64 B guard)
+P0_OVU_BASE   = P0_TILE_BASE+<128.*128.> ; 0173040 - RAM0-cached ov_menu.bin (1536 B)
+
+; FRAME_BUF - CPU-side plane-0 staging for whole-screen blits (PPU command
+; 5, front-end pictures in M4).  Unused in M1; points at free RAM above the
+; engine image.  M4 reserves it properly once art moves to per-mission loads.
+FRAME_BUF = PROG_TOP
+
+; ---- playfield ----------------------------------------------------------
+TILE_PX = 32.			; tile size in pixels (cartridge 32x32 icons)
+TILE_BY = 4			; tile width in bytes (32 px in 320 mode)
+VIEW_TW = 10.			; viewport width in tiles (320 px)
+VIEW_TH = 7.			; viewport height in tiles (224 px)
+VIEW_PH = 224.			; viewport height in pixels (lines 0..223)
+VIEW_TR = 8.			; tile rows held in the canvas ring (power of 2)
+
+; ---- tick rate ----------------------------------------------------------
+TICK_VS = 2
+SIM_DIV = 2			; render ticks per simulation step
+
+; ---- palette -----------------------------------------------------------
+; Plane value 0..7 indexes an 8-slot line palette of YRGB nibbles
+; (bit3 = bright, then R, G, B).  The CPU writes planes 1+2 only, so it
+; can only produce EVEN slot indices; odd slots need the plane-0 bit,
+; which only the PPU can set.  Even = CPU-drawable (terrain base, text,
+; HUD); odd = the PPU plane-0 pass (tile detail, sprites, house colours).
+; The palette is FIXED at run time: PALWORD1/2 -> COLORWORD1..4, loaded once
+; by COMMAND_4, never rewritten.  Slots 3 (PAL_HOUSE) / 7 (PAL_DARK) are the
+; reserved player/enemy house colours; re-loading them per battle from the
+; chosen houses (one sprite sheet for every house) is planned, not done yet.
+; Palette nibbles are YRGB (bit3 bright, bit2 R, bit1 G, bit0 B), but the
+; physical UKNC connector is GRB - the emulator (palette.h, GRB default)
+; swaps R<->G on output.  These nibbles carry R<->G pre-swapped so the
+; displayed colour matches map_view.PAL (the host cross-check reference).
+PALWORD1     = 117140		; nibbles idx3..idx0 = 9,E,6,0 (R<->G symmetric)
+PALWORD2     = 027572		; nibbles idx7..idx4 = 2,F,7,A (GRB wiring default)
+PALWORD2_RGB = 047574		; nibbles idx7..idx4 = 4,F,7,C (RGB wiring mode)
+
+PAL_BLACK  = 0
+PAL_OLIVE  = 1
+PAL_SAND   = 2
+PAL_HOUSE  = 3
+PAL_RED    = 4
+PAL_GREY   = 5
+PAL_WHITE  = 6
+PAL_DARK   = 7
+
+; ---- keyboard bits (PP_KEYS_DATA, see src/ppu.mac) ----------------------
+KEY_UP    = 1
+KEY_RIGHT = 2
+KEY_DOWN  = 4
+KEY_LEFT  = 10
+KEY_ENTER = 20			; ВВОД  - pause / start
+KEY_FIRE  = 40			; SPACE - select / place / build menu / order (A)
+KEY_AP2   = 200			; ФИКС  - cancel / deselect (B)
+KEY_JUMP  = 40*400		; SHIFT - fast scroll modifier (C)
+KEY_STOP  = 100000		; СТОП  - quit

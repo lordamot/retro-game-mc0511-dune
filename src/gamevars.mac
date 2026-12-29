@@ -1,0 +1,84 @@
+; =========================================================================
+; gamevars.mac - game state and the CPU-RAM words the PPU program reads.
+; =========================================================================
+
+; ---- read by the PPU (see src/ppu.mac) ----------------------------------
+; COMMAND_4 reads these four words in order - keep them consecutive.
+COLORWORD1:	.WORD	PALWORD1	; palette, main screen
+COLORWORD2:	.WORD	PALWORD2
+COLORWORD3:	.WORD	PALWORD1	; palette, status bar
+COLORWORD4:	.WORD	PALWORD2
+
+PP_TILES_ADDR:	.WORD	0		; PPU address of the plane-0 tile bank
+TILESET_SRC:	.WORD	0		; COMMAND_7: CPU word address / 2
+TILESET_WORDS:	.WORD	0		;            word count
+TILESET_DST:	.WORD	0		;            bank word offset
+
+; Direct command parameter block (COMMAND_12 reads CLR_Y = canvas row or
+; 100000|sy0 band-adjust, CLR_CNT = byte column or line count, CLR_DXB = delta).
+CLR_Y:		.WORD	0
+CLR_CNT:	.WORD	0
+CLR_DXB:	.WORD	0
+
+; ---- the tile queue (PPU command 13) ------------------------------------
+TQ_MAX = 18.			; batch size (>= 18 for 6x3 modal P0 clear!)
+TQ_N:		.WORD	0		; entries filled
+TQUEUE:		.BLKW	<3*TQ_MAX>-5.
+SPR_MIR_DESC:	.BLKW	5.		; tail 10 B reused as mirrored sprite desc (battle only)
+TQ_PTR:		.WORD	TQUEUE		; append cursor
+
+; ---- debug counters & hardware state (shared with PPU) ------------------
+RESTARTS:	.WORD	0		; bus-error restarts (TRAP4)
+CUR_FLAG:	.WORD	0		; bit2: cursor redraw requested
+; Keep RT_IOBUSY and AY_IO_MUTED consecutive - PP_V100 checks RT_IOBUSY:
+RT_IOBUSY:	.WORD	0		; 0=idle, 1=.READW active, 2=sync AY mute req
+AY_IO_MUTED:	.WORD	1		; 1=all 3 AY chips hardware-muted & SFX idle
+AY_FOUND:	.WORD	0		; 1 if Aberrant AY @177360 probed OK
+; Keep these four consecutive - PP_V100 INCs @#177010 across them (PP_VSYNC_READY
+; sits AFTER PP_KEYCODE so TB_K1_SYNC sees any flushed raw scancode):
+PP_KEYS_EDGE:	.WORD	0		; PPU-latched 0->1 press edges (CPU clears)
+PP_KEYS_DATA:	.WORD	0		; PPU-published key bitmap
+PP_KEYCODE:	.WORD	0		; PPU-published raw scancode
+PP_VSYNC_READY:	.WORD	0		; PPU-published 50 Hz flag (release barrier)
+; Rebindable UKNC scancodes (synced to PPU PP_KMAP whenever KEY_BIND_V != 0):
+;   0:UP 1:DOWN 2:LEFT 3:RIGHT 4:A(SPACE) 5:B(FIKS) 6:C(SHIFT) 7:PAUSE(ENTER)
+KEY_BIND_V:	.WORD	0		; 1 = CPU edited KEY_BIND -> PPU sync
+KEY_BIND:	.WORD	154,134,116,133,113,107,105,153
+PAUSE_OPEN:	.WORD	0		; 1 = battle pause modal open
+
+; ---- M4 front-end shared state (read/written by frontend.mac overlay) ---
+FE_STATE:	.WORD	0		; 0 Title, 1 House, 2 Brief, 3 Camp, 4 Opt, 5 PW, 6 Launch
+FE_SEL:		.WORD	0		; active cursor/menu selection
+FE_HOUSE:	.WORD	1		; 0 Harkonnen, 1 Atreides, 2 Ordos
+FE_MISSION:	.WORD	1		; campaign mission 1..9
+; Keep FE_OPT_SND..PP_SFX_Q+4 consecutive - PP_V100 INCs @#177010 across them:
+FE_OPT_SND:	.WORD	1		; 1 = sounds on
+FE_OPT_MUS:	.WORD	1		; 1 = music on
+PP_MUS_CMD:	.WORD	2		; 0=run, 1=start song, 2=pause/mute, 3=resume
+PP_SFX_Q:	.WORD	0,0,0		; 3 AY3 SFX slots: 0=empty, id+1=trigger
+; Diagnostic readouts written by PPU PP_V100 every tick (keep consecutive):
+SND_BAR:	.WORD	0		; active bar index (0..nbars-1)
+SND_STEP:	.WORD	0		; active step inside bar (0..31)
+SND_TEMPO:	.WORD	0		; active song tempo (143/187/204)
+SND_VOL1:	.WORD	0		; AY1 vol A+B+C sum
+SND_VOL2:	.WORD	0		; AY2 vol A+B+C sum
+SND_VOL3:	.WORD	0		; AY3 vol A+B+C sum
+CUR_SONG:	.WORD	-1		; loaded song id (-1=none, 0=title, 1=brief, 2=battle)
+WANT_SONG:	.WORD	-1		; requested song id (loaded if music re-enabled)
+MUS_ACT:	.WORD	0		; PPU song initialized (cmd 1 sent) for CUR_SONG
+FE_CHEAT_CR:	.WORD	0		; 1 = SPLURGEOLA (25000 credits)
+FE_OPT_RGB:	.WORD	0		; 0 = GRB palette (default), 1 = RGB palette
+FE_PW_OK:	.WORD	0		; 0 none, 1 valid, 2 invalid, 3 cheat
+FE_NEXT:	.WORD	0		; 1 = skip Title, enter Mentat Briefing directly
+NEXT_PW:	.BLKB	12.		; NUL-term password for next mission (Victory modal)
+MIS_CPU_BLK:	.WORD	0		; active mission DUNE.DAT coordinates (from MIS_DIR)
+MIS_CPU_W:	.WORD	0
+MIS_OVL_BLK:	.WORD	0		; shared 3-blk OVL_SLOT (SPR_POOL..READY_DESC) for pack
+LAST_SPR_PACK:	.WORD	0		; DUNE.DAT block of sprite pack loaded in TQBANK+WIN_SPR
+		.EVEN
+
+; ---- stack note ---------------------------------------------------------
+; The engine runs on RT-11's standard 96-word user stack (SP = RT_OLDSP =
+; 001000, growing down through 000776..000500), giving 2.67x the old 36-word
+; stack so deep HDD/SD/FB .READW handlers + 50 Hz ISRs can never overflow
+; into game variables, while reclaiming 72 B of resident CPU RAM.

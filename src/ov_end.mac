@@ -1,0 +1,256 @@
+; =========================================================================
+; ov_end.mac - M6-0/M7-0 disk-streamed cold battle overlay (2 blocks = 1024 B).
+;
+; Assembled at .=OVE_BASE (= BATTLE_ARENA) and packed into DUNE.DAT
+; (OVE_DAT_BLK, 2 blocks = 1024 B = first 1024 B of OVL_SLOT, leaving
+; the tail of OVL_SLOT, MIS_SPN_BLK..MIS_BSTAMP and MAP_ICON untouched).
+; Entry vectors:
+;   OVE_BASE + 0  : OVE_END_DRAW   (S9 Victory / Defeat modal + Rank)
+;   OVE_BASE + 4  : OVE_PAUSE_OPEN (Battle Pause modal frame + header)
+;   OVE_BASE + 8. : OVE_PAUSE_DRAW (Battle Pause 5-row redraw)
+;   OVE_BASE + 12.: OVE_PAUSE_KEY  (Battle Pause key handler -> R0=1 quit)
+; =========================================================================
+
+		.ASECT
+		.=OVE_BASE
+OVE_ENTRY:	JMP	OVE_END_DRAW		; +0 ; lint-ok: R03
+OVE_POPEN_VEC:	JMP	OVE_PAUSE_OPEN		; +4
+OVE_PDRAW_VEC:	JMP	OVE_PAUSE_DRAW		; +8.
+OVE_PKEY_VEC:	JMP	OVE_PAUSE_KEY		; +12.
+
+OVE_END_DRAW:
+	CALL	MD_BOX_DRAW
+	MOV	#MD_Y0+6.,R1
+	CALL	MD_SCR_C2		; R0=R5 = VRAM at (MD_COL0+2, MD_Y0+6)
+	CMP	LEVEL_OVER,#1
+	BNE	1$
+	JSR	R5,SFX_I		; play fanfare cleanly after ov_end.bin loaded
+	.WORD	SFX_VICTORY
+	MOV	#S_WIN,R3
+	TST	MIS_HAS_NEXT		; Mission 9 victory -> Campaign Complete!
+	BNE	15$
+	MOV	#S_CAMPWIN,R3
+15$:	MOV	#TXT_WHITE,R4
+	BR	2$
+1$:	JSR	R5,SFX_I
+	.WORD	SFX_DEFEAT
+	MOV	#S_LOSE,R3
+	MOV	#TXT_RED,R4
+2$:	CALL	TEXT_AT
+	; ---- line 1: "CREDITS: NNNN" & line 2: "SCORE:   NNNN" ----
+	MOV	HUD_VAL,R0
+	MOV	#MD_Y0+24.,R1
+	MOV	#S_CREDITS,R3
+	CALL	OE_NUM
+	MOV	SCORE,R0
+	MOV	#MD_Y0+38.,R1
+	MOV	#S_SCORE,R3
+	CALL	OE_NUM
+	; ---- line 3: "RANK: <CARTRIDGE RANK>" (50-pt steps, M9 win = RULER) ----
+	MOV	#MD_Y0+52.,R1
+	MOV	#S_RANKLBL,R3
+	CALL	OE_ROW
+	CMP	LEVEL_OVER,#1
+	BNE	31$
+	TST	MIS_HAS_NEXT
+	BNE	31$
+	MOV	#8.,R0			; M9 victory = Ruler of Arrakis
+	BR	33$
+31$:	MOV	SCORE,R1
+	BPL	32$
+	CLR	R1
+32$:	CMP	R1,#400.		; B3-15 S9: >=400 -> Scourge of Dune (7)
+	BLT	321$
+	MOV	#7.,R0
+	BR	33$
+321$:	CMP	R1,#300.		; 300..399 -> Base Commander (6)
+	BLT	322$
+	MOV	#6.,R0
+	BR	33$
+322$:	CLR	R0
+	DIV	#50.,R0			; 0..299 -> 0..5 (50-pt steps; Ruler is M9 win only!)
+33$:	ASL	R0
+	MOV	RANK_TAB(R0),R3
+	MOV	#6.,R1
+	CALL	OE_VAL
+	; ---- line 4 (Victory M1-M8): "PW: XXXXXXXXXX" + footer ----
+	MOV	#S_ENDHINT,R3
+	CMP	LEVEL_OVER,#1
+	BNE	5$
+	TST	MIS_HAS_NEXT
+	BEQ	5$
+	TSTB	NEXT_PW
+	BEQ	45$
+	MOV	#MD_Y0+66.,R1
+	MOV	#S_PWLBL,R3
+	CALL	OE_ROW
+	MOV	#NEXT_PW,R3
+	MOV	#4.,R1
+	CALL	OE_VAL
+45$:	MOV	#S_WINHINT,R3
+5$:	MOV	#MD_Y0+82.,R1
+	; fall into OE_ROW (prints sand string at MD_COL0+1, R1)
+OE_ROW:	MOV	R3,-(SP)
+	MOV	MD_COL0,R0
+	INC	R0			; col +1 leaves 22 interior cols (RULER OF ARRAKIS fits!)
+	CALL	SCR_XY
+	MOV	R0,MD_ROW
+	MOV	R0,R5
+	MOV	(SP)+,R3
+	MOV	#TXT_SAND,R4
+	JMP	TEXT_AT
+OE_NUM:	MOV	R0,-(SP)
+	CALL	OE_ROW
+	MOV	(SP)+,R0
+	CALL	NUM_STR
+	MOV	#10.,R1
+OE_VAL:	MOV	MD_ROW,R5
+	ADD	R1,R5
+	MOV	#TXT_WHITE,R4
+	JMP	TEXT_AT
+
+; RANK_TAB - cartridge 9-step rank ladder (50-point steps, S9 ranks.txt).
+		.EVEN
+RANK_TAB:	.WORD	S_RK0,S_RK1,S_RK2,S_RK3,S_RK4,S_RK5,S_RK6,S_RK7,S_RK8
+
+S_WIN:		.ASCIZ	/MISSION ACCOMPLISHED/
+S_LOSE:		.ASCIZ	/MISSION FAILED/
+S_CAMPWIN:	.ASCIZ	/CAMPAIGN COMPLETE!/
+S_ENDHINT:	.ASCIZ	/A:REPLAY  B:TITLE/
+S_WINHINT:	.ASCIZ	/A:NEXT  B:TITLE/
+S_PWLBL:	.ASCIZ	/PW:/
+S_CREDITS:	.ASCIZ	/CREDITS:/
+S_SCORE:	.ASCIZ	/SCORE:/
+S_RANKLBL:	.ASCIZ	/RANK:/
+S_RK0:		.ASCIZ	/SAND SNAKE/
+S_RK1:		.ASCIZ	/DESERT MONGOOSE/
+S_RK2:		.ASCIZ	/SAND WARRIOR/
+S_RK3:		.ASCIZ	/DUNE TROOPER/
+S_RK4:		.ASCIZ	/SQUAD LEADER/
+S_RK5:		.ASCIZ	/OUTPOST CMDR/
+S_RK6:		.ASCIZ	/BASE COMMANDER/
+S_RK7:		.ASCIZ	/SCOURGE OF DUNE/
+S_RK8:		.ASCIZ	/RULER OF ARRAKIS/
+S_PAUSED:	.ASCIZ	/PAUSED/
+S_RESUME:	.ASCIZ	/RESUME/
+S_OPTMUS:	.ASCIZ	/MUSIC:/
+S_OPTSND:	.ASCIZ	/SOUNDS:/
+S_OPTRAD:	.ASCIZ	/RADAR:/
+S_ON:		.ASCIZ	/ON /
+S_OFF:		.ASCIZ	/OFF/
+S_QUITTITLE:	.ASCIZ	/QUIT TO TITLE/
+S_PAUSEHINT:	.ASCIZ	"A/ENT:OK  B:BACK"
+		.EVEN
+PS_LBLS:	.WORD	S_RESUME,S_OPTMUS,S_OPTSND,S_OPTRAD,S_QUITTITLE
+PS_FLAGS:	.WORD	FE_OPT_MUS,FE_OPT_SND,MM_OPT
+
+; ---- Battle Pause modal (open, redraw, key handler) ---------------------
+; Reuses MENU_SEL & MD_LAST_SEL (mutually exclusive with Structure modal).
+OVE_PAUSE_OPEN:
+	MOV	#S_PAUSED,R3
+	MOV	#S_PAUSEHINT,R4
+	CALL	MD_OPEN_HDR
+	MOV	#-1,MD_LAST_SEL
+OVE_PAUSE_DRAW:
+	MOV	MENU_SEL,R0
+	CMP	R0,MD_LAST_SEL
+	BNE	1$
+	RETURN
+1$:	MOV	R0,MD_LAST_SEL
+	CALL	TEXT_ON_MAP
+	CLR	MD_I
+	MOV	#MD_Y0+22.,MD_SY
+2$:	MOV	MD_SY,R1
+	CALL	MD_SCR_C2		; R0=R5 = VRAM at (MD_COL0+2, MD_SY)
+	MOV	R0,MD_ROW
+	MOV	#TXT_SAND,MD_COL
+	MOV	#40,MD_MARKB		; ' ' + NUL terminator (TILE_SCRATCH!)
+	MOV	MD_I,R0
+	CMP	R0,MENU_SEL
+	BNE	3$
+	MOV	#TXT_WHITE,MD_COL
+	MOVB	#76,MD_MARKB		; '>'
+3$:	MOV	#MD_MARKB,R3
+	MOV	MD_COL,R4
+	CALL	TEXT_AT
+	INC	R5
+	MOV	MD_I,R1
+	ASL	R1
+	MOV	PS_LBLS(R1),R3
+	MOV	MD_COL,R4
+	CALL	TEXT_AT
+	MOV	MD_I,R1
+	DEC	R1			; rows 1..3 -> 0..2
+	CMP	R1,#2.
+	BHI	6$
+	ASL	R1
+	MOV	#S_ON,R3
+	TST	@PS_FLAGS(R1)
+	BNE	55$
+	MOV	#S_OFF,R3
+55$:	MOV	MD_ROW,R5
+	ADD	#13.,R5
+	MOV	#TXT_WHITE,R4
+	CALL	TEXT_AT
+6$:	ADD	#10.,MD_SY
+	INC	MD_I
+	CMP	MD_I,#5.
+	BLT	2$
+	RETURN
+
+; OVE_PAUSE_KEY - R0 = key bitmap; returns R0 = 1 (QUIT TO TITLE), 0 else.
+OVE_PAUSE_KEY:
+	CALL	KEY_EDGE
+	BIT	#KEY_AP2,R0		; B -> resume immediately (HU_PCLS plays SFX)
+	BEQ	60$
+	CLR	PAUSE_OPEN
+	BR	69$
+60$:	BIT	#KEY_UP,R0
+	BEQ	61$
+	DEC	MENU_SEL
+	BPL	68$
+	MOV	#4.,MENU_SEL
+	BR	68$
+61$:	BIT	#KEY_DOWN,R0
+	BEQ	62$
+	INC	MENU_SEL
+	CMP	MENU_SEL,#5.
+	BLT	68$
+	CLR	MENU_SEL
+	BR	68$
+62$:	BIT	#<KEY_FIRE+KEY_ENTER+KEY_LEFT+KEY_RIGHT>,R0
+	BEQ	69$
+	MOV	MENU_SEL,R1
+	BEQ	65$			; 0 = RESUME
+	CMP	R1,#4.
+	BEQ	64$			; 4 = QUIT TO TITLE
+	ASL	R1
+	MOV	PS_FLAGS-2(R1),R2	; 1..3 -> FE_OPT_MUS / FE_OPT_SND / MM_OPT
+	MOV	#1,R1
+	SUB	(R2),R1
+	MOV	R1,(R2)
+	CMP	R2,#FE_OPT_MUS		; toggling MUSIC OFF -> ON starts/resumes live
+	BNE	636$
+	TST	R1
+	BEQ	636$
+	CALL	MUSIC_RESUME
+636$:	MOV	#-1,MD_LAST_SEL
+	BR	68$
+64$:	BIT	#<KEY_FIRE+KEY_ENTER>,R0 ; 4 = QUIT TO TITLE
+	BEQ	69$
+	CLR	PAUSE_OPEN
+	CLR	FE_NEXT
+	MOV	#1,R0
+	RETURN
+65$:	BIT	#<KEY_FIRE+KEY_ENTER>,R0 ; 0 = RESUME (HU_PCLS plays SFX after load)
+	BEQ	69$
+	CLR	PAUSE_OPEN
+	BR	69$
+68$:	JSR	R5,SFX_I
+	.WORD	SFX_CLICK
+69$:	CLR	R0
+	RETURN
+
+		.EVEN
+OVE_END = .
+		.END	OVE_ENTRY

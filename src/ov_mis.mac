@@ -1,0 +1,404 @@
+; =========================================================================
+; ov_mis.mac - M6-0 disk-streamed mission-start initialization overlay.
+;
+; Assembled at .=OVM_BASE (= BATTLE_ARENA, 0..1535) and packed into
+; DUNE.DAT (OVM_DAT_BLK, 3 blocks = 1536 B cap, strictly inside the 1536 B
+; SPR_POOL..HARV_DESC slot so neither MIS_SPN_BLK..MIS_BSTAMP nor MAP_ICON
+; are touched).
+;
+; Runs once on mission start / replay (MAIN_BEGIN), executing:
+;   COMBAT_INIT -> HUD_INIT -> CLS_320 -> SET_COLORS ->
+;   MISSION_LOAD -> ECON_INIT -> PROD_INIT.
+; Immediately after return, MAIN_BEGIN restores 3 exact blocks (1536 B) of
+; MIS_OVL_BLK into BATTLE_ARENA (restoring SPR_POOL..READY_DESC while leaving
+; MIS_SPN_BLK..MAP_ICON untouched).
+; =========================================================================
+
+		.ASECT
+		.=OVM_BASE
+OVM_ENTRY:
+	; ---- COMBAT_INIT: clear FX pool + S9 battle counters ----
+	MOV	#FX_POOL,R0
+	MOV	#FX_N,R1
+1$:	CLR	10.(R0)
+	ADD	#FX_STRIDE,R0
+	SOB	R1,1$
+	; ---- HUD_INIT / battle counters: compact table-driven zero & -1 resets ----
+	MOV	#OM_CLR_TAB,R2
+10$:	MOV	(R2)+,R0
+	BEQ	11$
+	CLR	@R0
+	BR	10$
+11$:	MOV	#OM_NEG_TAB,R2
+12$:	MOV	(R2)+,R0
+	BEQ	13$
+	MOV	#-1,@R0
+	BR	12$
+13$:	MOV	#1,MM_FORCE
+
+	CALL	CLS_320
+	CALL	SET_COLORS
+
+	; ---- MISSION_LOAD: clear object pool, load houses & streamed spawns ----
+	MOV	#OBJ_POOL,R0
+	MOV	#POOL_WORDS,R1
+2$:	CLR	(R0)+
+	SOB	R1,2$
+
+	; Spawn stream begins with the 6 house records (4 words each);
+	; MIS_HOUSES is gone, so read them with the same SP stream as the
+	; objects/stamps that follow.
+	MOV	MIS_SPN_BLK,R0
+	CALL	SP_OPEN
+	MOV	#HOUSES,R1
+	CLR	R2
+3$:	CALL	SP_GETW
+	MOV	R0,H_CREDITS(R1)
+	CALL	SP_GETW
+	MOV	R0,H_QUOTA(R1)
+	CALL	SP_GETW
+	MOV	R0,H_MAXUNIT(R1)
+	CALL	SP_GETW
+	TST	R0			; brain word: 0 = Human, 1 = Computer
+	BNE	30$
+	BIS	#HF_HUMAN,H_FLAGS(R1)
+30$:	ADD	#H_STRIDE,R1
+	INC	R2
+	CMP	R2,#6
+	BLT	3$
+
+	TST	FE_CHEAT_CR		; S9 SPLURGEOLA password -> 25000 cr (one-shot)
+	BEQ	35$
+	CLR	FE_CHEAT_CR
+	CLR	R1
+	BISB	MIS_HEADER+10.,R1
+	CALL	HOUSE_OF
+	MOV	#25000.,H_CREDITS(R4)
+35$:	; Stream spawn records (OBJS/STAMPS/GENS/BLOOMS/REINF) from DUNE.DAT
+	; using MAP_FOG (512 B) as 1-block scratch before FOG_INIT.
+	; (SP stream was opened above and is positioned right after houses.)
+	CALL	SP_GETW			; nobj
+	MOV	R0,OBJ_LEFT
+	BNE	MLOOP
+	JMP	M_OBJDN
+MLOOP:	MOV	#M_TYPE,R1		; read 6-word spawn header (M_TYPE..M_ORDER)
+	MOV	#6.,R2
+100$:	CALL	SP_GETW
+	MOV	R0,(R1)+
+	SOB	R2,100$
+	BIT	#100000,M_TYPE
+	BNE	MSTRUCT
+
+	; ---- unit ----
+	CALL	OBJ_ALLOC		; R0 = slot addr (sets Z), clobbers R1,R2
+	BNE	13$
+	JMP	MNEXT
+13$:	MOV	M_TYPE,R1
+	MOVB	R1,O_TYPE(R0)
+	MOV	M_HOUSE,R1
+	MOVB	R1,O_HOUSE(R0)
+	MOV	R0,-(SP)		; hp = typehp * health >> 8 (S9)
+	MOV	M_TYPE,R2
+	MOV	#MOV_UNIT,R3
+	ASH	#3,R2
+	ADD	R2,R3
+	MOV	4(R3),R0
+	CALL	M_SCALE_HP		; R1 = maxHP * M_HP >> 8 (no 16-bit ovf)
+	MOV	(SP)+,R0
+	MOV	R1,O_HP(R0)
+	MOV	M_X,R1
+	ASH	#8.,R1			; cell * 256 + 128 (tile centre)
+	BIS	#200,R1
+	MOV	R1,O_POSX(R0)
+	MOV	M_Y,R1
+	ASH	#8.,R1
+	BIS	#200,R1
+	MOV	R1,O_POSY(R0)
+	BIS	#UF_SCEN,O_FLAGS(R0)
+	MOV	M_Y,R1
+	ASH	#6,R1
+	ADD	M_X,R1
+	MOV	R1,U_ORIGIN(R0)
+	CLR	U_DELAY(R0)
+	MOV	M_HOUSE,R1
+	CMP	R1,MIS_HEADER+10.
+	BNE	11$
+	MOVB	#377,U_SEEN(R0)		; player units visible to all houses
+	BR	12$
+11$:	MOVB	FOG_BIT(R1),U_SEEN(R0)	; enemy unit seen only by own house
+12$:	MOV	M_ORDER,R1
+	MOVB	R1,U_FACE(R0)		; facing (low byte)
+	SWAB	R1			; order into low byte
+	MOVB	R1,U_ACTION(R0)
+	CMPB	O_TYPE(R0),#25.		; B3-12 S4: Sandworm starts with 3 meals
+	BNE	14$
+	MOVB	#3.,U_AMOUNT(R0)
+14$:	BIS	#4,O_FLAGS(R0)		; first draw
+	BR	MNEXT
+
+	; ---- structure ----
+MSTRUCT:
+	CALL	STRUCT_ALLOC		; R0 = zeroed slot, O_FLAGS=7, S_OBJTYPE=-1
+	BEQ	MNEXT			; pool full
+	MOV	M_TYPE,R1
+	BIC	#100000,R1
+	MOVB	R1,O_TYPE(R0)
+	MOV	M_HOUSE,R1
+	MOVB	R1,O_HOUSE(R0)
+	MOV	R0,-(SP)		; hp = typehp * health >> 8 (S9)
+	MOV	M_TYPE,R1
+	BIC	#100000,R1
+	MUL	#CMB_STRUCT_SZ,R1
+	ADD	#CMB_STRUCT,R1
+	MOV	(R1),R0
+	CALL	M_SCALE_HP		; R1 = maxHP * M_HP >> 8 (no 16-bit ovf)
+	MOV	(SP)+,R0
+	MOV	R1,O_HP(R0)
+	MOV	M_X,R1
+	ASH	#8.,R1
+	MOV	R1,O_POSX(R0)
+	MOV	M_Y,R1
+	ASH	#8.,R1
+	MOV	R1,O_POSY(R0)
+	; M7-3 S6: initial upgrade levels (AI=3; player mission defaults)
+	CLR	S_UPG(R0)
+	MOV	M_HOUSE,R1
+	CMP	R1,MIS_HEADER+10.
+	BEQ	31$
+	MOV	#3.,S_UPG(R0)
+	BR	33$
+31$:	CMPB	O_TYPE(R0),#CONYARD_TYPE
+	BNE	33$
+	CMP	FE_MISSION,#7.
+	BLT	33$
+	MOV	#1,S_UPG(R0)
+33$:	CALL	OM_PAL_INIT		; seed Palace recharge countdown if Palace
+
+MNEXT:	DEC	OBJ_LEFT
+	BLE	M_OBJDN
+	JMP	MLOOP
+M_OBJDN:
+	; ---- stamp structure icons into MAP_ICON (64-stride) ----
+	CALL	SP_GETW			; stamp count
+	MOV	R0,R2
+4$:	TST	R2
+	BEQ	6$
+	CALL	SP_GETW
+	MOV	R0,R3			; x cell
+	CALL	SP_GETW
+	MOV	R0,R4			; y cell
+	CALL	SP_GETW
+	MOV	R0,R5			; icon count
+	MOV	R4,R1
+	ASH	#6,R1
+	ADD	R3,R1			; base cell index (64-wide map)
+5$:	CALL	SP_GETW
+	MOV	R0,R3			; 64-wide cell offset
+	CALL	SP_GETW
+	MOV	R0,R4			; tile index
+	ADD	R1,R3
+	MOVB	R4,MAP_ICON(R3)
+	SOB	R5,5$
+	DEC	R2
+	BR	4$
+6$:
+	; ---- stamp GEN concrete slabs/walls into MAP_ICON ----
+	CALL	SP_GETW			; gen count
+	MOV	R0,R2
+	BEQ	62$
+61$:	CALL	SP_GETW
+	MOV	R0,R3			; cell index (64-wide)
+	CALL	SP_GETW
+	MOVB	R0,MAP_ICON(R3)		; tile index
+	SOB	R2,61$
+62$:
+	; ---- stamp MAP Bloom icons into MAP_ICON ----
+	CALL	SP_GETW			; bloom count
+	MOV	R0,R2
+	BEQ	64$
+	MOV	MIS_BLOOM_IC,R4
+63$:	CALL	SP_GETW
+	TST	R4
+	BEQ	635$
+	MOVB	R4,MAP_ICON(R0)
+635$:	SOB	R2,63$
+64$:
+	; ---- load timed REINF records into REINF_TAB (up to MAX_REINF=16) ----
+	CLR	REINF_N
+	CLR	REINF_CLK
+	CALL	SP_GETW			; nreinf
+	CLR	R4			; excess records to drain after reading first 16
+	CMP	R0,#MAX_REINF
+	BLE	65$
+	MOV	R0,R4
+	MOV	#MAX_REINF,R0
+	SUB	R0,R4
+65$:	MOV	R0,REINF_N
+	BEQ	67$
+	MOV	R0,R2
+	MOV	#REINF_TAB,R3
+66$:	CALL	SP_GETW
+	MOV	R0,(R3)+		; house(b) | type(b)<<8
+	CALL	SP_GETW
+	MOV	R0,(R3)+		; loc(b) | repeat(b)<<8
+	CALL	SP_GETW
+	MOV	R0,(R3)+		; timer
+	CALL	SP_GETW
+	MOV	R0,(R3)+		; init_delay
+	SOB	R2,66$
+	TST	R4			; drain trailing (n - MAX_REINF)*4 words
+	BEQ	67$
+	ASL	R4
+	ASL	R4
+665$:	CALL	SP_GETW
+	SOB	R4,665$
+67$:
+	; ---- M6-4: load CHOAM stock table (up to 8 entries x 4 B) & roll prices ----
+	CLR	CHOAM_N
+	CLR	CHOAM_PCLK
+	CLR	CHOAM_RCLK
+	CLR	FRIG_BUSY
+	; ---- M6-5: clear enemy rebuild queue (8 slots x 4 B = 16 words) ----
+	MOV	#AI_REB_TAB,R0
+	MOV	#16.,R1
+670$:	CLR	(R0)+
+	SOB	R1,670$
+	CALL	SP_GETW			; nchoam (0..8)
+	CMP	R0,#8.
+	BLE	671$
+	MOV	#8.,R0
+671$:	MOV	R0,CHOAM_N
+	BEQ	673$
+	MOV	R0,R2
+	MOV	#CHOAM_TAB,R3
+672$:	CALL	SP_GETW			; type(lo) | stock(hi)
+	MOV	R0,(R3)+
+	CLR	(R3)+			; price word (filled by CHOAM_ROLL)
+	SOB	R2,672$
+	CALL	CHOAM_ROLL
+673$:	; LOAD_OV_3 in MAIN_BEGIN immediately .READWs + TB_K1_SYNCs (no K1 calls below)
+	; ---- FOG_INIT: veil the whole 64x64 map (zero 256 words of MAP_FOG) ----
+	MOV	#MAP_FOG,R0
+	MOV	#256.,R1
+68$:	CLR	(R0)+
+	SOB	R1,68$
+	; ---- cursor at mission start (centred on CursorPos tile) ----
+	MOV	MIS_HEADER+2,R0		; cursor x cell
+	ASH	#5,R0			; * 32 px + 16 (tile centre)
+	ADD	#16.,R0
+	MOV	R0,CUR_X
+	MOV	MIS_HEADER+4,R0		; cursor y cell
+	ASH	#5,R0
+	ADD	#16.,R0
+	MOV	R0,CUR_Y
+	MOV	CUR_X,CUR_DX		; drawn-state anchors for CURSOR_SYNC
+	MOV	CUR_Y,CUR_DY
+	CLR	CUR_KIND
+	; ---- FOG_ALL_PLAYER: unveil initial player sight (reuses FOR_UNITS/STRUCTS!) ----
+	JSR	R5,FOR_UNITS
+	.WORD	UNFOG_UNIT
+	JSR	R5,FOR_STRUCTS
+	.WORD	UNFOG_STRUCT
+	CLR	DIRTY_N			; initial VIEW_UPDATE paints full view
+	CLR	LEVEL_OVER		; S9: mission running
+	CLR	END_CLK
+
+	; ---- ECON_INIT: find sand/spice/thick tile indices + storage/power ----
+	CLR	R0
+	MOV	#LAND_OF,R1
+71$:	CMP	R0,MIS_NTILES
+	BGE	79$
+	CLR	R2
+	BISB	(R1)+,R2
+	CMP	R2,#0
+	BNE	72$
+	MOV	R0,SPICE_SAND
+72$:	CMP	R2,#8.
+	BNE	73$
+	MOV	R0,SPICE_SPICE
+73$:	CMP	R2,#9.
+	BNE	74$
+	MOV	R0,SPICE_THICK
+74$:	INC	R0
+	BR	71$
+79$:	CLR	HARV_CLK
+	CLR	HARV_ACLK
+	CLR	REF_CLK
+	CLR	PWR_CLK
+	MOV	MIS_HEADER+10.,R1	; seed NO_SILO = player credits + 1 (S5)
+	CALL	HOUSE_OF
+	MOV	H_CREDITS(R4),R0
+	INC	R0
+	MOV	R0,NO_SILO
+	CALL	STORAGE_RECOUNT
+	JMP	PROD_INIT		; seed H_BUILT/H_BUILTH & return
+
+; M_SCALE_HP - R0 = maxHP (<= 2048), M_HP = 0..256 -> R1 = (maxHP * M_HP + 80) >> 8.
+M_SCALE_HP:
+	MOV	M_HP,R2
+	JMP	MUL_SHR8
+
+; SP_OPEN / SP_GETW - 1-block sequential word reader using MAP_FOG scratch.
+SP_OPEN:	MOV	R0,SP_BLK
+		MOV	#256.,SP_IDX
+		RETURN
+SP_GETW:	CMP	SP_IDX,#256.
+		BLT	1$
+		MOV	R1,-(SP)
+		MOV	R2,-(SP)
+		MOV	R3,-(SP)
+		MOV	R4,-(SP)
+		MOV	R5,-(SP)
+		MOV	#256.,R1
+		MOV	SP_BLK,R2
+		MOV	#MAP_FOG,R3
+		CALL	RT_READ_TO
+		INC	SP_BLK
+		CLR	SP_IDX
+		MOV	(SP)+,R5
+		MOV	(SP)+,R4
+		MOV	(SP)+,R3
+		MOV	(SP)+,R2
+		MOV	(SP)+,R1
+1$:		MOV	SP_IDX,R0
+		ASL	R0
+		MOV	MAP_FOG(R0),R0
+		INC	SP_IDX
+		RETURN
+
+; OM_PAL_INIT - R0 = newly created structure: if Palace, seed S_COUNTDN.
+OM_PAL_INIT:
+	CMPB	O_TYPE(R0),#PALACE_TYPE
+	BNE	1$
+	CLR	R1
+	BISB	O_HOUSE(R0),R1
+	ASL	R1
+	MOV	OM_PAL_CD(R1),S_COUNTDN(R0)
+	CLR	S_STATE(R0)
+1$:	RETURN
+; B3-13 S4: initial scenario charge uses specialCountDown only (no specialDelay)
+OM_PAL_CD:	.WORD	400.,50.,125.,300.,600.,300.
+
+OM_CLR_TAB:	.WORD	SCORE,KILLED_ALLIED,KILLED_ENEMY,DESTROYED_ALLIED,DESTROYED_ENEMY
+		.WORD	MENU_OPEN,MENU_WAS,MENU_ACT,PAUSE_OPEN,PAUSE_WAS,MENU_SEL
+		.WORD	END_WAS,HUD_VAL,HUD_STEP,HUD_WARMED,HUD_W1ST
+		.WORD	HUD_WCNT,HUD_WON,HUD_WLAST,MD_TOP,PAL_TGT,PAL_HALF
+		.WORD	GHOST_ON,PC_YD,MV_CLK,CB_CLK,PROD_CLK,DEV_CLK,CUR_REP
+		.WORD	SPICE_SAND,SPICE_SPICE,SPICE_THICK
+		.WORD	MM_ACTIVE,MM_ONLINE,MM_NEED_DRW,0
+OM_NEG_TAB:	.WORD	HUD_DVAL,PWR_LP,PWR_LU,MD_LAST_SEL
+		.WORD	HP_LAST_ST,HP_LAST_ST+2,HP_LAST_ST+4,HOV_OBJ,HOV_CX,HOV_OWN
+		.WORD	MM_CAM_X,0
+
+OBJ_LEFT:	.WORD	0
+M_TYPE:		.WORD	0
+M_HOUSE:	.WORD	0
+M_HP:		.WORD	0
+M_X:		.WORD	0
+M_Y:		.WORD	0
+M_ORDER:	.WORD	0
+SP_BLK:		.WORD	0
+SP_IDX:		.WORD	0
+		.EVEN
+OVM_END:	.WORD	0
+		.END	OVM_ENTRY

@@ -1,0 +1,385 @@
+; =========================================================================
+; objects.mac - the object pool: units, structures, houses (S2).
+;
+; Records use compact port offsets (the S4 RAM unlock); the cartridge
+; offset each field maps to is noted in brackets.  Position is 1/256 of a tile, y word first
+; then x (pixel = word >> 3).  The pool reuses the plane-0 art staging
+; (P0_STAGE): TILE_BANK_INIT uploads DUNE.DAT through it at boot, after
+; which the CPU copy is free.  Counts are capped to fit the RT-11 memory
+; grant (M2); per-mission disk loads free more RAM later.
+; =========================================================================
+
+MAX_UNIT   = 36.		; all slots: U_CAP units/aircraft + U_RES projectile-only
+U_RES      = 4.		; slots no unit may take, so a full pool can still fire
+U_CAP      = MAX_UNIT-U_RES	; (the cartridge keeps projectiles in their own range)
+MAX_STRUCT = 44.		; M8/M9 start 33-34 -> 10-11 free (slot 38 tested)
+U_STRIDE   = 66.		; compact port records (S4 RAM unlock): the
+S_STRIDE   = 28.		;   cartridge offsets are remapped below, words
+H_STRIDE   = 18.		;   stay even-aligned (house fields are 9 words)
+
+; plane-0 art staging: DUNE.DAT is read here in 8-block chunks (4096 B) and
+; then reused as the object pool (36*66 + 44*28 + 6*18 = 3716 B) + FX_POOL
+; & counters (58 B) + MAP_FOG (512 B) = 4286 B (exact fit; CB_VARS intra-tick
+; scratch lives in TILE_SCRATCH+28..83).  build_dune.py asserts size.
+P0_STAGE_SZ = <MAX_UNIT*U_STRIDE>+<MAX_STRUCT*S_STRIDE>+<6*H_STRIDE>+570.
+P0_STAGE:	.BLKB	P0_STAGE_SZ
+OBJ_POOL = P0_STAGE
+UNITS    = OBJ_POOL
+STRUCTS  = UNITS+<MAX_UNIT*U_STRIDE>
+HOUSES   = STRUCTS+<MAX_STRUCT*S_STRIDE>
+OBJ_END  = HOUSES+<6*H_STRIDE>
+POOL_WORDS = <P0_STAGE_SZ-570.>/2	; OBJ_END-OBJ_POOL in words
+
+; main.mac sits before this EQU chain and macro11 resolves #UNITS there to
+; 0 - earlier modules must load the pool base from this word at run time.
+POOL_BASE:	.WORD	UNITS
+; Front End fe_data.bin destination (P0_STAGE+1536; the first 1536 B hold
+; FE_BRIEF_BUF at +0 and the BANK_STREAM upload staging chunk).  Emitted as
+; a runtime word because main.mac sits before the forward EQU chain.
+FE_DATA_DST:	.WORD	P0_STAGE+1536.
+
+; ---- shared record offsets (unit & structure) ---------------------------
+U_GOALX   = 0			; w  unit-only: move goal square x
+O_TYPE    = 2			; b  type index
+O_FLAGS   = 4			; w  bit0 used, 1 allocated, 2 redraw
+				;      requested, 3 inStructure (docked
+				;      Harvester), 5 fireTwiceFlip (UF_TWICE),
+				;      9 byScenario (UF_SCEN)
+U_GOALY   = 6.			; w  unit-only: move goal square y (S_FLAGS2 in struct)
+UF_TWICE  = 40			; O_FLAGS bit 5: firesTwice toggle (S4)
+UF_SCEN   = 1000		; O_FLAGS bit 9: scenario-spawned (S7)
+O_HOUSE   = 8.			; b  house id
+U_SEEN    = 9.			; b  S7 seenByHouses mask (free byte)
+O_POSY    = 10.			; w  y, 1/256 tile
+O_POSX    = 12.			; w  x, 1/256 tile
+U_ORIGIN  = 14.			; w  bullet: shooter+1; unit: home sq (ty<<6|tx)
+U_DELAY   = 16.			; w  S7 unit script delay (5-tick steps)
+O_HP      = 18.			; w  hitpoints
+
+; ---- unit-only (compact offsets; cartridge offset in brackets) ---------
+U_ROUTE   = 20.			; 16b  planned route octants [$7C]
+U_DESTY   = 36.			; w  currentDestination y [$4E], 0 between steps
+U_DESTX   = 38.			; w  currentDestination x [$50]
+U_ACTION  = 40.			; b  order id [$54] (S10)
+U_NEXTACT = 41.			; b  [$55] / Harvester: dust frame 0=off, 1..3
+U_HF      = 41.			; b  Harvester harvest dust anim (0..3)
+U_FIREDEL = 42.			; b  [$56]
+U_FACE    = 43.			; b  facing [$57]; octant = (f+16)>>5
+U_DIST    = 44.			; w  distance to destination [$58]
+U_TARGATK = 46.			; w  target ref (attack) [$5A]
+U_TARGMOV = 48.			; w  target ref (move) [$5C]
+U_AMOUNT  = 50.			; b  spice 0..100 [$5E]
+U_DEV     = 51.			; b  S4 Deviator ticks left (0..120, 0=none)
+U_REFINE  = 52.			; w  Harvester: linked Refinery (0 none)
+U_TSPD    = 54.			; b  hull turn speed [$68] (signed, 0 idle)
+U_TFACE   = 55.			; b  hull target facing [$69]
+U_SPDPT   = 56.			; b  speedPerTick [$6E]
+U_SPDREM  = 57.			; b  speedRemainder [$6F]
+U_ROUTEI  = 58.			; b  route cursor (even, adjacent to U_ROUTEN)
+U_ROUTEN  = 59.			; b  route length
+U_STEPX   = 60.			; w  per-carry x offset [$78]
+U_STEPY   = 62.			; w  per-carry y offset [$7A]
+U_SPEED   = 64.			; b  speed (whole steps) [$70]
+U_OHOUSE  = 65.			; b  S4 originalHouse before deviation
+
+; ---- structure-only -----------------------------------------------------
+S_UPG     = 0			; w  M7-3 S6 upgrade level (0..3; free offset 0)
+S_LINKED  = 3.			; b  Refinery: docked Harvester slot+1 (0 none)
+S_FLAGS2  = 6.			; w  bit0 onHold, bit1 SF_UNIT, bit2 SF_REPAIR, bit3 SF_UPG
+SF_UNIT   = 2
+SF_REPAIR = 4
+SF_UPG    = 10
+S_OBJTYPE = 20.			; w  build queue item (-1 none)
+S_COUNTDN = 22.			; w  build progress
+S_STATE   = 24.			; w  refinery 0 idle/1 claimed/2 docked;
+				;      S6 yard 0 idle/1 producing/2 ready-retry
+S_HPMAX   = 26.			; w  hitpoints ceiling (power balance, S5)
+S_BCREM   = 14.			; w  S6 buildCostRemainder (1/256 credits
+				;      carried between build ticks)
+S_PAID    = 16.			; w  S6 credits paid so far (the cancel
+				;      refunds it in whole, MD creditsPaid)
+
+; ---- house offsets (18 B: 9 words) --------------------------------------
+H_FLAGS   = 0			; w  bit1 human, bit3 isAIActive
+HF_HUMAN  = 2
+HF_ACTIVE = 10
+H_MAXUNIT = 2			; w
+H_BUILT   = 4.			; w  S6 structure types built (bits 0..15)
+H_BUILTH  = 6.			; w  S6 structure types built (bits 16..18: Silo/Outpost)
+H_CREDITS = 8.			; w  (port caps credits/storage at 32000)
+H_STORAGE = 10.			; w
+H_POWERPROD = 12.		; w
+H_POWERUSE  = 14.		; w
+H_QUOTA   = 16.			; w
+
+; ---- orders (actions.txt / S10) -----------------------------------------
+ACT_ATTACK = 0
+ACT_MOVE   = 1
+ACT_RETREAT = 2
+ACT_GUARD  = 3
+ACT_AREAGUARD = 4
+ACT_HARVEST = 5
+ACT_RETURN = 6
+ACT_STOP   = 7
+ACT_AMBUSH = 8.
+ACT_DIE    = 10.
+ACT_HUNT   = 11.
+ACT_DEPLOY = 12.
+
+; OBJ_ALLOC / SHOT_ALLOC / STRUCT_ALLOC - find free slot, zero it, set
+; O_FLAGS=7.  Units and aircraft use slots 0..U_CAP-1; projectiles take the
+; U_RES reserved slots first and spill into free unit slots.
+; Returns R0 = record ptr (or 0 if full).  Clobbers R1,R2.
+SHOT_ALLOC:	MOV	#UNITS+<U_CAP*U_STRIDE>,R0
+		MOV	#U_RES,R2
+		MOV	#U_STRIDE,R1
+		CALL	ENT_ALLOC		; sets Z=1 if full, Z=0 if allocated
+		BEQ	OBJ_ALLOC
+		RETURN
+OBJ_ALLOC:	MOV	#UNITS,R0
+		MOV	#U_CAP,R2
+		MOV	#U_STRIDE,R1
+		BR	ENT_ALLOC
+STRUCT_ALLOC:	MOV	#STRUCTS,R0
+		MOV	#MAX_STRUCT,R2
+		MOV	#S_STRIDE,R1
+		CALL	ENT_ALLOC
+		BEQ	1$
+		MOV	#-1,S_OBJTYPE(R0)
+1$:		RETURN
+ENT_ALLOC:	BIT	#1,O_FLAGS(R0)
+		BEQ	2$
+		ADD	R1,R0
+		SOB	R2,ENT_ALLOC
+		CLR	R0
+		RETURN
+2$:		MOV	R0,R2
+		ASR	R1			; words = stride/2
+3$:		CLR	(R2)+
+		SOB	R1,3$
+		MOV	#7,O_FLAGS(R0)		; used + allocated + redraw requested
+		RETURN
+
+; OBJ_FREE - release the unit at R0.  Preserves R0-R5.
+OBJ_FREE:	BIC	#3,O_FLAGS(R0)
+		RETURN
+
+; UNIT_AT1 - R0 = slot+1 -> R0 = address.  UNIT_AT - R0 = slot -> address.
+; U_STRIDE = 66 = 64 + 2 (shift-add is ~2.3x faster than hardware MUL #66).
+UNIT_AT1:	DEC	R0
+UNIT_AT:	ASL	R0		; * 2
+		MOV	R0,R1
+		ASH	#5,R1		; * 64
+		ADD	R1,R0		; * 66
+		ADD	#UNITS,R0
+		RETURN
+
+; =========================================================================
+; Phase 3 shared entity / coordinate / iterator helpers (replaces 100+
+; duplicated inline sequences across battle modules).
+; =========================================================================
+
+; UNIT_SLOT / STRUCT_REF - entity ptr R0 -> R4 = slot+1 (STRUCT_REF sets bit 15).
+; Preserves R0-R3,R5.
+UNIT_SLOT:	MOV	R5,-(SP)
+		MOV	R0,R5
+		SUB	#UNITS,R5
+		CLR	R4
+		DIV	#U_STRIDE,R4
+US_DN:		INC	R4
+		MOV	(SP)+,R5
+		RETURN
+STRUCT_REF:	MOV	R5,-(SP)
+		MOV	R0,R5
+		SUB	#STRUCTS,R5
+		CLR	R4
+		DIV	#S_STRIDE,R4
+		BIS	#100000,R4
+		BR	US_DN
+
+; OBJ_XY - R0 = obj ptr -> R1 = O_POSX>>8, R2 = O_POSY>>8.  Preserves R0,R3-R5.
+OBJ_XY:		MOVB	O_POSX+1(R0),R1
+		MOVB	O_POSY+1(R0),R2
+		RETURN
+
+; OBJ_CELL - R0 = obj ptr -> R1 = (y<<6)+x (64-stride).  Preserves R0,R3-R5.
+OBJ_CELL:	CALL	OBJ_XY
+		ASH	#6,R2
+		ADD	R2,R1
+		RETURN
+
+; OBJ_SQ_POS - R0 = unit ptr, R1 = sq (y<<6|x): set U_ORIGIN, O_POSX, O_POSY
+;   at the tile centre ((x<<8)|128, (y<<8)|128).
+; UNIT_SQ_XY - same without touching U_ORIGIN.
+; OBJ_SQ_XY  - structure anchor: tile top-left ((x<<8), (y<<8)).
+; All preserve R0,R3-R5.
+OBJ_SQ_POS:	MOV	R1,U_ORIGIN(R0)
+UNIT_SQ_XY:	CALL	OBJ_SQ_XY
+		BIS	#200,O_POSX(R0)
+		BIS	#200,O_POSY(R0)
+		RETURN
+OBJ_SQ_XY:	MOV	R1,R2
+		BIC	#177700,R2
+		SWAB	R2
+		MOV	R2,O_POSX(R0)
+		ASH	#-6,R1
+		SWAB	R1
+		MOV	R1,O_POSY(R0)
+		RETURN
+
+; LAND_AT_SQ - R1 = map square (0..4095) -> R1 = LAND_OF[MAP_ICON[R1]] (0..255).
+; Preserves R0,R2-R5.
+LAND_AT_SQ:	MOVB	MAP_ICON(R1),R1
+		BIC	#177400,R1
+		MOVB	LAND_OF(R1),R1
+		BIC	#177400,R1
+		RETURN
+
+; OBJ_HOUSE_OF - R0 = obj ptr -> R1 = O_HOUSE, R4 = &HOUSES[R1].  Preserves R0,R5.
+OBJ_HOUSE_OF:	MOVB	O_HOUSE(R0),R1
+		JMP	HOUSE_OF
+
+; OBJ_IS_PL - R0 = obj ptr -> R1 = alliance side, CC set vs MIS_HEADER+10.
+;   (BEQ = player/allied, BNE = enemy; Sandworm stays R1=3 hostile to all).
+; HOUSE_SIDE - R1 = house (0..5) -> R1 = player side or 7 (unified enemies),
+;   CC set vs MIS_HEADER+10.  Preserves R0,R2-R5.
+OBJ_IS_PL:	MOVB	O_HOUSE(R0),R1
+		CMPB	O_TYPE(R0),#25.		; Sandworm (3) hostile to player & enemy 7
+		BEQ	OPL_CMP
+HOUSE_SIDE:	CMP	R1,#3.
+		BNE	1$
+		MOV	#1,R1
+1$:		CMP	R1,MIS_HEADER+10.
+		BEQ	2$
+		MOV	#7,R1			; Z=0 (7 != 0..2); unifies all enemy houses
+2$:		RETURN
+; OBJ_OWN_PL - R0 = obj ptr -> R1 = O_HOUSE, CC set vs MIS_HEADER+10.
+; (BEQ = exact player house, BNE = non-player).  Preserves R0,R2-R5.
+OBJ_OWN_PL:	MOVB	O_HOUSE(R0),R1
+OPL_CMP:	CMP	R1,MIS_HEADER+10.
+		RETURN
+
+; UNIT_DESEL - R0 = unit ptr: clear SELECTED if pointing to R0.  Returns R4=slot+1.
+; UNIT_UNSEL - also clears all U_TARGATK/U_TARGMOV refs to R0.  Preserves R5.
+UNIT_DESEL:	CALL	UNIT_SLOT		; R4 = slot + 1
+		MOV	R4,R0
+		DEC	R0
+		CMP	R0,SELECTED
+		BNE	1$
+		MOV	#-1,SELECTED
+1$:		RETURN
+UNIT_UNSEL:	CALL	UNIT_DESEL
+; UNIT_CLR_REFS - R4 = unit ref (slot+1): clear all U_TARGATK/U_TARGMOV == R4
+; (skips Carryalls whose U_TARGMOV/ATK hold raw pointers) and scrub U_ORIGIN on
+; airborne projectiles (types 18..24) so slot reuse never misattributes splash/retaliation.
+; Preserves R4,R5.
+UNIT_CLR_REFS:	MOV	#UNITS,R0
+		MOV	#MAX_UNIT,R2
+1$:		BIT	#1,O_FLAGS(R0)
+		BEQ	4$
+		MOVB	O_TYPE(R0),R1
+		BEQ	4$
+		CMP	R1,#18.
+		BLT	15$
+		CMP	R1,#24.
+		BGT	15$
+		CMP	U_ORIGIN(R0),R4
+		BNE	15$
+		CLR	U_ORIGIN(R0)
+15$:		CMP	U_TARGATK(R0),R4
+		BNE	2$
+		CLR	U_TARGATK(R0)
+2$:		CMP	U_TARGMOV(R0),R4
+		BNE	4$
+		CLR	U_TARGMOV(R0)
+		CLR	U_DELAY(R0)		; drop stale 5-tick backoff so Harvester resumes on 25-tick cadence!
+4$:		ADD	#U_STRIDE,R0
+		SOB	R2,1$
+		RETURN
+
+; UNIT_INIT - init freshly allocated unit R0: R1 = sq, R2 = type, R3 = house.
+; Sets O_TYPE, O_HOUSE, max O_HP (MOV_UNIT+4), OBJ_SQ_POS(R1), and U_SEEN
+; (377 for player/allied, FOG_BIT(house) for enemy).  Returns Z=1 (BEQ) iff
+; player/allied.  Preserves R0, R3, R4, R5.  Clobbers R1, R2.
+UNIT_INIT:	MOVB	R2,O_TYPE(R0)
+		MOVB	R3,O_HOUSE(R0)
+		BIC	#177400,R2
+		ASH	#3,R2
+		MOV	MOV_UNIT+4(R2),O_HP(R0)
+		CALL	OBJ_SQ_POS		; preserves R0,R3-R5
+		MOVB	FOG_BIT(R3),U_SEEN(R0)
+		CALL	OBJ_IS_PL		; BEQ = player/allied Fremen (preserves R0,R3-R5)
+		BNE	1$
+		MOVB	#377,U_SEEN(R0)
+		SEZ				; return Z=1 (BEQ) for player/allied
+1$:		RETURN
+
+; (STRUCT_ALLOC merged above with OBJ_ALLOC -> ENT_ALLOC.)
+
+; FOR_U32 / FOR_UNITS / FOR_STRUCTS - JSR R5,FOR_xxx / .WORD fn
+; Calls fn(R0=active record) for every slot with O_FLAGS bit 0 set.
+; FOR_U32 scans unit/aircraft slots 0..U_CAP-1 (skips reserved projectile slots).
+; Preserves R0,R2-R5 around each call.
+FOR_U32:	MOV	#UNITS,R0
+		MOV	#U_CAP,R2
+		MOV	#U_STRIDE,R3
+		BR	FOR_ENT
+FOR_UNITS:	MOV	#UNITS,R0
+		MOV	#MAX_UNIT,R2
+		MOV	#U_STRIDE,R3
+		BR	FOR_ENT
+FOR_STRUCTS:	MOV	#STRUCTS,R0
+		MOV	#MAX_STRUCT,R2
+		MOV	#S_STRIDE,R3
+FOR_ENT:	MOV	(R5)+,R4
+1$:		BIT	#1,O_FLAGS(R0)
+		BEQ	2$
+		MOV	R0,-(SP)
+		MOV	R2,-(SP)
+		MOV	R3,-(SP)
+		MOV	R4,-(SP)
+		MOV	R5,-(SP)
+		CALL	(R4)
+		MOV	(SP)+,R5
+		MOV	(SP)+,R4
+		MOV	(SP)+,R3
+		MOV	(SP)+,R2
+		MOV	(SP)+,R0
+2$:		ADD	R3,R0
+		SOB	R2,1$
+		RTS	R5
+
+; ANG_DIFF - R2 = cur angle (low byte), R3 = target angle (low byte) ->
+; R3 = signed wrapped delta in [-127..+128], R4 = |delta|.  Preserves R0,R1,R2,R5.
+ANG_DIFF:	SUB	R2,R3
+		BIC	#177400,R3
+		CMP	R3,#128.
+		BLE	1$
+		SUB	#256.,R3
+1$:		MOV	R3,R4
+		BPL	2$
+		NEG	R4
+2$:		RETURN
+
+; CLAMP_R - R0 = cell, R1 = radius -> R0 = max(c-r, 0), R2 = min(c+r, MIS_MAP_M1).
+; Preserves R1,R3-R5.
+CLAMP_R:	MOV	R0,R2
+		SUB	R1,R0
+		BPL	1$
+		CLR	R0
+1$:		ADD	R1,R2
+		CMP	R2,MIS_MAP_M1
+		BLE	2$
+		MOV	MIS_MAP_M1,R2
+2$:		RETURN
+
+; =========================================================================
+; The cursor and selection state (S10).  The cursor is a map pixel position;
+; selection holds a unit ref (slot index) or -1.
+; =========================================================================
+CUR_X:		.WORD	0		; cursor map pixel x
+CUR_Y:		.WORD	0		; cursor map pixel y
+SELECTED:	.WORD	-1		; selected unit slot, -1 none
+CUR_DX:		.WORD	0		; last DRAWN cursor x (repair anchor)
+CUR_DY:		.WORD	0		; last DRAWN cursor y
+CUR_KIND:	.WORD	0		; last drawn sprite: 0 square, 1 crosshair
