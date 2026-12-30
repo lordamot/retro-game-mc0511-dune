@@ -24,8 +24,8 @@ write machine data into `build/`; `make build` turns `src/` into the disk.
 | range (octal) | what |
 |---|---|
 | `000000–000777` | RT-11 SAV header, vectors, and standard 96-word RT-11 user stack (`RT_OLDSP = 001000`) |
-| `001000–117611` | `DUNE.SAV` image (**80 blocks**, `40,960 B`): resident code (all battle systems + resident modal helpers in `src/menu.mac`), `P0_STAGE` / object pool (`4,286 B`: 36 unit slots / 44 structures / 6 houses + FX/counters + `512 B` `MAP_FOG`, with intra-tick `CB_VARS` in `TILE_SCRATCH+28..83`), `gamevars`, `music`, `font8`, `strings`, `text`, arena constants, and the one-shot startup code (`rt11boot.mac`, over `SPR_POOL`) — compact enough for KMON to load on HDDs with `SET USR NOSWAP` + `SET SL ON` / `SET AC ON` (`130320₈..131704₈`) |
-| `117044–135635` | runtime BSS (`7,546 B`; only the 358 B of startup code ship in `DUNE.SAV`): `BATTLE_ARENA` (`5,958 B`) + `TILES_UNI` + `move.bin` + `cmb.bin` (`1,588 B`, overlaid by `frontend.bin` `6,564 / 6,656 B`, 13 blk; Front End `fe_data.bin` `2,560 B` streams to `P0_STAGE+1536`); runtime RAM ends at `PP_START = 135636₈` (**98 B free** under `PROG_TOP = 136000₈`) |
+| `001000–117733` | `DUNE.SAV` image (**80 blocks**, `40,960 B`): resident code (all battle systems + resident modal helpers in `src/menu.mac`), `P0_STAGE` / object pool (`4,300 B`: 36 unit slots / 73 structures / 6 houses + FX/counters + `512 B` `MAP_FOG`, with intra-tick `CB_VARS` in `TILE_SCRATCH+28..83`), `gamevars`, `music`, `font8`, `strings`, `text`, arena constants, and the one-shot startup code (`rt11boot.mac`, over `SPR_POOL`) — compact enough for KMON to load on HDDs with `SET USR NOSWAP` + `SET SL ON` / `SET AC ON` (`130320₈..131704₈`) |
+| `117166–135757` | runtime BSS (`7,546 B`; only the 358 B of startup code ship in `DUNE.SAV`): `BATTLE_ARENA` (`5,958 B`) + `TILES_UNI` + `move.bin` + `cmb.bin` (`1,588 B`, overlaid by `frontend.bin` `6,602 / 6,656 B`, 13 blk; Front End `fe_data.bin` `2,560 B` streams to `P0_STAGE+1536`); runtime RAM ends at `PP_START = 135760₈` (**16 B free** under `PROG_TOP = 136000₈`) |
 | above `PROG_TOP` | RT-11 monitor scratch — unusable (`ram.md`, `platform.md`) |
 
 RT-11 SJ loads `DUNE.SAV` (80 blocks) at `001000` (`RT_ENTRY`); `rt11.mac`
@@ -33,7 +33,7 @@ saves the monitor SP/vectors, clears `CONFG2` `EXNSWP`, grants memory with
 `.SETTO #PROG_TOP` (`136000₈`, automatically unlocking/swapping resident `USR`
 via `RMON+300` bit 9 + `.UNLOC` when an HDD boots with `SET USR NOSWAP`),
 opens `DK:DUNE.DAT` (with safe `.DSTAT`/`.FETCH` below `USRLOC` and
-`SY:DUNE.DAT` fallback), streams `ppu.bin` (`7,404 B`) via `BATTLE_ARENA`,
+`SY:DUNE.DAT` fallback), streams `ppu.bin` (`7,540 B`) via `BATTLE_ARENA`,
 and runs `ov_boot.bin` (`OVB_BOOT`) to upload the universal 194-tile atlas
 once into PPU `RAM0` gap2 and Planes 1+2 gap2 plus `snd_static.bin` into the
 PPU bank and `ov_menu.bin` into `RAM0`, then runs `ov_intro.bin` and the
@@ -43,7 +43,7 @@ shared sprite pack into the `13.0 KB` PPU bank + Planes 1+2 gap2, loads the
 mission's `cpu_blob` into `BATTLE_ARENA`, and runs `ov_mis.bin` to stream
 house records + spawn records (`OBJS`/`STAMPS`/`GENS`/`BLOOMS`/`REINF`/`CHOAM`)
 via `MAP_FOG` scratch.  `P0_STAGE` becomes the object pool (`36` unit slots:
-`U_CAP = 32` units + 4 projectile slots / `44` structures / `6` houses).
+`U_CAP = 32` units + 4 projectile slots / `73` structures / `6` houses).
 
 All 27 campaign missions (32×32 for M1–M2, 64×64 for M3–M9) share fixed
 64-stride `y*64+x` map addressing (`MAP_ICON` 4,096 B, `MAP_FOG` 512 B,
@@ -63,7 +63,7 @@ of tile/sprite art in CPU RAM.
 - `orig/RT11BASE.DSK` base: boot blocks + RT11SJ.SYS/SWAP.SYS at their
   original blocks; `SET USR SWAP` / `SET EXIT SWAP` / `R DUNE` appended to
   STARTS.COM (auto-start).
-- `DUNE.SAV` — the engine image (truncated at `RT_BOOT_END = 117612₈`, **80**
+- `DUNE.SAV` — the engine image (truncated at `RT_BOOT_END = 117734₈`, **80**
   unpadded blocks, header word 50 + `360..377` bitmap fixed so it loads under
   HDD `SET USR NOSWAP` + `SET SL ON` / `SET AC ON`).
 - `DUNE.DAT` — **892 blocks**, phase-clustered Boot+Intro → Front End →
@@ -83,9 +83,9 @@ of tile/sprite art in CPU RAM.
 ## Record layouts
 
 Units, structures, houses and teams use **compact port records**:
-`U_STRIDE = 66`, `S_STRIDE = 28`, `H_STRIDE = 18` (`MAX_UNIT = 36`: `U_CAP = 32` units + 4
+`U_STRIDE = 56`, `S_STRIDE = 22`, `H_STRIDE = 18` (`MAX_UNIT = 36`: `U_CAP = 32` units + 4
 projectile slots,
-`MAX_STRUCT = 44`), words even-aligned, the cartridge offsets remapped and
+`MAX_STRUCT = 73`, matching the Mega Drive cartridge's structure cap), words even-aligned, the cartridge offsets remapped and
 noted in `src/objects.mac` brackets (`S2-objects.md` remains the field
 reference).  Mission build tables are compact too: 4 B `MIS_YARD` / `MIS_FACT`
 items, 2 B `MIS_BSTAMP` entries, and the 6 house records head the streamed

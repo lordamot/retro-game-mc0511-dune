@@ -21,7 +21,7 @@ CLR_CNT:	.WORD	0
 CLR_DXB:	.WORD	0
 
 ; ---- the tile queue (PPU command 13) ------------------------------------
-TQ_MAX = 18.			; batch size (>= 18 for 6x3 modal P0 clear!)
+TQ_MAX = 6.			; batch size (6 cols/band for modal P0 clear; >= 3 battle)
 TQ_N:		.WORD	0		; entries filled
 TQUEUE:		.BLKW	<3*TQ_MAX>-5.
 SPR_MIR_DESC:	.BLKW	5.		; tail 10 B reused as mirrored sprite desc (battle only)
@@ -40,9 +40,18 @@ PP_KEYS_EDGE:	.WORD	0		; PPU-latched 0->1 press edges (CPU clears)
 PP_KEYS_DATA:	.WORD	0		; PPU-published key bitmap
 PP_KEYCODE:	.WORD	0		; PPU-published raw scancode
 PP_VSYNC_READY:	.WORD	0		; PPU-published 50 Hz flag (release barrier)
+; Keep PP_MOU_X/PP_MOU_Y consecutive and FE_OPT_MOU immediately before
+; KEY_BIND_V (PP_V100 DECs @#177010 to read FE_OPT_MOU on KEY_BIND_V sync):
+PP_MOU_X:	.WORD	160.		; Kakave+ mouse screen X (0..319)
+PP_MOU_Y:	.WORD	112.		; Kakave+ mouse screen Y (0..287)
+MOU_X:		.WORD	160.		; per-frame CPU snapshot of PP_MOU_X
+MOU_Y:		.WORD	112.		; per-frame CPU snapshot of PP_MOU_Y
+HCUR_X:		.WORD	-1		; drawn HUD crosshair X (-1 = hidden)
+HCUR_Y:		.WORD	0		; drawn HUD crosshair Y (0..63 in BAR)
+FE_OPT_MOU:	.WORD	0		; 0 = keyboard (default), 1 = Kakave+ mouse
 ; Rebindable UKNC scancodes (synced to PPU PP_KMAP whenever KEY_BIND_V != 0):
 ;   0:UP 1:DOWN 2:LEFT 3:RIGHT 4:A(SPACE) 5:B(FIKS) 6:C(SHIFT) 7:PAUSE(ENTER)
-KEY_BIND_V:	.WORD	0		; 1 = CPU edited KEY_BIND -> PPU sync
+KEY_BIND_V:	.WORD	0		; 1 = CPU edited KEY_BIND or FE_OPT_MOU -> PPU sync
 KEY_BIND:	.WORD	154,134,116,133,113,107,105,153
 PAUSE_OPEN:	.WORD	0		; 1 = battle pause modal open
 

@@ -102,9 +102,9 @@ FC_RET:		RETURN
 ; Refuses with SFX_ERROR if undamaged or house has 0 credits (except Palace).
 ; Returns R0 = 1 (click consumed).  Clobbers R0-R5.
 TOGGLE_REPAIR:
-		BIT	#SF_REPAIR,S_FLAGS2(R0)
+		BITB	#SF_REPAIR,S_FLAGS2(R0)
 		BEQ	TR_ON
-		BIC	#SF_REPAIR,S_FLAGS2(R0)
+		BICB	#SF_REPAIR,S_FLAGS2(R0)
 		CALL	HOV_INV		; refresh status bar row 2
 		CALL	SFX_CLK
 		BR	TR_RET
@@ -116,7 +116,7 @@ TR_ON:		CALL	CMB_ST_OF
 		CALL	OBJ_HOUSE_OF		; preserves R0
 		TST	H_CREDITS(R4)
 		BEQ	TR_ERR
-TR_SET:		BIS	#SF_REPAIR,S_FLAGS2(R0)
+TR_SET:		BISB	#SF_REPAIR,S_FLAGS2(R0)
 		CALL	HOV_INV		; refresh status bar row 2
 		CALL	SFX_SEL
 		BR	TR_RET
@@ -224,7 +224,6 @@ STRUCT_AT_CURSOR:
 		MOV	R0,R4
 		MOV	R1,R5
 		CALL	STRUCT_AT_SQ
-		TST	R0
 		BEQ	SA_NONE
 		CALL	OBJ_OWN_PL
 		BEQ	SA_RET
@@ -240,7 +239,7 @@ BUILD_READY:
 		BEQ	2$
 		CMPB	O_TYPE(R0),#CONYARD_TYPE
 		BNE	2$
-		CMP	S_STATE(R0),#2
+		CMPB	S_STATE(R0),#2
 		BEQ	1$
 2$:		CLR	R0
 1$:		RETURN
@@ -260,11 +259,12 @@ AP_0:		TST	GHOST_ON
 		BEQ	AP_1
 		CALL	GHOST_OFF
 		JMP	SFX_CLK
-AP_1:		CALL	STRUCT_AT_CURSOR	; over player struct? -> cancel/eject
+AP_1:		CALL	MOU_ON_HUD		; on HUD/radar: deselect only, never cancel playfield struct
+		BCS	AP_DES
+		CALL	STRUCT_AT_CURSOR	; over player struct? -> cancel/eject
 		TST	R0
 		BEQ	AP_DES
 		CALL	TRY_CANCEL
-		TST	R0
 		BNE	AP_END
 AP_DES:		MOV	#-1,SELECTED
 AP_END:		RETURN
@@ -273,22 +273,21 @@ AP_END:		RETURN
 ; Facility vehicle / cancel active or waiting build with 100% refund.
 ; Resident (Phase 3): zero disk I/O.  Returns R0 = 1 handled, 0 none.
 TRY_CANCEL:
-		BIT	#SF_REPAIR,S_FLAGS2(R0)
+		BITB	#SF_REPAIR,S_FLAGS2(R0)
 		BEQ	TC_REP
-		BIC	#SF_REPAIR,S_FLAGS2(R0)
+		BICB	#SF_REPAIR,S_FLAGS2(R0)
 		CALL	HOV_INV
 TC_CLK:		CALL	SFX_CLK
 TC_OK:		MOV	#1,R0
 		RETURN
 TC_REP:		CMPB	O_TYPE(R0),#REPAIR_TYPE
 		BNE	TC_BLD
-		CMP	S_STATE(R0),#2
+		CMPB	S_STATE(R0),#2
 		BNE	TC_NO
 		MOVB	S_LINKED(R0),R1
 		BEQ	TC_NO
 		MOV	R0,PD_ST
-		MOV	R1,R0
-		CALL	UNIT_AT1
+		CALL	UNIT_AT1_R1
 		MOV	R0,R1
 		CALL	REP_RELEASE
 		TST	R0
@@ -300,7 +299,7 @@ TC_BLD:		CMPB	O_TYPE(R0),#STARPORT_TYPE
 		CALL	YARD_IS_BUILDER
 		TST	R1
 		BEQ	TC_NO
-		TST	S_STATE(R0)
+		TSTB	S_STATE(R0)
 		BEQ	TC_NO
 		CALL	PROD_REFUND
 		BR	TC_CLK
@@ -341,19 +340,19 @@ STRUCT_FSM_ONE:
 		BNE	PT_NP
 		CMPB	O_TYPE(R0),#PALACE_TYPE
 		BNE	PT_SP
-		TST	S_STATE(R0)
+		TSTB	S_STATE(R0)
 		BNE	PT_NP
 		CALL	PAL_TICK
 		BR	PT_NR
 PT_SP:		CMPB	O_TYPE(R0),#STARPORT_TYPE
 		BNE	PT_NP
-		CMP	S_STATE(R0),#1
+		CMPB	S_STATE(R0),#1
 		BNE	PT_NP
 		CALL	STARPORT_TICK
 PT_NR:		MOV	(SP),R0
-PT_NP:		TST	S_STATE(R0)
+PT_NP:		TSTB	S_STATE(R0)
 		BNE	1$
-		BIT	#SF_REPAIR,S_FLAGS2(R0)
+		BITB	#SF_REPAIR,S_FLAGS2(R0)
 		BEQ	2$
 1$:		CALL	PROD_ONE
 2$:		MOV	(SP)+,R0
@@ -368,9 +367,9 @@ PROD_ONE:
 		MOV	R0,PD_ST
 		CALL	OBJ_HOUSE_OF		; R4 = house record
 		MOV	R4,PD_HH
-		BIT	#SF_UPG,S_FLAGS2(R0)	; S6 Sec A: Upgrading > Repairing > Producing!
+		BITB	#SF_UPG,S_FLAGS2(R0)	; S6 Sec A: Upgrading > Repairing > Producing!
 		BNE	PD_UPG
-		BIT	#SF_REPAIR,S_FLAGS2(R0)
+		BITB	#SF_REPAIR,S_FLAGS2(R0)
 		BEQ	PD_NREP
 		JMP	PROD_REPAIR
 PD_NREP:	CMPB	O_TYPE(R0),#REPAIR_TYPE
@@ -380,27 +379,27 @@ PD_NP2:		CMPB	O_TYPE(R0),#PALACE_TYPE
 		BEQ	PD_END			; Palace S_STATE=1 is specialReady
 		CMPB	O_TYPE(R0),#STARPORT_TYPE
 		BEQ	PD_END			; Starport S_STATE=1 ticked above
-PD_UPG:		CMP	S_STATE(R0),#1
+PD_UPG:		CMPB	S_STATE(R0),#1
 		BNE	PD_END			; idle or waiting-ready
 		TST	S_COUNTDN(R0)		; already 100% paid (spawn blocked by unit cap)?
 		BEQ	PD_C4			; retry spawn without re-charging credits!
 		; onHold resume: any credits clear it ($00C3A8)
 		MOV	H_CREDITS(R4),R5
-		BIT	#1,S_FLAGS2(R0)
+		BITB	#1,S_FLAGS2(R0)
 		BEQ	PD_C3
 		TST	R5
 		BEQ	PD_END			; still on hold: no progress
-		BIC	#1,S_FLAGS2(R0)
+		BICB	#1,S_FLAGS2(R0)
 PD_C3:		; --- the slice: cost = buildCredits*256/buildTime ---
-		MOV	S_OBJTYPE(R0),R1
-		BIT	#SF_UPG,S_FLAGS2(R0)	; M7-3 S6: structure upgrade?
+		MOVB	S_OBJTYPE(R0),R1
+		BITB	#SF_UPG,S_FLAGS2(R0)	; M7-3 S6: structure upgrade?
 		BEQ	PD_C3N
 		CALL	CMB_ST_TY
 		MOV	2(R1),R2		; buildCredits
 		ASR	R2			; 50% total cost over 10 ticks
 		MOV	#10.,R3
 		BR	PD_CD
-PD_C3N:		BIT	#SF_UNIT,S_FLAGS2(R0)	; unit factory build?
+PD_C3N:		BITB	#SF_UNIT,S_FLAGS2(R0)	; unit factory build?
 		BNE	PD_CU
 		CALL	CMB_ST_TY
 		MOV	2(R1),R2		; buildCredits
@@ -426,23 +425,24 @@ PD_CD:		CALL	DIV_SHL8		; R0 = cost (halving while b > 255)
 		MOV	R1,R2
 PD_CS:		MOV	R2,R3
 		MOV	PD_ST,R0		; the record
-		ADD	S_BCREM(R0),R3		; R3 = cost + carried remainder
+		CLR	R1
+		BISB	S_BCREM(R0),R1		; unsigned 0..255 carried remainder
+		ADD	R1,R3			; R3 = cost + carried remainder
 		MOV	R3,R2
 		ASH	#-8.,R2			; R2 = pay = cost >> 8
 		MOV	PD_HH,R4
 		MOV	H_CREDITS(R4),R5	; credits
 		BEQ	PD_2
-		BIT	#SF_UPG,S_FLAGS2(R0)	; S6 Sec A: upgrades require full pay (no leniency!)
+		BITB	#SF_UPG,S_FLAGS2(R0)	; S6 Sec A: upgrades require full pay (no leniency!)
 		BNE	PD_2
 		CMP	R2,R5			; Section C leniency: pay >= credits?
 		BLT	PD_2
 		MOV	R5,R2			; pay what it has
 PD_2:		CMP	R2,R5			; pay > credits -> wait without advancing!
 		BLE	PD_3
-		BIS	#1,S_FLAGS2(R0)		; onHold: stop, wait for money
+		BISB	#1,S_FLAGS2(R0)		; onHold: stop, wait for money
 PD_END:		RETURN
-PD_3:		BIC	#177400,R3		; & $FF
-		MOV	R3,S_BCREM(R0)		; the remainder carries
+PD_3:		MOVB	R3,S_BCREM(R0)		; low byte = carried remainder (& $FF)
 		SUB	R2,R5
 		MOV	R5,H_CREDITS(R4)
 		ADD	R2,S_PAID(R0)		; the cancel refunds what was paid
@@ -453,22 +453,22 @@ PD_3:		BIC	#177400,R3		; & $FF
 PD_4:		MOV	R1,S_COUNTDN(R0)
 		BNE	PD_END			; still building
 		; --- complete: upgrade / unit factory / ConYard ready ---
-PD_C4:		BIT	#SF_UPG,S_FLAGS2(R0)
+PD_C4:		BITB	#SF_UPG,S_FLAGS2(R0)
 		BEQ	PD_C4N
 		JMP	UPGRADE_DONE		; M7-3 S6: resident upgrade complete
-PD_C4N:		BIT	#SF_UNIT,S_FLAGS2(R0)
+PD_C4N:		BITB	#SF_UNIT,S_FLAGS2(R0)
 		BNE	SPAWN_UNIT_FACT
 		CALL	OBJ_OWN_PL
 		BNE	PD_AIC
-		CLR	S_BCREM(R0)
-		MOV	#2,S_STATE(R0)
+		CLRB	S_BCREM(R0)
+		MOVB	#2,S_STATE(R0)
 		JMP	GHOST_START		; R0 = the player yard
 PD_AIC:		JMP	AI_REB_PLACE		; M6-5/Phase 3 resident (R0 = yard)
 
 ; ---- SPAWN_UNIT_FACT: spawn completed unit from factory R0 ----
 SPAWN_UNIT_FACT:
 		MOV	R0,PD_ST
-		MOV	S_OBJTYPE(R0),R1
+		MOVB	S_OBJTYPE(R0),R1
 		CALL	UNIT_CAP_OK		; enforce H_MAXUNIT & U_CAP
 		BNE	SUF_CAP_OK
 		; No room: the unit waits in the factory.  If the pool is the limit,
@@ -487,10 +487,9 @@ SUF_CAP_OK:	CALL	FIND_SPAWN_SQ
 		BMI	SUF_NO
 		MOV	R0,HE_SQ		; save spawn cell
 		CALL	OBJ_ALLOC		; R0 = new unit slot (or 0 full)
-		TST	R0
 		BEQ	SUF_NO
 		MOV	PD_ST,R1
-		MOV	S_OBJTYPE(R1),R2
+		MOVB	S_OBJTYPE(R1),R2
 		MOVB	O_HOUSE(R1),R3
 		MOV	HE_SQ,R1
 		CALL	UNIT_INIT		; sets type, house, max HP, pos, U_SEEN; Z=1 iff player
@@ -510,14 +509,14 @@ SUF_NO:		RETURN
 
 ; PROD_CLR_ST - clear active build state on structure R0 (preserves R0, keeps SF_REPAIR).
 PROD_CLR_ST:	MOV	#1,PROG_DIRTY
-		CMP	S_STATE(R0),#2
+		CMPB	S_STATE(R0),#2
 		BNE	1$
 		CALL	CY_REDRAW_RDY		; erase READY badge on ConYard
-1$:		CLR	S_STATE(R0)
-		MOV	#-1,S_OBJTYPE(R0)
+1$:		CLRB	S_STATE(R0)
+		MOVB	#-1,S_OBJTYPE(R0)
 		CLR	S_PAID(R0)
-		CLR	S_BCREM(R0)
-		BIC	#<1+SF_UNIT+SF_UPG>,S_FLAGS2(R0)
+		CLRB	S_BCREM(R0)
+		BICB	#<1+SF_UNIT+SF_UPG>,S_FLAGS2(R0)
 		RETURN
 ; CY_REDRAW_RDY - dirty 2x2 ConYard R0 & refresh hover bar so READY badge updates.
 ; Preserves R0; clobbers R1-R5.
@@ -536,10 +535,10 @@ CY_REDRAW_RDY:	MOV	R0,-(SP)
 		RETURN
 ; PROD_START - start build on R0: R3=objtype, R1=countdn, R2=S_FLAGS2 BIS mask.
 PROD_START:	CALL	PROD_CLR_ST
-		MOV	R3,S_OBJTYPE(R0)
+		MOVB	R3,S_OBJTYPE(R0)
 		MOV	R1,S_COUNTDN(R0)
-		BIS	R2,S_FLAGS2(R0)
-		INC	S_STATE(R0)
+		BISB	R2,S_FLAGS2(R0)
+		INCB	S_STATE(R0)
 		RETURN
 
 ; ---- UPGRADE_DONE: R0 = structure whose 10-tick upgrade completed ----
@@ -549,32 +548,32 @@ UPGRADE_DONE:
 		MOV	R0,PD_ST
 		CALL	PROD_CLR_ST
 		CALL	HOV_INV
-		INC	S_UPG(R0)
+		INCB	S_UPG(R0)
 		MOVB	O_TYPE(R0),R1
 		CMP	R1,#HFACT_TYPE		; Ordos HeavyFactory skips lvl 2 -> 3
 		BNE	1$
 		CMPB	O_HOUSE(R0),#2
 		BNE	9$
-		CMP	S_UPG(R0),#2
+		CMPB	S_UPG(R0),#2
 		BNE	9$
-		INC	S_UPG(R0)
+		INCB	S_UPG(R0)
 		BR	9$
 1$:		CMP	R1,#BARRACKS_TYPE	; Ordos Barracks lvl 2 -> morph to WOR
 		BNE	2$
-		CMP	S_UPG(R0),#2
+		CMPB	S_UPG(R0),#2
 		BLT	9$
 		MOV	#WOR_TYPE,R2
 		MOV	#800.,R3
 		BR	3$
 2$:		CMP	R1,#LFACT_TYPE		; LightFactory lvl 2 -> morph to HeavyFactory
 		BNE	9$
-		CMP	S_UPG(R0),#2
+		CMPB	S_UPG(R0),#2
 		BLT	9$
 		MOV	#HFACT_TYPE,R2
 		MOV	#1200.,R3
 3$:		MOVB	R2,O_TYPE(R0)
-		CLR	S_UPG(R0)
-		BIC	#SF_REPAIR,S_FLAGS2(R0)	; morphed building starts at full HP (no stale REPAIR)
+		CLRB	S_UPG(R0)
+		BICB	#SF_REPAIR,S_FLAGS2(R0)	; morphed building starts at full HP (no stale REPAIR)
 		MOV	R3,O_HP(R0)
 		MOV	R3,S_HPMAX(R0)
 		; H6: restamp morphed structure's MIS_BSTAMP tiles into MAP_ICON!
@@ -654,6 +653,7 @@ SAS_L:		BIT	#1,O_FLAGS(R0)
 		CMP	(SP),R2			; dy < h?
 		BGE	SAS_NO
 		CMP	(SP)+,(SP)+		; drop dy + saved R2
+		TST	R0			; set Z=0 for callers
 		RETURN
 SAS_NO:		TST	(SP)+
 		MOV	(SP)+,R2
@@ -704,7 +704,6 @@ CC_NO:		CLR	R0
 CC_STR:		MOV	PL_SX,R4
 		MOV	PL_SY,R5
 		CALL	STRUCT_AT_SQ
-		TST	R0
 		BNE	CC_NO1
 		; --- no overlap with any active ground unit (current or dest) ---
 		MOV	(SP)+,R0		; sq
@@ -813,7 +812,6 @@ EP_XL:		CMP	PL_OX,PL_W
 		ADD	PL_OY,R0
 		MOV	R0,PL_SY
 		CALL	CHECK_CELL		; checks bounds, land, structs, units
-		TST	R0
 		BEQ	EP_BAD
 		MOV	PL_SX,R0
 		MOV	PL_SY,R1
@@ -861,7 +859,6 @@ EP4_LP:		BIT	PL_BIT,PL_MASK
 		ADD	(SP),R0			; saved PL_CY + (i >> 1)
 		MOV	R0,PL_CY
 		CALL	CHECK_TOUCH
-		TST	R0
 		BEQ	EP4_NX
 		MOV	#1,PL_ALL
 EP4_NX:		ASL	PL_BIT
@@ -889,9 +886,8 @@ PLACE_AT_CURSOR:
 		MOV	R0,PL_CX
 		MOV	R1,PL_CY
 		MOV	PC_YD,R0
-		MOV	S_OBJTYPE(R0),R3
+		MOVB	S_OBJTYPE(R0),R3
 		CALL	CHECK_ANCHOR
-		TST	R0
 		BEQ	PC_ERR
 		MOV	PL_CY,R1
 		ASH	#6,R1
@@ -919,7 +915,7 @@ PC_ERR:		CALL	SFX_ERR
 FILL_STRUCT:
 		MOV	R0,FS_YD
 		MOV	PC_AN,FS_AN
-		MOV	S_OBJTYPE(R0),R1
+		MOVB	S_OBJTYPE(R0),R1
 		BEQ	FS_SLAB
 		CMP	R1,#1
 		BEQ	FS_SL4
@@ -961,7 +957,6 @@ FS_TUNF:	MOV	FS_AN,R0
 		MOV	FS_YD,R0
 		JMP	PROD_CLR_ST		; returns R0 = FS_YD (nonzero)
 FS_ALLOC:	CALL	STRUCT_ALLOC		; zeroed slot, O_FLAGS=7, S_OBJTYPE=-1
-		TST	R0
 		BNE	FS_7
 		RETURN
 FS_7:		MOV	R0,FS_SL
@@ -980,7 +975,7 @@ FS_7:		MOV	R0,FS_SL
 		BNE	FS_U0
 		TSTB	O_HOUSE(R2)
 		BNE	FS_U0
-		MOV	#1,S_UPG(R2)
+		MOVB	#1,S_UPG(R2)
 FS_U0:		MOVB	O_HOUSE(R2),R1
 		CMP	R1,MIS_HEADER+10.
 		BNE	FS_U1
@@ -991,14 +986,14 @@ FS_U0:		MOVB	O_HOUSE(R2),R1
 		BEQ	FS_U1
 		CMP	FE_MISSION,#8.
 		BLT	FS_U1
-		MOV	#1,S_UPG(R2)
+		MOVB	#1,S_UPG(R2)
 		BR	FS_U1
 2$:		CMP	R0,#LFACT_TYPE		; LightFactory: M4->lvl 1, M5+->auto-morph HF!
 		BNE	FS_U1
 		CMP	FE_MISSION,#4.
 		BLT	FS_U1
 		BNE	3$
-		MOV	#1,S_UPG(R2)
+		MOVB	#1,S_UPG(R2)
 		BR	FS_U1
 3$:		MOVB	#HFACT_TYPE,O_TYPE(R2)
 		MOV	CMB_STRUCT+<4.*CMB_STRUCT_SZ>,R0
@@ -1006,7 +1001,8 @@ FS_U0:		MOVB	O_HOUSE(R2),R1
 		MOV	R0,S_HPMAX(R2)
 		MOV	FE_MISSION,R0
 		SUB	#5.,R0			; M5->+0, M6->+1, M7->+2, M8-9->+3
-		ADD	S_UPG(R2),R0		; Hark LF->HF started at +1
+		MOVB	S_UPG(R2),R3		; Hark LF->HF started at +1
+		ADD	R3,R0
 		MOV	#3.,R3			; cap: 3 (Atreides/Harkonnen), 1 (Ordos)
 		CMP	R1,#2.
 		BNE	4$
@@ -1014,7 +1010,7 @@ FS_U0:		MOVB	O_HOUSE(R2),R1
 4$:		CMP	R0,R3
 		BLE	5$
 		MOV	R3,R0
-5$:		MOV	R0,S_UPG(R2)
+5$:		MOVB	R0,S_UPG(R2)
 FS_U1:		MOV	FS_SL,R0		; B3-13 S4: newly built Palace starts S_COUNTDN=0
 		MOVB	O_TYPE(R0),R3		; use final type (after LF->HF auto-morph!)
 		CALL	BS_FIND
@@ -1144,7 +1140,7 @@ AI_REB_PLACE:
 		MOV	R1,PL_CX
 		ASH	#-6,R2
 		MOV	R2,PL_CY
-		MOV	S_OBJTYPE(R0),R1
+		MOVB	S_OBJTYPE(R0),R1
 		MOV	R1,PL_TYPE
 		CALL	STRUCT_DIM
 		CALL	CHK_RECT
@@ -1188,7 +1184,6 @@ CHR_XL:		CMP	PL_OX,PL_W
 		MOV	PL_CY,PL_SY
 		ADD	PL_OY,PL_SY
 		CALL	CHECK_CELL
-		TST	R0
 		BEQ	CHR_RT
 		INC	PL_OX
 		BR	CHR_XL
@@ -1212,7 +1207,8 @@ GHOST_START:
 		TST	GHOST_ON		; don't hijack an active 1st ConYard placement!
 		BNE	1$
 		MOV	R0,PC_YD
-		MOV	S_OBJTYPE(R0),GHOST_TYPE
+		MOVB	S_OBJTYPE(R0),R1
+		MOV	R1,GHOST_TYPE
 		MOV	#1,GHOST_ON
 		BIS	#4,CUR_FLAG
 1$:		JMP	CY_REDRAW_RDY		; show READY badge on ConYard + hover bar
@@ -1239,10 +1235,11 @@ MENU_WAS:	.WORD	0		; MENU_OPEN last pass (edge: redraw)
 PC_YD:		.WORD	0		; the ready yard record
 GHOST_ON:	.WORD	0		; 1 while placement mode is active
 GHOST_TYPE:	.WORD	0		; ready building's structure type
-PL_DX:		.WORD	0		; last drawn anchor cell x
-PL_DY:		.WORD	0		; last drawn anchor cell y
+; Keep PL_DW..PL_DMASK in the exact 5-word order of PL_W..PL_MASK!
 PL_DW:		.WORD	0		; last drawn width (cells)
 PL_DH:		.WORD	0		; last drawn height (cells)
+PL_DX:		.WORD	0		; last drawn anchor cell x
+PL_DY:		.WORD	0		; last drawn anchor cell y
 PL_DMASK:	.WORD	0		; last drawn per-cell validity mask
 ; Production intra-tick scratch aliases SPR_MSCRATCH+38..125
 PD_ST   = SPR_MSCRATCH+70.
@@ -1303,7 +1300,6 @@ MCV_NO:		MOV	MCV_U,R0
 		BIC	#10,O_FLAGS(R0)		; restore MCV visibility
 		JMP	SFX_ERR
 MCV_ALLOC:	CALL	STRUCT_ALLOC		; R0 = zeroed slot, O_FLAGS=7, S_OBJTYPE=-1
-		TST	R0
 		BEQ	MCV_NO
 		MOV	R0,FS_SL
 		MOVB	#CONYARD_TYPE,O_TYPE(R0)
@@ -1319,7 +1315,7 @@ MCV_ALLOC:	CALL	STRUCT_ALLOC		; R0 = zeroed slot, O_FLAGS=7, S_OBJTYPE=-1
 		MOV	R1,S_HPMAX(R0)
 		CMP	FE_MISSION,#7.		; MD S6: MCV ConYard starts lvl 1 from M7+
 		BLT	1$
-		MOV	#1,S_UPG(R0)
+		MOVB	#1,S_UPG(R0)
 1$:		MOV	MCV_U,R0
 		CALL	UNIT_REMOVE_SILENT	; clear SELECTED, refs, Carryalls & free MCV
 		CALL	HOV_INV
@@ -1376,14 +1372,14 @@ PR_ADD:		ADD	R2,O_HP(R0)
 		CMP	O_HP(R0),PR_MAX
 		BLT	PR_WT
 PR_DONE:	MOV	PR_MAX,O_HP(R0)		; R0 = PD_ST on all paths (HOV_INV preserves R0)
-PR_FIN:		BIC	#<SF_REPAIR+1>,S_FLAGS2(R0) ; clear repairing & onHold
+PR_FIN:		BICB	#<SF_REPAIR+1>,S_FLAGS2(R0) ; clear repairing & onHold
 		CALL	HOV_INV
 PR_WT:		CMPB	O_TYPE(R0),#WIND_TYPE
 		BNE	PR_RET
 		JMP	STORAGE_RECOUNT		; restored Windtrap updates power
 PR_RET:		RETURN
 PR_CLR:		MOV	PD_ST,R0
-		BIC	#SF_REPAIR,S_FLAGS2(R0)
+		BICB	#SF_REPAIR,S_FLAGS2(R0)
 		JMP	HOV_INV
 
 ; PROD_REP_VEH - M6-2 S6 section D: one repair tick for vehicle docked in
@@ -1392,25 +1388,23 @@ PR_CLR:		MOV	PD_ST,R0
 ; ejects via REP_RELEASE at max HP or out of credits.  Clobbers R0-R5.
 PROD_REP_VEH:
 		MOV	PD_ST,R0
-		CMP	S_STATE(R0),#2
+		CMPB	S_STATE(R0),#2
 		BNE	PRV_RET
 		MOVB	S_LINKED(R0),R1
 		BEQ	PRV_CLR			; self-heal S_STATE==2 with S_LINKED==0
-		MOV	R1,R0
-		CALL	UNIT_AT1		; R0 = docked vehicle
+		CALL	UNIT_AT1_R1		; R0 = docked vehicle
 		MOV	R0,PR_U
 		BIT	#1,O_FLAGS(R0)
 		BNE	PRV_OK
 PRV_CLR:	MOV	PD_ST,R0		; vehicle gone -> idle bay
-		CLR	S_STATE(R0)
+		CLRB	S_STATE(R0)
 		CLRB	S_LINKED(R0)
 		RETURN
 PRV_OK:		CALL	MOV_OF_U		; R3 = &MOV_UNIT[type] (preserves R0)
 		MOV	4(R3),PR_MAX		; vehicle max HP
 		CMP	O_HP(R0),PR_MAX		; already 100% HP (boxed in)? never drain credits!
 		BGE	PRV_EJ
-		MOVB	O_TYPE(R0),R1
-		CALL	CMB_OF
+		CALL	CMB_OF_U
 		MOV	6(R1),R2		; unit buildCredits
 		ASL	R2			; * 2
 		ADD	#80.,R2
@@ -1437,16 +1431,14 @@ REP_RELEASE:
 		CLR	EH_H			; no occupied-cell fallback (lets Carryall fetch-back run!)
 		MOV	PD_ST,R0
 		CALL	FIND_PARK		; free passable adjacent cell (or -1)
-		TST	R0
 		BPL	RR_GO
 		; M7-3 S6 (BUILD.EMC w61): bay exits blocked -> summon Carryall fetch-back!
 		MOV	PD_ST,R0
 		MOV	PR_U,R1
 		CALL	CARRY_SUMMON_RELEASE
-		TST	R0
 		BEQ	RR_RET			; R0=0: boxed in & no Carryall -> stay docked
 		MOV	PD_ST,R0
-		MOV	#3.,S_STATE(R0)		; awaiting Carryall pickup (CA_A_PR releases!)
+		MOVB	#3.,S_STATE(R0)		; awaiting Carryall pickup (CA_A_PR releases!)
 		CALL	HOV_INV
 		BR	RR_OK
 RR_GO:		MOV	R0,-(SP)		; save park sq
@@ -1494,7 +1486,7 @@ PAL_TICK:
 		DEC	S_COUNTDN(R0)
 		BGT	PTK_RET
 PTK_RDY:	CLR	S_COUNTDN(R0)
-		MOV	#1,S_STATE(R0)		; specialReady!
+		MOVB	#1,S_STATE(R0)		; specialReady!
 		CALL	HOV_INV		; refresh status bar row 2
 		CALL	OBJ_OWN_PL
 		BNE	PTK_RET
@@ -1567,7 +1559,8 @@ STARPORT_LAUNCH:
 		BMI	SPT_WT
 		MOV	R0,HE_SQ
 		MOV	PD_ST,R0
-		MOV	S_OBJTYPE(R0),CA_DTY
+		MOVB	S_OBJTYPE(R0),R1
+		MOV	R1,CA_DTY
 		MOV	#1,CA_FRIG
 		CALL	CARRY_DELIVER_UNIT	; R0 = 1 launched, 0 pool full
 		TST	R0
@@ -1583,10 +1576,9 @@ SPT_RET:	RETURN
 FIND_SPAWN_SQ:	MOV	PD_ST,R0
 		CLR	EH_H
 		CALL	FIND_PARK		; R0 = free adjacent cell (or -1)
-		TST	R0
 		BPL	1$
 		MOV	PD_ST,R0		; boxed-in flyers (Carryall/Thopter) spawn over pad!
-		CMP	S_OBJTYPE(R0),#1
+		CMPB	S_OBJTYPE(R0),#1
 		BGT	2$
 		CALL	OBJ_CELL
 		MOV	R1,R0			; sets N=0 (sq >= 0)

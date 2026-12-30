@@ -78,8 +78,7 @@ PP_START:	MFPS	-(SP)
 		SOB	R1,15$
 		ADD	#<<TC_DST-PF_SCR_DST>*2>,R0
 		MOV	R0,PP_TC_BASE		; 16-entry low-RAM tile P0 cache (2 KB)
-		ADD	#2048.,R0
-		MOV	R0,PP_TC_TAG		; 16-word cache tag table (32 B)
+		ADD	#2048.,R0		; tag table sits at PP_TC_BASE + 2048
 		MOV	#16.,R1
 2$:		MOV	#-1,(R0)+		; invalidate all 16 tags
 		SOB	R1,2$
@@ -113,10 +112,9 @@ AY_DETECT:	CLR	AY_PRESENT
 		MOV	#340,@#6
 		MOV	#177360,R1
 		MOV	#3,R2
-AY_PR_LP:	MOV	#7,R0			; single-word register probe (no adjacent
-		MOV	R0,@R1			; faulting write -> avoids real VM2
+AY_PR_LP:	MOV	#7,@R1			; single-word register probe (no adjacent
+		NOP				; faulting write -> avoids real VM2
 		NOP				; prefetch double-BTO HALT vec 174!)
-		NOP
 		CALL	AY_MUTE1		; chip answered -> mute R7 & vol A/B/C
 		INC	AY_PRESENT
 		ADD	#2,R1
@@ -429,10 +427,8 @@ COMMAND_13:	MOV	#177010,R0
 130$:		CLR	(R2)+		; word clears (R2 always even for tiles!)
 		CLR	(R2)+
 		ADD	#PF_STRIDE-4.,R2
-		CMP	R2,#PF_BASE+PF_SIZE
-		BLO	1305$
-		SUB	#PF_SIZE,R2
-1305$:		SOB	R4,130$
+		CALL	PP_WRAP_R2
+		SOB	R4,130$
 		BR	138$
 
 1315$:		MOV	R4,-(SP)	; preserve y_start | (rows<<8) across TC_LOAD
@@ -487,16 +483,12 @@ COMMAND_13:	MOV	#177010,R0
 		RETURN
 
 ; P0_BAND_CPY - copy 32 lines x 40 B of Plane 0 from RAM0[R1] -> RAM0[R2]
-; via official hardware port @#177010/@#177012, with 8-row ring wrap (4x unrolled).
+; via official hardware port @#177010/@#177012, with 8-row ring wrap (2x unrolled).
 P0_BAND_CPY:	MOV	#177012,R5
 		MOV	#TILE_PX,R3
 1$:		MOV	R1,@R0
-		MOV	#10.,R4
+		MOV	#20.,R4
 2$:		MOVB	@R5,(R2)+
-		INC	@R0
-		MOVB	@R5,(R2)+
-		INC	@R0
-		MOVB	@R5,(R2)+
 		INC	@R0
 		MOVB	@R5,(R2)+
 		INC	@R0
@@ -506,11 +498,15 @@ P0_BAND_CPY:	MOV	#177012,R5
 		BLO	3$
 		SUB	#PF_SIZE,R1
 3$:		ADD	#PF_STRIDE-40.,R2
-		CMP	R2,#PF_BASE+PF_SIZE
-		BLO	4$
-		SUB	#PF_SIZE,R2
-4$:		SOB	R3,1$
+		CALL	PP_WRAP_R2
+		SOB	R3,1$
 		RETURN
+
+; PP_WRAP_R2 - wrap playfield video address R2 into [PF_BASE..PF_BASE+PF_SIZE).
+PP_WRAP_R2:	CMP	R2,#PF_BASE+PF_SIZE
+		BLO	1$
+		SUB	#PF_SIZE,R2
+1$:		RETURN
 
 ; TC_LOAD - 16-entry direct-mapped tile-P0 cache in low PPU RAM (< 100000).
 ; Input: R0 = #177010, R1 = p0_slot * 128 (0..16256).
@@ -521,7 +517,8 @@ TC_LOAD:	MOV	R1,R4
 		MOV	R4,R5
 		ASH	#-6,R5		; (slot & 15) * 2
 		ADD	PP_TC_BASE,R4	; low PPU RAM cache slot (< 100000)
-		ADD	PP_TC_TAG,R5	; &tag[slot]
+		ADD	PP_TC_BASE,R5	; &tag[slot] = PP_TC_BASE + 2048 + slot*2
+		ADD	#2048.,R5
 		CMP	@R5,R1
 		BEQ	1$		; cache HIT -> return R4 directly
 		MOV	R1,@R5		; cache MISS: fetch 128 B via 177010/177012
@@ -529,12 +526,8 @@ TC_LOAD:	MOV	R1,R4
 		MOV	R1,@R0		; latch RAM0 source ONCE for all 128 bytes
 		MOV	#177012,R5	; official hardware RAM0 byte port
 		MOV	R4,R1		; keep cache slot start in R1
-		MOV	#32.,R3		; 128 B into low PPU RAM (4x unrolled)
+		MOV	#64.,R3		; 128 B into low PPU RAM (2x unrolled)
 2$:		MOVB	@R5,(R4)+
-		INC	@R0
-		MOVB	@R5,(R4)+
-		INC	@R0
-		MOVB	@R5,(R4)+
 		INC	@R0
 		MOVB	@R5,(R4)+
 		INC	@R0
@@ -575,10 +568,8 @@ SPRPASS:	MOV	SPRA,R2
 1$:		MOV	SPRC_W,R0	; column counter in register
 		CALL	SPR_LR
 		ADD	SPRD_A,R2
-		CMP	R2,#PF_BASE+PF_SIZE	; sprites can straddle the ring
-		BLO	3$
-		SUB	#PF_SIZE,R2
-3$:		SOB	R5,1$
+		CALL	PP_WRAP_R2	; sprites can straddle the ring
+		SOB	R5,1$
 		RETURN
 
 ; SPRPASS_FL - H/V-flipped sprite plane-0 blit (SPRFL bit 7=Vflip, 6=Hflip).
@@ -593,9 +584,7 @@ SPRPASS_FL:	MOV	R0,SPRC_W
 		MUL	#PF_STRIDE,R3		; odd dest: low product in R3
 		ADD	R3,R2
 		MOV	(SP)+,R3
-		CMP	R2,#PF_BASE+PF_SIZE
-		BLO	50$
-		SUB	#PF_SIZE,R2
+		CALL	PP_WRAP_R2
 50$:		MOV	R2,SPRA			; save row start
 		MOV	SPRC_W,R0
 		BIT	#100,SPRFL		; H-flip?
@@ -634,9 +623,7 @@ SPRPASS_FL:	MOV	R0,SPRC_W
 		BIT	#200,SPRFL
 		BNE	58$
 		ADD	#PF_STRIDE,R2
-		CMP	R2,#PF_BASE+PF_SIZE
-		BLO	59$
-		SUB	#PF_SIZE,R2
+		CALL	PP_WRAP_R2
 		BR	59$
 58$:		SUB	#PF_STRIDE,R2
 		CMP	R2,#PF_BASE
@@ -647,25 +634,17 @@ SPRPASS_FL:	MOV	R0,SPRC_W
 		RETURN
 
 ; PP_REV - bit-reverse low byte of R4 -> R4 (0..255), preserving R0-R3,R5.
-; Uses 16-byte PC-relative nibble table (~2.8x faster H-flipped sprites!).
 PP_REV:		MOV	R0,-(SP)
 		MOV	R1,-(SP)
-		MOV	PC,R1
-		ADD	#PP_REV4-.,R1
-		MOV	R4,R0
-		BIC	#177760,R0		; low nibble (0..15)
-		ADD	R1,R0
-		MOVB	@R0,R0			; rev(lo) in 0..15 (never sign-extends)
-		ASH	#4,R0			; -> high nibble (upper byte stays 0)
-		BIC	#177417,R4		; bits 7..4 (bit 15 = 0)
-		ASH	#-4,R4			; high nibble (0..15)
-		ADD	R1,R4
-		BISB	@R4,R0			; | rev(hi)
-		MOV	R0,R4
+		MOV	#8.,R0
+		CLR	R1
+1$:		RORB	R4
+		ROL	R1
+		SOB	R0,1$
+		MOV	R1,R4
 		MOV	(SP)+,R1
 		MOV	(SP)+,R0
 		RETURN
-PP_REV4:	.BYTE	0.,8.,4.,12.,2.,10.,6.,14.,1.,9.,5.,13.,3.,11.,7.,15.
 		.EVEN
 SPRFL:		.WORD	0
 SPRC_W:		.WORD	0
@@ -674,10 +653,18 @@ SPR_T:		.WORD	0
 MAPSAV:		.WORD	0
 SPRA:		.WORD	0
 TQCNT:		.WORD	0
-TQBANK:		.WORD	0
 TQPTR:		.WORD	0
+TQBANK:		.WORD	0
 PP_TC_BASE:	.WORD	0
-PP_TC_TAG:	.WORD	0
+; Alias COMMAND_14/15 scratch onto COMMAND_13's dead slots (K1 serialized; backward EQU!)
+PPF_REC   = SPRFL
+PPF_MAPW  = SPRC_W
+PPF_MT    = SPRD_A
+PPF_CRUSH = SPR_T
+PPF_SIDE  = MAPSAV
+PPF_GOAL  = SPRA
+PPF_CUR   = TQCNT
+PPF_NXT   = TQPTR
 
 ; Routine freeing resources (handles command 1 from CPU): restore the
 ; firmware vectors and screen so the RT-11 monitor works after .EXIT
@@ -782,25 +769,12 @@ PP_VSYNC_FLAG:	.WORD	0
 		MOV	#KEY_BIND_V/2,@#177010
 		TST	@#177014
 		BEQ	54$
-		BIC	#77777,PK_KEYS		; keep KEY_STOP (bit 15); clear user bits
-		CLR	PK_LATCH
-		MOV	PC,R1
-		ADD	#PP_KMAP_U-.,R1		; slot 0 (STOP=4) stays fixed
-		MOV	#8.,R2
-62$:		INC	@#177010
-		MOV	@#177014,(R1)
-		CMP	(R1)+,PK_RAW		; still-held raw key now bound here?
-		BNE	63$
-		BIS	16.(R1),PK_KEYS		; PP_KBITS+2 sits exact +16 B past (R1)+!
-63$:		SOB	R2,62$
-		MOV	#PP_KEYS_EDGE/2,@#177010 ; publish fresh edge/data BEFORE acking!
-		CLR	@#177014
-		INC	@#177010
-		MOV	PK_KEYS,@#177014
-		MOV	#KEY_BIND_V/2,@#177010	; acknowledge sync AFTER PP_KEYS_DATA is fresh
-		CLR	@#177014
+		CALL	PP_KSYNC
 		BR	56$
-54$:		MOV	#PP_KEYS_EDGE/2,@#177010
+54$:		TST	PMOU_EN
+		BEQ	545$
+		CALL	PP_MOU_POLL
+545$:		MOV	#PP_KEYS_EDGE/2,@#177010
 		MOV	PK_LATCH,R0	; publish latched 0->1 edges FIRST (beats CPU VSYNC wake!)
 		BEQ	55$
 		TST	@#177014	; CPU consumed previous latch?
@@ -808,7 +782,9 @@ PP_VSYNC_FLAG:	.WORD	0
 		BIC	R0,PK_LATCH
 		MOV	R0,@#177014
 55$:		INC	@#177010	; PP_KEYS_DATA
-		MOV	PK_KEYS,@#177014
+		MOV	PK_KEYS,R0
+		BIS	PMOU_BTN,R0
+		MOV	R0,@#177014
 56$:		; Re-hook K1 after .READW and recover any dropped real-HW K1 VIRQ
 		MOV	PC,R0
 		ADD	#K1_PP-.,R0
@@ -936,6 +912,90 @@ PK_LATCH:	.WORD	0
 PK_CODE:	.WORD	0
 PK_RAW:		.WORD	0
 
+; PP_KSYNC - sync PP_KMAP_U & PMOU_EN from CPU FE_OPT_MOU / KEY_BIND when
+; KEY_BIND_V != 0 (called with @#177010 = KEY_BIND_V/2).  Clobbers R0-R2.
+PP_KSYNC:	BIC	#77777,PK_KEYS		; keep KEY_STOP (bit 15); clear user bits
+		CLR	PK_LATCH
+		CLR	PMOU_BTN
+		DEC	@#177010		; FE_OPT_MOU sits 1 word before KEY_BIND_V
+		MOV	@#177014,PMOU_EN
+		INC	@#177010		; restore @#177010 -> KEY_BIND_V/2
+		MOV	PC,R1
+		ADD	#PP_KMAP_U-.,R1		; slot 0 (STOP=4) stays fixed
+		MOV	#8.,R2
+1$:		INC	@#177010
+		MOV	@#177014,(R1)		; all 8 user bindings stay active in mouse mode
+		CMP	(R1)+,PK_RAW		; still-held raw key now bound here?
+		BNE	3$
+		BIS	16.(R1),PK_KEYS		; PP_KBITS+2 sits exact +16 B past (R1)+!
+3$:		SOB	R2,1$
+		MOV	#PP_KEYS_EDGE/2,@#177010 ; publish fresh edge/data BEFORE acking!
+		CLR	@#177014
+		INC	@#177010
+		MOV	PK_KEYS,@#177014
+		MOV	#KEY_BIND_V/2,@#177010	; acknowledge sync AFTER PP_KEYS_DATA is fresh
+		CLR	@#177014
+		RETURN
+
+; PP_MOU_POLL - poll Kakave+ mouse @#177400 under PPU Trap-4 guard.
+; Updates CPU PP_MOU_X (0..319), PP_MOU_Y (0..287), LB->KEY_FIRE, RB->KEY_AP2,
+; and latches 0->1 button press edges into PK_LATCH.  Clobbers R0-R2, @#177010.
+PP_MOU_POLL:	MOV	@#4,-(SP)
+		MOV	@#6,-(SP)
+		MOV	PC,R0
+		ADD	#PMOU_FLT-.,R0
+		MOV	R0,@#4
+		MOV	#340,@#6
+		MOV	#177400,R1
+		MOV	@R1,R0			; single-word read [dy7..1 L dx7..1 R]
+		NOP				; VM2 prefetch BTO flush
+		NOP
+		CLC				; C=0: mouse responded
+PMOU_UNH:	MOV	(SP)+,@#6		; MOV preserves C!
+		MOV	(SP)+,@#4
+		BCC	1$
+		CLR	PMOU_BTN		; no Kakave+ HW -> clear buttons cleanly
+		RETURN
+1$:		CLR	R2			; R2 = live mouse button bitmap (KEY_*)
+		MOVB	R0,R1			; low byte = (dx<<1) | R (sign-extended)
+		ASR	R1			; R1 = signed dx, C = RMB
+		BCC	2$
+		BIS	#200,R2			; KEY_AP2 (B = RMB)
+2$:		MOV	#PP_MOU_X/2,@#177010
+		ADD	@#177014,R1
+		BPL	3$
+		CLR	R1
+3$:		CMP	R1,#319.
+		BLE	4$
+		MOV	#319.,R1
+4$:		MOV	R1,@#177014
+		SWAB	R0
+		MOVB	R0,R1			; high byte = (dy<<1) | L (sign-extended)
+		ASR	R1			; R1 = signed dy (PS/2 Y-up), C = LMB
+		BCC	5$
+		BIS	#40,R2			; KEY_FIRE (A = LMB)
+5$:		NEG	R1			; screen Y is Y-down
+		INC	@#177010		; PP_MOU_Y sits right after PP_MOU_X
+		ADD	@#177014,R1
+		BPL	6$
+		CLR	R1
+6$:		CMP	R1,#287.
+		BLE	7$
+		MOV	#287.,R1
+7$:		MOV	R1,@#177014
+		MOV	R2,R1
+		BIC	PMOU_BTN,R1		; 0->1 rising button edges
+		BIS	R1,PK_LATCH
+		MOV	R2,PMOU_BTN
+		RETURN
+PMOU_FLT:	MOV	PC,R0
+		ADD	#PMOU_UNH-.,R0
+		MOV	R0,(SP)			; replace faulting PC -> PMOU_UNH
+		BIS	#1,2(SP)		; set C=1 in saved trap PSW
+		RTI
+PMOU_EN:	.WORD	0
+PMOU_BTN:	.WORD	0
+
 ; Dynamic keymap: slot 0 (STOP=4) is fixed; slots 1..8 sync from CPU KEY_BIND.
 PP_KMAP:	.WORD	4		; STOP (fixed)
 PP_KMAP_U:	.WORD	154,134,116,133	; UP, DOWN, LEFT, RIGHT
@@ -1008,19 +1068,19 @@ PP_IO_MUTE:	CALL	AY_MUTE_ALL
 		CMP	@#177014,#2
 		BNE	2$
 		CLR	PP_MUS_ON
-2$:		MOV	#3,R2			; clear CPU PP_SFX_Q[0..2]
-3$:		INC	@R0
-		CLR	@#177014
-		SOB	R2,3$
+2$:		INC	@R0			; clear CPU PP_SFX_Q[0..2]
+		CALL	PP_CLR3
 		MOV	#SND_VOL1/2,@R0		; publish SND_VOL1..3 = 0
-		MOV	#3,R2
-4$:		CLR	@#177014
-		INC	@R0
-		SOB	R2,4$
+		CALL	PP_CLR3
 		MOV	#AY_IO_MUTED/2,@R0	; release barrier: mark muted BEFORE ack
 		MOV	#1,@#177014
 		DEC	@R0			; RT_IOBUSY sits 1 word before AY_IO_MUTED
 		MOV	#1,@#177014		; ack RT_IOBUSY: 2 -> 1
+		RETURN
+PP_CLR3:	MOV	#3,R2
+1$:		CLR	@#177014
+		INC	@R0
+		SOB	R2,1$
 		RETURN
 
 PP_SND_TICK:	MOV	R3,-(SP)
@@ -1541,14 +1601,14 @@ COMMAND_14:	MOV	#PF_ARG,R0		; PPF_BASE pre-set to bank PF_SCR_DST in PP_START
 		.WORD	O_HOUSE
 		CALL	PPF_SIDE_OF		; unify all non-player houses -> side 7
 		MOV	R0,PPF_SIDE
-		; PPF_GOAL = (U_GOALY << 6) + U_GOALX
+		; PPF_GOAL = (U_GOALY << 6) + U_GOALX (word 0: lo=U_GOALX, hi=U_GOALY)
 		MOV	R4,R0
-		ADD	#U_GOALY,R0
 		CALL	PP_RD_W
-		ASH	#6,R0
 		MOV	R0,R1
-		MOV	R4,R0
-		CALL	PP_RD_W			; U_GOALX (offset 0)
+		BIC	#177400,R1		; R1 = U_GOALX (0..63)
+		CLRB	R0			; R0 = U_GOALY << 8 (0..63 << 8, bit 15 = 0)
+		ASR	R0
+		ASR	R0			; R0 = U_GOALY << 6
 		ADD	R1,R0
 		MOV	R0,PPF_GOAL
 		; PPF_CUR = ((O_POSY >> 8) << 6) + (O_POSX >> 8)
@@ -1624,10 +1684,10 @@ PPF_RB:		MOV	R4,R0
 ; PPF_POS / PPF_PAIR - R4 = unit ptr, R0 = even Y off (X is +2) -> R0 = (y<<6)|x.
 PPF_POS:	MOV	#O_POSY,R0
 PPF_PAIR:	ADD	R4,R0
-		CALL	PP_RD_W			; R0 = Y word; @#177010 = addr/2
-		SWAB	R0
-		BIC	#177400,R0
-		ASH	#6,R0
+		CALL	PP_RD_W			; R0 = Y word (y<64 -> bit 15 = 0)
+		ASR	R0			; y<<8 -> y<<6
+		ASR	R0
+		BIC	#77,R0
 		INC	@#177010		; next word = X word (1 bus latch!)
 		MOV	@#177014,R1
 		SWAB	R1
@@ -1712,13 +1772,12 @@ PPF_STEP_NXT:	MOV	PPF_NXT,R0
 		BPL	PPF_ENT_COST
 2$:		MOV	#-1,R0
 		RETURN
-PPF_CWO:	MOV	PPF_BASE,R1
-		ADD	#PFB_FE,R1		; CW route already in PFB_FE; R0 = cw_len
+PPF_CWO:	MOV	#PFB_FE,R1		; CW route already in PFB_FE; R0 = cw_len
 		BR	PPF_APP
-PPF_CCWO:	MOV	PPF_BASE,R1
-		ADD	#PFB_CCW,R1
+PPF_CCWO:	MOV	#PFB_CCW,R1
 		MOV	PCCW_LEN,R0
-PPF_APP:	MOV	#16.,R2
+PPF_APP:	ADD	PPF_BASE,R1
+		MOV	#16.,R2
 		SUB	PPF_LEN,R2
 		CMP	R0,R2
 		BLE	13$
@@ -1733,7 +1792,8 @@ PPF_APP:	MOV	#16.,R2
 		MOV	PPF_NXT,PPF_CUR
 		JMP	PPF_LOOP
 
-		; Write only used U_ROUTE words ((PPF_LEN+1)>>1) + U_ROUTEI=0/U_ROUTEN=PPF_LEN
+		; Pack PFB_ROUTE[0..15] (4 bits/step) into U_ROUTE[0..7] (1..4 words)
+		; and write U_ROUTEI=0 / U_ROUTEN=PPF_LEN.
 PPF_DONE:	MOV	PPF_REC,R0
 		ADD	#U_ROUTE,R0
 		CLC
@@ -1742,18 +1802,31 @@ PPF_DONE:	MOV	PPF_REC,R0
 		ADD	#<U_ROUTEI-U_ROUTE>/2,R3
 		MOV	R0,@#177010
 		MOV	PPF_LEN,R2
-		INC	R2
-		ASR	R2			; 0..8 route words actually written
 		BEQ	2$
+		ADD	#3,R2
+		ASR	R2
+		ASR	R2			; 1..4 packed words (4 steps/word)
 		MOV	PPF_BASE,R1
 		ADD	#PFB_ROUTE,R1
-1$:		MOV	(R1)+,@#177014
+1$:		CALL	PPF_PKB			; R0 = lo byte (s0 | s1<<4)
+		MOV	R0,-(SP)
+		CALL	PPF_PKB			; R0 = hi byte (s2 | s3<<4)
+		SWAB	R0
+		BIS	(SP)+,R0
+		MOV	R0,@#177014
 		INC	@#177010
 		SOB	R2,1$
 2$:		MOV	R3,@#177010
 		MOV	PPF_LEN,R1
 		SWAB	R1			; low=U_ROUTEI(0), high=U_ROUTEN
 		MOV	R1,@#177014
+		RETURN
+PPF_PKB:	MOVB	(R1)+,R0
+		BIC	#177770,R0		; s0 (0..7)
+		MOVB	(R1)+,R4
+		BIC	#177770,R4		; s1 (0..7)
+		ASH	#4,R4
+		BIS	R4,R0			; 0..0167 (high byte always 0)
 		RETURN
 
 ; PPF_ENT_COST - R0 = square -> R0 = enter cost (256 = wall, else speed ^ 255).
@@ -1933,14 +2006,6 @@ PFE_FAIL:	MOV	#-1,R0
 
 		.EVEN
 PPF_BASE:	.WORD	0
-PPF_REC:	.WORD	0
-PPF_MAPW:	.WORD	0
-PPF_MT:		.WORD	0
-PPF_CRUSH:	.WORD	0
-PPF_SIDE:	.WORD	0
-PPF_GOAL:	.WORD	0
-PPF_CUR:	.WORD	0
-PPF_NXT:	.WORD	0
 PPF_D:		.WORD	0
 PPF_LEN:	.WORD	0
 PPF_OCC_N:	.WORD	0
@@ -2205,7 +2270,7 @@ PMM_DRAW:	MOV	#MM_ONLINE,R0
 		MOV	R0,PMM_PLH
 		TST	PMM_ONL
 		BNE	PMD_ON
-		CALL	PMM_CLR_BOX		; offline: clear all 3 planes to black
+		CALL	PMM_CLR_BOX		; offline/no-Outpost: black + player structs + viewport + red border
 		JMP	PMD_STR
 
 PMD_ON:		CMP	PMM_MAPW,#32.
@@ -2349,10 +2414,9 @@ PMS_NX:		ADD	#S_STRIDE,PMM_P
 		DEC	PMM_I
 		BNE	PMS_LP
 
-		; ---- 3) Overlay active units & viewport box (online only) ----
+		; ---- 3) Overlay active units (online only) ----
 		TST	PMM_ONL
-		BNE	PMU_GO
-		JMP	PMD_BRD
+		BEQ	PMD_VP
 PMU_GO:		CALL	PMM_YIELD		; yield IRQs before unit/border overlays
 		MOV	#UNITS,PMM_P
 		MOV	#U_CAP,PMM_I
@@ -2401,8 +2465,8 @@ PMU_NX:		ADD	#U_STRIDE,PMM_P
 		DEC	PMM_I
 		BNE	PMU_LP
 
-		; ---- 4) Camera viewport hollow bright yellow rectangle ----
-		MOV	#1.,R0
+		; ---- 4) Camera viewport hollow bright yellow rectangle (online & empty/offline) ----
+PMD_VP:		MOV	#1.,R0
 		CALL	PMM_SETCOL
 		MOV	#MM_CAM_X,R0
 		CALL	PP_RD_W
@@ -2489,12 +2553,9 @@ PMM_SETCOL:	ASL	R0
 		RETURN
 
 ; PMM_YADDR - R1 = y (0..63) -> R2 = MM_VRAM + y * 40.  Preserves R0,R3-R5.
-PMM_YADDR:	ASH	#3,R1			; y * 8
+PMM_YADDR:	MUL	#BAR_STRIDE,R1		; odd dest: low product = y * 40
+		ADD	#MM_VRAM,R1
 		MOV	R1,R2
-		ASL	R1			; y * 32
-		ASL	R1
-		ADD	R1,R2			; y * 40 (replaces 55-cycle MUL!)
-		ADD	#MM_VRAM,R2
 		RETURN
 
 ; PMM_PLOT - plot 1 bright pixel at minimap (R0=mx, R1=my) via PMM_VEDGE.

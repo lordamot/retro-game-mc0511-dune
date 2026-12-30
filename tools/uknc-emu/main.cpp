@@ -55,6 +55,8 @@ static void PrintUsage(const char* argv0)
         "  --palette grb|rgb       Physical colour wiring (default: grb)\n"
         "  --no-ay                 Disable Aberrant 3xAY module (raises Q-bus Trap 4 on 177360/62/64)\n"
         "  --no-sound              Disable audio output\n"
+        "  --mouse                 Enable Kakave+ mouse on PPU port 177400 (default: off)\n"
+        "  --no-mouse              Disable Kakave+ mouse (177400 raises Q-bus Trap 4)\n"
         "  --strict-hw             Real MS-0511 checks (RAM0>=120000 ROM reads, 177054 cart contention, double-BTO HALT, odd words, 0xA5 RAM)\n"
         "  --dirty-ram             Initialize RAM planes to 0xA5 on reset (implied by --strict-hw)\n"
         "  --drop-k1 N             Fault-inject: drop every N-th K1 CPU->PPU VIRQ (0 = off)\n"
@@ -194,10 +196,81 @@ static int RunSelfTest(UkncCore& core, CommandInterpreter& interp)
     std::string js = interp.BuildStatusJson();
     if (js.find("\"ok\":true") == std::string::npos) return fail("BuildStatusJson invalid");
 
-    // 9. AY toggle
+    // 9. AY toggle & Kakave+ mouse (177400) toggle / protocol / motion
     core.SetSoundAY(false);
     if (core.SoundAYEnabled()) return fail("AY disable failed");
     core.SetSoundAY(true);
+
+    // 9b. Kakave+ mouse off (Trap 4) vs on (v3.6 cmds + +-63 motion/buttons/Y-up)
+    if (!core.SaveState(tmpState)) return fail("SaveState (mouse probe) failed");
+    bool prevMouse = core.MouseEnabled();
+    core.SetMouse(false);
+    core.WriteWord(MemSpace::PPU, 004000, 0005737); // TST @#177400
+    core.WriteWord(MemSpace::PPU, 004002, 0177400);
+    core.WriteWord(MemSpace::PPU, 004004, 0000240); // NOP
+    core.WriteWord(MemSpace::PPU, 004006, 0000777); // BR .
+    core.Board()->GetPPU()->SetPC(004000);
+    core.SetTrapBreak(true, 4);
+    auto mtr = core.RunFrames(1);
+    core.SetTrapBreak(false);
+    if (mtr.reason != StopReason::TrapBreak || (mtr.trapVector & 0377) != 4 || mtr.stopIsCpu) {
+        core.SetMouse(prevMouse);
+        core.LoadState(tmpState);
+        unlink(tmpState.c_str());
+        return fail("Absent mouse @177400 did not raise PPU Trap 4");
+    }
+    core.SetMouse(true);
+    CMemoryController* ppuMem = core.Board()->GetPPUMemoryController();
+    // Cmd 7 -> 0x3336 ("3.6"), then motion clear; Cmd 1 (byte) -> 0x00AA; Cmd 0 -> 0x0000; echo
+    ppuMem->SetWord(0177400, false, 7);
+    core.MouseMove(5, -3, true, false); // right 5, up 3 (USB dy=-3 -> PS/2 dy=+3), LMB
+    if (ppuMem->GetWord(0177400, false, false) != 0x3336) {
+        core.SetMouse(prevMouse); core.LoadState(tmpState); unlink(tmpState.c_str());
+        return fail("Kakave+ mouse cmd 7 version mismatch");
+    }
+    // Motion arrived while cmd was pending must survive for the read after
+    if (ppuMem->GetWord(0177400, false, false) != 0x070A) { // (3<<9)|(1<<8)|(5<<1)|0
+        core.SetMouse(prevMouse); core.LoadState(tmpState); unlink(tmpState.c_str());
+        return fail("Kakave+ mouse motion/LMB/Y-up mismatch");
+    }
+    if (ppuMem->GetWord(0177400, false, false) != 0x0100) { // cleared deltas, LMB still held
+        core.SetMouse(prevMouse); core.LoadState(tmpState); unlink(tmpState.c_str());
+        return fail("Kakave+ mouse did not clear deltas on read");
+    }
+    ppuMem->SetByte(0177400, false, 1);
+    if (ppuMem->GetWord(0177400, false, false) != 0x00AA) {
+        core.SetMouse(prevMouse); core.LoadState(tmpState); unlink(tmpState.c_str());
+        return fail("Kakave+ mouse cmd 1 device ID mismatch");
+    }
+    ppuMem->SetWord(0177400, false, 0);
+    if (ppuMem->GetWord(0177400, false, false) != 0x0000) {
+        core.SetMouse(prevMouse); core.LoadState(tmpState); unlink(tmpState.c_str());
+        return fail("Kakave+ mouse cmd 0 RTC flag mismatch");
+    }
+    ppuMem->SetWord(0177400, false, 012345);
+    if (ppuMem->GetWord(0177400, false, false) != 012345) {
+        core.SetMouse(prevMouse); core.LoadState(tmpState); unlink(tmpState.c_str());
+        return fail("Kakave+ mouse echo command mismatch");
+    }
+    // Saturation to +-63 (including -128 negation) & odd-byte read @177401
+    core.MouseMove(-128, -128, false, true); // dx=-63, dy=+63, RMB
+    uint16_t satW = ppuMem->GetWord(0177400, false, false);
+    if (satW != (uint16_t)((63u << 9) | (((uint16_t)(-63) & 127u) << 1) | 1u)) {
+        core.SetMouse(prevMouse); core.LoadState(tmpState); unlink(tmpState.c_str());
+        return fail("Kakave+ mouse +-63 saturation mismatch");
+    }
+    if (ppuMem->GetWord(0177400, false, false) != 0x0001) { // no leftover past +-63
+        core.SetMouse(prevMouse); core.LoadState(tmpState); unlink(tmpState.c_str());
+        return fail("Kakave+ mouse saturation leaked leftover delta");
+    }
+    core.MouseMove(0, 1, true, false); // down 1 -> dy=-1 (0x7F<<1|1 = 0xFF in high byte)
+    if (ppuMem->GetByte(0177401, false) != 0xFF) {
+        core.SetMouse(prevMouse); core.LoadState(tmpState); unlink(tmpState.c_str());
+        return fail("Kakave+ mouse odd-byte 177401 read mismatch");
+    }
+    core.SetMouse(prevMouse);
+    if (!core.LoadState(tmpState)) { unlink(tmpState.c_str()); return fail("LoadState (mouse restore) failed"); }
+    unlink(tmpState.c_str());
 
     // 10. KM1801VM2 / PDP-11 inline assembler round-trip + region export
     const char* asmSamples[] = {
@@ -253,6 +326,7 @@ int main(int argc, char* argv[])
     bool jsonMode = false;
     bool noAy = false;
     bool noSound = false;
+    bool mouseEn = false;
     RealHwConfig realHwCfg{};
     bool startStopped = false;
     bool autoboot = BaseNameIs(argv[0], "uknc-play");
@@ -291,6 +365,8 @@ int main(int argc, char* argv[])
         else if (!strcmp(a, "--json")) { jsonMode = true; }
         else if (!strcmp(a, "--no-ay")) { noAy = true; }
         else if (!strcmp(a, "--no-sound")) { noSound = true; }
+        else if (!strcmp(a, "--mouse")) { mouseEn = true; }
+        else if (!strcmp(a, "--no-mouse")) { mouseEn = false; }
         else if (!strcmp(a, "--strict-hw")) {
             realHwCfg.strictRam0Rom = true;
             realHwCfg.strictDoubleBto = true;
@@ -399,6 +475,7 @@ int main(int argc, char* argv[])
     UkncCore core;
     core.SetSoundAY(!noAy);
     core.SetSoundEnabled(!noSound);
+    core.SetMouse(mouseEn);
     core.SetRealHwConfig(realHwCfg);
     core.SetSpeed(speed);
 

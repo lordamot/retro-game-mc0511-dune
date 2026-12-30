@@ -35,12 +35,12 @@ CA_LEAVE       = 6		; temporary (UF_SCEN) empty -> fly off edge
 CA_SET_SQ:
 	MOV	R2,R1
 	BIC	#177700,R1
-	MOV	R1,U_GOALX(R0)
+	MOVB	R1,U_GOALX(R0)
 	SWAB	R1
 	BIS	#200,R1
 	MOV	R1,U_DESTX(R0)
 	ASH	#-6,R2
-	MOV	R2,U_GOALY(R0)
+	MOVB	R2,U_GOALY(R0)
 	SWAB	R2
 	BIS	#200,R2
 	MOV	R2,U_DESTY(R0)
@@ -100,7 +100,6 @@ CA_SQ_FREE:
 	MOV	(SP),R5
 	ASH	#-6,R5			; ty
 	CALL	STRUCT_AT_SQ		; R0 = structure or 0
-	TST	R0
 	BNE	CSF_BAD
 	MOV	(SP),R0			; square
 	CLR	R1			; carried unit is hidden; never drop onto enemy foot!
@@ -158,7 +157,8 @@ CARRY_FIND_IDLE:
 2$:	ADD	#U_STRIDE,R0
 	SOB	R2,1$
 	CLR	R0
-3$:	RETURN
+3$:	TST	R0
+	RETURN
 
 ; CARRY_TRY_REPAIR - M7-3 S5/S6 (UNIT.EMC Guard w967): R0 = guarding unit.
 ; If vehicle (1 <= mt <= 3), <50% HP, unlinked (U_REFINE==0), and house owns
@@ -190,7 +190,7 @@ CTR_LP:	BIT	#1,O_FLAGS(R1)
 	MOVB	O_HOUSE(R1),R3
 	CMP	R3,R5
 	BNE	CTR_NX
-	TST	S_STATE(R1)		; must be idle
+	TSTB	S_STATE(R1)		; must be idle
 	BEQ	CTR_3
 CTR_NX:	ADD	#S_STRIDE,R1
 	SOB	R2,CTR_LP
@@ -225,7 +225,6 @@ CARRY_SUMMON_PICK:
 	MOV	R1,CA_REF
 	MOVB	O_HOUSE(R0),R1
 	CALL	CARRY_FIND_IDLE
-	TST	R0
 	BNE	1$
 	RETURN
 1$:	MOV	CA_HV,R1
@@ -254,7 +253,6 @@ CARRY_SUMMON_RELEASE:
 	MOV	R1,CA_HV
 	MOVB	O_HOUSE(R1),R1
 	CALL	CARRY_FIND_IDLE
-	TST	R0
 	BNE	1$
 	RETURN
 1$:	MOV	CA_REF,R2
@@ -288,11 +286,7 @@ CT_NOTH: MOVB	U_AMOUNT(R0),R1
 	MOV	R1,R2
 	MOV	R2,U_ORIGIN(R0)
 1$:	CALL	CA_SET_SQ
-	MOV	U_DESTX(R0),R2
-	SUB	O_POSX(R0),R2
-	MOV	U_DESTY(R0),R3
-	SUB	O_POSY(R0),R3
-	CALL	AI_PACK_DIST		; R4 = dist from home
+	CALL	DEST_DIST		; R4 = dist from home
 	CMP	R4,#768.		; > 3 sq from home? steer back
 	BGT	2$
 	MOVB	U_FACE(R0),R1		; gentle orbit in place
@@ -384,13 +378,7 @@ CT_ABRT:
 CT_FIN:	MOV	(SP),R0
 	BIT	#1,O_FLAGS(R0)
 	BEQ	CT_REP
-	CALL	SPR_FOOT
-	MOV	MOX0,R1
-	MOV	FX0,R2
-	XOR	R2,R1
-	BIT	#177770,R1
-	BNE	CT_REP
-	CMP	FY0,MOY0
+	CALL	FOOT_MOVED
 	BNE	CT_REP
 	MOV	(SP),R0
 	CMPB	U_FACE(R0),CA_OFACE
@@ -443,7 +431,7 @@ TH_CIRC:
 	ADD	#8.,R1
 	MOVB	R1,U_FACE(R0)
 	MOV	#128.,CA_SPD
-	JMP	CT_STEP
+	BR	CT_STEP
 TH_ENG:	MOV	(SP),R0
 	CALL	TARG_POS		; CB_TX/CB_TY = target pos
 	MOV	(SP),R0
@@ -532,9 +520,10 @@ CA_A_DS:
 	CLR	U_REFINE(R0)
 	TST	R1
 	BEQ	CA_POST_J
-	MOV	U_GOALY(R0),R2
+	MOVB	U_GOALY(R0),R2
 	ASH	#6,R2
-	ADD	U_GOALX(R0),R2		; packed goal square
+	MOVB	U_GOALX(R0),R3
+	ADD	R3,R2			; packed goal square
 	CALL	CA_SQ_FREE		; R1 unit, R2 sq -> Z=1 free
 	BEQ	CA_DP_GO
 	; blocked drop cell: reuse FIND_PARK fallback (building perimeter)
@@ -574,7 +563,7 @@ CA_PF_CHK:
 	BEQ	9$
 	BIT	#1,O_FLAGS(R2)
 	BEQ	8$
-	TST	S_STATE(R2)		; still idle?
+	TSTB	S_STATE(R2)		; still idle?
 	BNE	8$
 	CMP	U_REFINE(R1),R2		; player re-ordered / unlinked unit?
 	BNE	9$			; yes -> abort without clobbering new order!
@@ -628,7 +617,7 @@ CA_A_DD:
 	BEQ	CA_DR_J
 	BIT	#1,O_FLAGS(R2)
 	BEQ	CA_DR_J
-	TST	S_STATE(R2)
+	TSTB	S_STATE(R2)
 	BNE	CA_DR_J
 	MOV	R1,R0
 	MOV	R2,R1
@@ -649,7 +638,7 @@ CA_DR_J: CMPB	O_TYPE(R1),#HARV_TYPE	; busy/dead Refinery: divert loaded spice Ha
 	MOV	(SP)+,R1
 	TST	R0
 	BEQ	1$
-	TST	S_STATE(R0)
+	TSTB	S_STATE(R0)
 	BNE	1$
 	MOV	R0,R2
 	MOV	CA_U,R0
@@ -674,7 +663,7 @@ CA_A_PR:
 	BEQ	CA_ID_J
 	BIT	#1,O_FLAGS(R2)
 	BEQ	CA_ID_J
-	CMP	S_STATE(R2),#3.
+	CMPB	S_STATE(R2),#3.
 	BNE	CA_ID_J
 	CMP	U_REFINE(R1),R2		; guard against stolen/re-docked unit!
 	BNE	CA_ID_J
@@ -834,13 +823,12 @@ CA_TO_ID:
 	BEQ	1$
 	BIT	#1,O_FLAGS(R2)
 	BEQ	1$
-	CMP	S_STATE(R2),#3.
+	CMPB	S_STATE(R2),#3.
 	BNE	1$
 	MOVB	S_LINKED(R2),R1		; docked unit still alive & hidden on this pad?
 	BEQ	11$
 	MOV	R0,-(SP)
-	MOV	R1,R0
-	CALL	UNIT_AT1
+	CALL	UNIT_AT1_R1
 	MOV	O_FLAGS(R0),R1
 	MOV	U_REFINE(R0),R3
 	MOV	(SP)+,R0
@@ -849,9 +837,9 @@ CA_TO_ID:
 	BNE	11$
 	CMP	R3,R2
 	BNE	11$
-	MOV	#2,S_STATE(R2)		; revert 3 -> 2 so building retries release cleanly!
+	MOVB	#2,S_STATE(R2)		; revert 3 -> 2 so building retries release cleanly!
 	BR	12$
-11$:	CLR	S_STATE(R2)
+11$:	CLRB	S_STATE(R2)
 	CLRB	S_LINKED(R2)
 12$:	CALL	HOV_INV
 1$:	CLRB	U_AMOUNT(R0)
@@ -895,12 +883,10 @@ CARRY_DELIVER_UNIT:
 	BNE	20$
 	MOVB	HE_HO,R1
 	CALL	CARRY_FIND_IDLE		; reuse owned idle Carryall (only if off-screen)?
-	TST	R0
 	BEQ	20$
 	CALL	U_ONSCR			; C=1 off-screen: don't teleport visible Carryall!
 	BCS	CDH_USE
 20$:	CALL	OBJ_ALLOC		; spawn temporary delivery Carryall/Frigate
-	TST	R0
 	BNE	2$
 	MOV	CA_HV,R0		; fallback: place unit directly on park cell
 	CALL	CA_UNH_GO

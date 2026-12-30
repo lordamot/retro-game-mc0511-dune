@@ -2,7 +2,6 @@
 # label|text ; encoding 32..95 ASCII, 96..127 Cyrillic.
 
 # S6 build/structure modal + multi-build status bar strings
-hint|A:OK     B:EXIT
 ready|READY
 slab|SLAB
 slab4|SLAB 2X2

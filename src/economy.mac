@@ -162,15 +162,13 @@ RC_RELEASE:
 	MOV	RC_REF,R0
 	MOV	RC_HARV,R1
 	CALL	CARRY_SUMMON_RELEASE
-	TST	R0
 	BEQ	10$
 	MOV	RC_REF,R0
-	MOV	#3.,S_STATE(R0)		; awaiting Carryall pickup (CA_A_PR releases!)
+	MOVB	#3.,S_STATE(R0)		; awaiting Carryall pickup (CA_A_PR releases!)
 	JMP	HOV_INV
 10$:	CLR	EH_H			; no occupied-cell fallback or crush exemption
 	MOV	RC_REF,R0
 	CALL	FIND_PARK		; free passable cell beside Refinery (or -1)
-	TST	R0
 	BMI	RCR_END			; boxed in & no Carryall: stay docked & retry!
 	MOV	R0,-(SP)		; save park sq
 	MOV	RC_HARV,R0
@@ -194,7 +192,7 @@ PAD_RELEASE:
 	CLR	U_REFINE(R0)
 	MOV	(SP)+,R1
 	BEQ	1$
-	CLR	S_STATE(R1)
+	CLRB	S_STATE(R1)
 	CLRB	S_LINKED(R1)
 	JMP	HOV_INV
 1$:	RETURN
@@ -209,6 +207,7 @@ POWER_TICK:
 	MOV	#1,PTH_DMG
 	BR	SR_GO
 STORAGE_RECOUNT:
+	MOV	#1,MM_FORCE		; refresh minimap immediately on build/destroy/morph
 	CLR	PTH_DMG
 SR_GO:	CLR	SR_REFM			; bitmask of houses owning an active Refinery
 	MOV	#HOUSES,R0
@@ -461,7 +460,6 @@ EH_ONE:	BIT	#10,O_FLAGS(R0)
 	BEQ	EH_RCL
 	MOV	R1,EH_JREF
 	CALL	EH_DOCKCHK		; sets EH_H=R0; returns R0=1 docked
-	TST	R0
 	BNE	EH_RT
 	MOV	EH_H,R0
 	CMPB	U_ACTION(R0),#ACT_MOVE
@@ -514,17 +512,15 @@ HARV_ORDER_REF:
 	MOV	R0,EH_JREF
 	MOV	R1,R0
 	CALL	EH_DOCKCHK
-	TST	R0
 	BNE	HOR_RET
 	; M7-3 S5/S6: if idle Refinery/Repair & owned idle Carryall, airlift!
 	MOV	EH_JREF,R1
-	TST	S_STATE(R1)
+	TSTB	S_STATE(R1)
 	BNE	1$
 	MOV	EH_H,R0
 	CALL	CA_INBOUND		; skip if Carryall already inbound for this pair
 	BNE	HOR_RET
 	CALL	CARRY_SUMMON_PICK
-	TST	R0
 	BNE	HOR_RET
 1$:	MOV	EH_H,R0			; already adjacent to busy Ref/Repair? wait here!
 	TSTB	U_SPEED(R0)		; mid-step leaving perimeter: re-route via FIND_PARK!
@@ -538,7 +534,6 @@ HARV_ORDER_REF:
 	JMP	HARV_CLEAR_DUST
 15$:	MOV	EH_JREF,R0
 	CALL	FIND_PARK
-	TST	R0
 	BPL	EH_JSET
 	MOV	EH_H,R1			; boxed-in Repair/Refinery: don't leave stale U_REFINE!
 	CLR	U_REFINE(R1)
@@ -581,7 +576,6 @@ EH_JOB:
 EH_JFULL:
 	; ---- full and unlinked: nearest idle (or busy fallback) Refinery ----
 	CALL	EH_FINDREF		; R0 = the record or 0
-	TST	R0
 	BEQ	EH_JEND			; house has no Refinery at all
 EH_LNK:	MOV	EH_H,R1
 	MOV	R0,U_REFINE(R1)
@@ -592,11 +586,10 @@ EH_JRET:
 	MOV	U_REFINE(R0),R1
 	BIT	#1,O_FLAGS(R1)
 	BEQ	EH_RDR
-	TST	S_STATE(R1)
+	TSTB	S_STATE(R1)
 	BEQ	EH_ROK
 	; Refinery alive but busy: switch to idle Refinery if any, else queue beside it
 	CALL	EH_FINDREF
-	TST	R0
 	BEQ	EH_JEND
 	BR	EH_LNK
 EH_RDR:	CLR	U_REFINE(R0)		; Refinery dead -> pick another!
@@ -606,14 +599,12 @@ EH_ROK:	MOV	R1,EH_JREF
 	BNE	EH_JEND
 EH_RGO:	MOV	EH_H,R0
 	CALL	EH_DOCKCHK		; R0 = 1 docked / 0 not yet
-	TST	R0
 	BNE	EH_JEND
 	MOV	EH_JREF,R1
-	TST	S_STATE(R1)		; idle Refinery & not adjacent? try Carryall!
+	TSTB	S_STATE(R1)		; idle Refinery & not adjacent? try Carryall!
 	BNE	2$
 	MOV	EH_H,R0
 	CALL	CARRY_SUMMON_PICK
-	TST	R0
 	BNE	EH_JEND
 	BR	3$
 2$:	; Target Refinery is busy: if already adjacent, wait right here!
@@ -622,7 +613,6 @@ EH_RGO:	MOV	EH_H,R0
 	BNE	EH_JEND
 3$:	MOV	EH_JREF,R0
 	CALL	FIND_PARK
-	TST	R0
 	BMI	EH_JEND
 	; fall through: order the walk
 EH_JSET:
@@ -721,9 +711,10 @@ FS_HL:	MOV	O_FLAGS(R4),R1
 	BNE	FS_HN
 	CMPB	U_ACTION(R4),#ACT_MOVE
 	BNE	FS_HN
-	MOV	U_GOALY(R4),R1
+	MOVB	U_GOALY(R4),R1
 	ASH	#6,R1
-	ADD	U_GOALX(R4),R1
+	MOVB	U_GOALX(R4),R0
+	ADD	R0,R1
 	CMP	R1,R5
 	BEQ	FS_NX
 FS_HN:	ADD	#U_STRIDE,R4
@@ -787,7 +778,7 @@ EFR_ONE:
 	NEG	R3
 2$:	ASH	#-8.,R3
 	ADD	R3,R2			; R2 = cell distance
-	TST	S_STATE(R0)		; busy Refinery: +2000 fallback so idle always wins
+	TSTB	S_STATE(R0)		; busy Refinery: +2000 fallback so idle always wins
 	BEQ	25$
 	ADD	#2000.,R2
 25$:	; Penalize per claiming Harvester AND inbound Carryall (load-balances multi-Ref!)
@@ -826,7 +817,7 @@ EH_DOCKCHK:
 	BEQ	EH_ND
 	BIT	#1,O_FLAGS(R1)
 	BEQ	EH_ND
-	TST	S_STATE(R1)		; must be idle! never overwrite docked!
+	TSTB	S_STATE(R1)		; must be idle! never overwrite docked!
 	BNE	EH_ND
 	MOV	R1,EH_JREF
 	CALL	EH_IN_BOX
@@ -889,7 +880,7 @@ DOCK_ON_PAD:
 	CLRB	U_TFACE(R0)
 	MOVB	#ACT_STOP,U_ACTION(R0)
 	BIS	#14,O_FLAGS(R0)		; docked (bit 3) + redraw (bit 2)
-	MOV	#2,S_STATE(R1)
+	MOVB	#2,S_STATE(R1)
 	MOV	R0,-(SP)
 	CALL	UNIT_DESEL		; R4 = slot + 1, clear SELECTED if needed
 	MOV	(SP)+,R0
@@ -997,19 +988,18 @@ ECON_REFINE:
 	RETURN
 ER_ONE:	CMPB	O_TYPE(R0),#REF_TYPE
 	BNE	ER_RT
-	CMP	S_STATE(R0),#2
+	CMPB	S_STATE(R0),#2
 	BNE	ER_RT
 	MOVB	S_LINKED(R0),R1
 	BEQ	ER_CLR			; self-heal S_STATE==2 with S_LINKED==0
 	MOV	R0,-(SP)
-	MOV	R1,R0
-	CALL	UNIT_AT1
+	CALL	UNIT_AT1_R1
 	MOV	R0,R1
 	MOV	(SP)+,R0
 	BIT	#1,O_FLAGS(R1)		; slot still holds an active unit?
 	BEQ	ER_CLR
 	JMP	REFINE_CALL
-ER_CLR:	CLR	S_STATE(R0)
+ER_CLR:	CLRB	S_STATE(R0)
 	CLRB	S_LINKED(R0)
 ER_RT:	RETURN
 

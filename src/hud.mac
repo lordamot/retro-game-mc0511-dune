@@ -28,6 +28,7 @@ HP_MAX = 3.			; simultaneous build-progress slots on status bar
 ; (HUD_INIT lives in disk-streamed src/ov_mis.mac for M6-0 RAM headroom.)
 
 HUD_UPDATE:				; once per pass; clobbers R0-R5
+	CALL	HCUR_ERASE		; clear HUD crosshair before touching BAR_BASE/modals
 	; ---- mission end modal (S9: victory / defeat) ----
 	MOV	LEVEL_OVER,R0
 	CMP	R0,END_WAS
@@ -258,7 +259,7 @@ HP_GO:	CLR	PROG_DIRTY
 	MOV	#MAX_STRUCT,R5
 HP_LP:	BIT	#1,O_FLAGS(R0)
 	BEQ	HP_NX
-	TST	S_OBJTYPE(R0)		; fast skip ~90% idle structs inline!
+	TSTB	S_OBJTYPE(R0)		; fast skip ~90% idle structs inline!
 	BMI	HP_NX
 	CMP	HP_SLOT,#HP_MAX
 	BGE	HP_CL
@@ -287,7 +288,7 @@ HP_DONE:
 	RETURN
 HP_ONE:	CALL	OBJ_IS_PL
 	BNE	1$
-	MOV	S_STATE(R0),R1
+	MOVB	S_STATE(R0),R1
 	DEC	R1
 	CMP	R1,#2
 	BHIS	1$
@@ -299,22 +300,22 @@ HP_ONE:	CALL	OBJ_IS_PL
 ; Clobbers R0-R5.
 HP_DRAW_ONE:
 	MOV	R0,HP_YD
-	MOV	S_STATE(R0),HP_STV
-	MOV	S_OBJTYPE(R0),HP_TYPE
+	MOVB	S_STATE(R0),R1
+	MOV	R1,HP_STV
+	MOVB	S_OBJTYPE(R0),R1
+	MOV	R1,HP_TYPE
 	CLR	HP_UFLG
-	BIT	#SF_UPG,S_FLAGS2(R0)	; M7-3 S6: structure upgrade progress
+	BITB	#SF_UPG,S_FLAGS2(R0)	; M7-3 S6: structure upgrade progress
 	BEQ	HP_NUP
 	MOV	#2,HP_UFLG
 	BR	HP_OK
-HP_NUP:	BIT	#SF_UNIT,S_FLAGS2(R0)
+HP_NUP:	BITB	#SF_UNIT,S_FLAGS2(R0)
 	BEQ	HP_BS
 	MOV	#1,HP_UFLG
-	MOV	HP_TYPE,R1
 	CMP	R1,#18.			; UNAME_TAB has 18 entries (0..17)
 	BLT	HP_OK
 	RETURN
-HP_BS:	MOV	HP_TYPE,R1
-	CMP	R1,#19.			; NAME_TAB has 19 entries
+HP_BS:	CMP	R1,#19.			; NAME_TAB has 19 entries
 	BLT	HP_OK
 	RETURN
 HP_OK:	MOV	HP_TYPE,R2
@@ -451,9 +452,9 @@ MD_BOX_DRAW:
 	BEQ	1$
 	DEC	R0			; keep video address even
 1$:	MOV	R0,MD_COL0
-	CALL	TQ_BEGIN
-	MOV	#MD_Y0,R2		; 3 tile bands (3 SCR_XY calls instead of 18!)
-MO_YL:	MOV	MD_COL0,R0
+	MOV	#MD_Y0,R2		; 3 tile bands x 6 cols (fits TQ_MAX = 6!)
+MO_YL:	CALL	TQ_BEGIN
+	MOV	MD_COL0,R0
 	MOV	R2,R1
 	CALL	SCR_XY			; R0 = band start video addr (even; preserves R2!)
 	MOV	TQ_PTR,R4
@@ -464,11 +465,13 @@ MO_XL:	MOV	R0,(R4)+
 	ADD	#4.,R0
 	SOB	R3,MO_XL
 	MOV	R4,TQ_PTR
-	ADD	#6.,TQ_N
+	MOV	#6.,TQ_N
+	MOV	R2,-(SP)
+	CALL	TQ_END
+	MOV	(SP)+,R2
 	ADD	#32.,R2
 	CMP	R2,#MD_Y0+MD_H
 	BLT	MO_YL
-	CALL	TQ_END
 	CALL	TEXT_ON_MAP
 	MOV	MD_COL0,R0
 	MOV	#MD_Y0,R1
@@ -535,7 +538,11 @@ MD_SCR_C2:
 ; Scans immediately when cursor cell moves, else every 8th pass (~5 Hz).
 ; Fogged cells always stay blank.  Cached on (HOV_OBJ, HOV_HP, HOV_NM).
 HU_HOVER:
-	MOV	CUR_X,R0
+	CALL	MOU_ON_HUD		; pointer on HUD/radar -> clear battlefield hover
+	BCC	0$
+	MOV	#-1,HOV_CX		; force immediate refresh on return to playfield
+	JMP	HH_NONE
+0$:	MOV	CUR_X,R0
 	MOV	CUR_Y,R1
 	CMP	R0,HOV_CX
 	BNE	HH_GO
@@ -547,11 +554,8 @@ HU_HOVER:
 HH_GO:	MOV	R0,HOV_CX
 	MOV	R1,HOV_CY
 	; 1) visible ground/air unit centered under cursor (+/-15 px, skip docked/bullets)
-	MOV	POOL_BASE,R0
-	MOV	#U_CAP,R5		; R5 survives CUR_HIT_U, OBJ_IS_PL, FOG_TEST_OBJ, MOV_OF_U
-HH_UL:	MOV	O_FLAGS(R0),R1
-	BIC	#177766,R1		; active & not docked/carried
-	DEC	R1
+	CALL	POOL_U32		; R5 survives CUR_HIT_U, OBJ_IS_PL, FOG_TEST_OBJ, MOV_OF_U
+HH_UL:	CALL	U_LIVE_VIS		; active & not docked/carried
 	BNE	HH_UN
 	CALL	CUR_HIT_U
 	BEQ	HH_UN
@@ -588,7 +592,6 @@ HH_UN:	ADD	#U_STRIDE,R0
 	MOV	R0,R4
 	MOV	R1,R5
 	CALL	STRUCT_AT_SQ
-	TST	R0
 	BEQ	HH_NONE
 	MOVB	O_TYPE(R0),R1
 	CMP	R1,#19.
@@ -601,22 +604,22 @@ HH_UN:	ADD	#U_STRIDE,R0
 	BEQ	HH_NONE
 	MOV	R5,R4			; R4 = max HP
 	CLR	R2			; R2: 1=REPAIR, 2=Palace READY
-	BIT	#SF_REPAIR,S_FLAGS2(R0)
+	BITB	#SF_REPAIR,S_FLAGS2(R0)
 	BNE	HH_RF
 	CMPB	O_TYPE(R0),#REPAIR_TYPE
 	BNE	HH_PAL
-	CMP	S_STATE(R0),#2
+	CMPB	S_STATE(R0),#2
 	BNE	HH_FND
 HH_RF:	MOV	#1,R2
 	BR	HH_FND
 HH_PAL:	CMPB	O_TYPE(R0),#CONYARD_TYPE
 	BNE	HH_PAL1
-	CMP	S_STATE(R0),#2
+	CMPB	S_STATE(R0),#2
 	BNE	HH_FND
 	BR	HH_PLRD
 HH_PAL1: CMPB	O_TYPE(R0),#PALACE_TYPE
 	BNE	HH_FND
-	CMP	S_STATE(R0),#1
+	CMPB	S_STATE(R0),#1
 	BNE	HH_FND
 HH_PLRD: MOV	#2,R2
 	BR	HH_FND
@@ -695,6 +698,62 @@ HOV_INV:
 	MOV	#-1,HOV_OBJ
 	MOV	#-1,HOV_CX		; force immediate refresh even if cursor stationary
 HH_RET:	RETURN
+
+; HCUR_ERASE / HCUR_DRAW - XOR Plane-1 7x7 mouse crosshair on BAR_BASE
+; (lines 224..287, cols 0..39 incl. 64x64 radar).  Every palette slot flips
+; cleanly (0<->2, 1<->3, 4<->6, 5<->7); zero save-under RAM; PP_WAIT synced.
+HCUR_ERASE:
+	TST	HCUR_X
+	BMI	HCR_RT
+	CALL	HCUR_XOR
+	MOV	#-1,HCUR_X
+HCR_RT:	RETURN
+HCUR_DRAW:
+	TST	HCUR_X			; already drawn on screen?
+	BPL	HCR_RT
+	CALL	MOU_ON_HUD
+	BCC	HCR_RT
+	MOV	MOU_X,HCUR_X
+	MOV	MOU_Y,R0
+	SUB	#BAR_Y,R0
+	MOV	R0,HCUR_Y
+HCUR_XOR:
+	CALL	PP_WAIT			; never race async COMMAND_15 on MM_VRAM
+	MOV	#-3,R4
+1$:	MOV	HCUR_X,R0
+	ADD	R4,R0
+	MOV	HCUR_Y,R1
+	CALL	HCUR_PX
+	TST	R4
+	BEQ	2$			; do not double-XOR center pixel
+	MOV	HCUR_X,R0
+	MOV	HCUR_Y,R1
+	ADD	R4,R1
+	CALL	HCUR_PX
+2$:	INC	R4
+	CMP	R4,#3
+	BLE	1$
+	RETURN
+; HCUR_PX - XOR Plane 1 pixel (R0=x 0..319, R1=y 0..63) in BAR_BASE.  Preserves R4,R5.
+HCUR_PX:
+	CMP	R0,#320.
+	BHIS	9$
+	CMP	R1,#BAR_H
+	BHIS	9$
+	MOV	R1,R3
+	MUL	#BAR_STRIDE,R3		; odd dest: y * 40
+	MOV	R0,R2
+	ASH	#-3,R2
+	ADD	R2,R3
+	ADD	#BAR_BASE,R3
+	BIC	#177770,R0
+	CLR	R2
+	BISB	FOG_BIT(R0),R2		; low byte Plane-1 bitmask, high byte 0
+	MOV	R3,@#176640
+	MOV	@#176642,R0
+	XOR	R2,R0
+	MOV	R0,@#176642
+9$:	RETURN
 
 	.EVEN
 ; NAME_TAB - structure type (0..18) -> name string (build/strings.mac).

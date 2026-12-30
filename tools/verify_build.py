@@ -341,6 +341,22 @@ def main():
     EC_N = 48
 
     peeks = []
+    peek_meta = []
+    u_lo, u_hi = u, u + NU * stride
+    s_lo, s_hi = sym["STRUCTS"], sym["STRUCTS"] + sym["MAX_STRUCT"] * sym["S_STRIDE"]
+    u_b_offs = {sym["U_GOALX"], sym["U_GOALY"]}
+    s_b_offs = {sym["S_UPG"], sym["S_STATE"], sym["S_FLAGS2"],
+                sym["S_OBJTYPE"], sym["S_BCREM"]}
+
+    def _byte_kind(addr):
+        if u_lo <= addr < u_hi and (addr - u_lo) % stride in u_b_offs:
+            return "u8"
+        if s_lo <= addr < s_hi:
+            off = (addr - s_lo) % sym["S_STRIDE"]
+            if off in s_b_offs:
+                return "s8" if off == sym["S_OBJTYPE"] else "u8"
+        return None
+
     # Firmware boot menu: "1" (030) selects the floppy, ENTER (153) confirms.
     # Boot + DUNE.DAT streaming loads the M4 Front End overlay into TILES_RLE
     # and lands on the Title Screen (FE_STATE == 0).
@@ -348,10 +364,14 @@ def main():
 
     def peek(label, addr):
         peeks.append(label)
+        peek_meta.append((_byte_kind(addr), addr & 1))
         lines.append(f"peekcpu {addr:o}")
 
     def poke(addr, val):
-        lines.append(f"pokecpu {addr:o} {val:o}")
+        if _byte_kind(addr) is not None:
+            lines.append(f"ms cpu {addr:o}={val & 0xFF:o} bytes")
+        else:
+            lines.append(f"pokecpu {addr:o} {val & 0xFFFF:o}")
 
     def scene(tag, with_fx=False):
         for n, a in (("camx", sym["CAM_X"]), ("camy", sym["CAM_Y"]),
@@ -460,7 +480,29 @@ def main():
         lines += ["keydown 113", "run 20", "keyup 113", "run 10"]
         peek("opt_rgb2", sym["FE_OPT_RGB"])
         peek("opt_c2_2", sym["COLORWORD2"])
-        # Options Row 3 -> Redefine Keys (DOWN -> A): rebind UP (154) -> W (71),
+        # Options Row 3 (MOUSE: OFF <-> ON, default OFF): toggling ON under --no-mouse
+        # must survive Trap-4 guard cleanly (RESTARTS==0), keep keyboard A/B/C/ENTER
+        # and REDEFINE KEYS (row 4, sand/not red) enabled, exit Options cleanly via B,
+        # and toggle cleanly back OFF via SPACE!
+        peek("opt_mou0", sym["FE_OPT_MOU"])
+        lines += ["keydown 134", "run 15", "keyup 134", "run 10",
+                  "keydown 133", "run 15", "keyup 133", "run 15"]
+        peek("opt_mou1", sym["FE_OPT_MOU"])
+        shotOptMou = td / "fe_opt_mou.bmp"; lines.append(f"screenshot {shotOptMou}")
+        # DOWN from row 3 lands on row 4 (REDEFINE KEYS stays enabled); B exits Options -> Title!
+        lines += ["keydown 134", "run 15", "keyup 134", "run 10"]
+        peek("opt_mou_dn", sym["FE_SEL"])
+        lines += ["keydown 107", "run 15", "keyup 107", "run 35"]
+        peek("opt_mou_ex", sym["FE_STATE"])
+        lines += ["keydown 113", "run 15", "keyup 113", "run 35"]
+        peek("opt_mou_re", sym["FE_STATE"])
+        for _ in range(3):
+            lines += ["keydown 134", "run 12", "keyup 134", "run 8"]
+        # SPACE (A) stays active in mouse mode and toggles MOUSE back OFF (1 -> 0)!
+        lines += ["keydown 113", "run 15", "keyup 113", "run 15"]
+        peek("opt_mou2", sym["FE_OPT_MOU"])
+        peek("opt_mou_rs", sym["RESTARTS"])
+        # Options Row 4 -> Redefine Keys (DOWN -> A): rebind UP (154) -> W (71),
         # verify W works live as UP (row 1 -> row 0), reset DEFAULTS, B back!
         lines += ["keydown 134", "run 15", "keyup 134", "run 10",
                   "keydown 113", "run 15", "keyup 113", "run 20"]
@@ -772,7 +814,7 @@ def main():
                   f"pokecpu {rf + 2:o} {12:o}",          # type Refinery
                   f"pokecpu {rf + sym['O_HOUSE']:o} {1:o}",
                   f"pokecpu {rf + sym['O_HP']:o} {900:o}",
-                  f"pokecpu {rf + sym['S_STATE']:o} {0:o}",
+                  f"ms cpu {rf + sym['S_STATE']:o}=0 bytes",
                   f"pokecpu {rf + sym['O_POSX']:o} {8 * 256:o}",
                   f"pokecpu {rf + sym['O_POSY']:o} {25 * 256:o}",
                   f"pokecpu {h1 + sym['H_CREDITS']:o} {0:o}",
@@ -2836,8 +2878,9 @@ def main():
 
 
         # ---- M7-1: Bottom-right battle-edge minimap (Outpost, odd scroll, offline, Pause toggle) ----
-        # M9 starts with no Outpost so m9_mm_act==0 on shotM9.  Now activate a player
-        # Outpost (type 18) at (45,45) slot 41 + unveiled enemy Tank at (46,44) slot 0.
+        # M9 starts with no Outpost: black minimap + white player structs + yellow viewport + red border
+        # (m9_mm_act==1, m9_mm_on==0 on shotM9).  Now activate a player Outpost (type 18) at (45,45)
+        # slot 41 + unveiled enemy Tank at (46,44) slot 0.
         b_mm = st0 + 41 * sym["S_STRIDE"]
         poke(b_mm + sym["O_FLAGS"], 7)
         poke(b_mm + sym["O_TYPE"], 18)              # Outpost
@@ -2900,7 +2943,7 @@ def main():
         peek("mm_scr_mcx", sym["MM_CAM_X"])
         peek("mm_scr_rm0", sym["MM_RMASK"])
         shotMmScr = td / "mm_scr.bmp"; lines.append(f"screenshot {shotMmScr}")
-        # 3) Low-power offline radar: H_POWERPROD=0 (< H_POWERUSE) -> red border, player structs only
+        # 3) Low-power offline radar: H_POWERPROD=0 (< H_POWERUSE) -> red border, player structs + yellow viewport
         poke(h1 + sym["H_POWERPROD"], 0)
         poke(h1 + sym["H_POWERUSE"], 100)
         lines += [resume, "run 45", pause, "run 10"]
@@ -4308,6 +4351,49 @@ def main():
         poke(sym["FE_OPT_MUS"], 1)
         poke(sym["FE_OPT_SND"], 1)
 
+        # ---- MAX_STRUCT == 73 cap: place 73rd structure in slot 72 & cleanly refuse 74th ----
+        for k in range(sym["MAX_STRUCT"] - 1):
+            if k == 32:
+                continue
+            bk = st0 + k * sym["S_STRIDE"]
+            poke(bk + sym["O_FLAGS"], 3)
+            poke(bk + sym["O_TYPE"], 9)
+            poke(bk + sym["O_HOUSE"], 1)
+            poke(bk + sym["O_POSX"], 2 * 256)
+            poke(bk + sym["O_POSY"], 2 * 256)
+            poke(bk + sym["O_HP"], 200)
+        b_s72 = st0 + (sym["MAX_STRUCT"] - 1) * sym["S_STRIDE"]
+        poke(b_s72 + sym["O_FLAGS"], 0)
+        poke(m9_cy + sym["O_FLAGS"], 3); poke(m9_cy + sym["O_TYPE"], 8)
+        poke(m9_cy + sym["O_HOUSE"], 1); poke(m9_cy + sym["O_POSX"], 43 * 256)
+        poke(m9_cy + sym["O_POSY"], 43 * 256); poke(m9_cy + sym["O_HP"], 800)
+        poke(m9_cy + sym["S_STATE"], 2); poke(m9_cy + sym["S_OBJTYPE"], 15)  # 1x1 Gun Turret
+        v_sl = _idx_b8[126]
+        lines += [f"ms cpu {sym['MAP_ICON'] + 43 * 64 + 45:o}={v_sl:o} bytes",
+                  f"ms cpu {sym['MAP_ICON'] + 44 * 64 + 45:o}={v_sl:o} bytes"]
+        poke(sym["GHOST_ON"], 1); poke(sym["GHOST_TYPE"], 15); poke(sym["PC_YD"], m9_cy)
+        cx, cy = cursor(45 * 32 + 16, 43 * 32 + 16)
+        lines += [cx, cy, resume, "run 35",
+                  "keydown 113", "run 20", "keyup 113", "run 60", pause, "run 4"]
+        peek("ms73_fl", b_s72 + sym["O_FLAGS"])
+        peek("ms73_ty", b_s72 + sym["O_TYPE"])
+        peek("ms73_x", b_s72 + sym["O_POSX"])
+        peek("ms73_y", b_s72 + sym["O_POSY"])
+        peek("ms73_gh", sym["GHOST_ON"])
+        # All 73 slots occupied -> 74th placement cleanly refused (GHOST_ON & S_STATE stay active)
+        poke(m9_cy + sym["S_STATE"], 2); poke(m9_cy + sym["S_OBJTYPE"], 15)
+        poke(sym["GHOST_ON"], 1); poke(sym["GHOST_TYPE"], 15); poke(sym["PC_YD"], m9_cy)
+        cx, cy = cursor(45 * 32 + 16, 44 * 32 + 16)
+        lines += [cx, cy, resume, "run 35",
+                  "keydown 113", "run 20", "keyup 113", "run 40", pause, "run 4"]
+        peek("ms73_fgh", sym["GHOST_ON"])
+        peek("ms73_fst", m9_cy + sym["S_STATE"])
+        peek("ms73_h0c", sym["HOUSES"] + sym["H_CREDITS"])
+        poke(sym["GHOST_ON"], 0); poke(m9_cy + sym["S_STATE"], 0)
+        for k in range(sym["MAX_STRUCT"]):
+            if k != 32:
+                poke(st0 + k * sym["S_STRIDE"] + sym["O_FLAGS"], 0)
+
         # ---- M4b-2: Mission 9 ST_OT==0 Campaign Complete victory + Rank 8 ----
         poke(sym["SCORE"], 450)                    # Rank 8: RULER OF ARRAKIS
         poke(sym["LEVEL_OVER"], 0)
@@ -4344,7 +4430,13 @@ def main():
         if len(vals) != len(peeks):
             print(r.stdout + r.stderr)
             sys.exit(f"error: {len(vals)} peeks for {len(peeks)} requests")
-        v = dict(zip(peeks, vals))
+        v = {}
+        for label, raw, (bk, odd) in zip(peeks, vals, peek_meta):
+            if bk is None:
+                v[label] = raw
+            else:
+                b = (raw >> 8) if odd else (raw & 0xFF)
+                v[label] = 0xFFFF if bk == "s8" and b == 0xFF else b
         import os
         if os.environ.get("VERIFY_DEBUG"):
             for l in (r.stdout + r.stderr).splitlines():
@@ -4657,6 +4749,11 @@ def main():
                      if rd_px_[2 * x, y] == (255, 255, 255))
         rd_ghost = sum(1 for y in range(40, 50) for x in range(176, 264)
                        if rd_px_[2 * x, y] != (0, 0, 0))
+        om_im_ = Image.open(shotOptMou).convert("RGB"); om_px_ = om_im_.load()
+        om_red = sum(1 for y in range(112, 120) for x in range(64, 176)
+                     if om_px_[2 * x, y] == (255, 0, 0))
+        om_yel = sum(1 for y in range(112, 120) for x in range(64, 176)
+                     if om_px_[2 * x, y] in ((255, 255, 0), (255, 255, 255)))
         pw_im_ = Image.open(shotPw).convert("RGB"); pw_px_ = pw_im_.load()
         pw_rbrd = sum(1 for y in range(80, 196)
                       if pw_px_[2 * 271, y] == (255, 255, 0))
@@ -4730,6 +4827,7 @@ def main():
                       if px_[2 * x, y] in SOLID_TER)
             return brd, bleed, wht, yel, red, ter
 
+        mm_init = check_mm(shotM9, (255, 0, 0), False)
         mm_m9 = check_mm(shotM9Mm, (255, 255, 0), True)
         mm_odd = check_mm(shotMmOdd, (255, 255, 0), True)
         mm_scr = check_mm(shotMmScr, (255, 255, 0), True)
@@ -4894,6 +4992,14 @@ def main():
           f"grb=({v['opt_rgb0']},{v['opt_c2_0']:06o},{v['opt_c4_0']:06o}) "
           f"rgb=({v['opt_rgb1']},{v['opt_c2_1']:06o},{v['opt_c4_1']:06o}) "
           f"back=({v['opt_rgb2']},{v['opt_c2_2']:06o})")
+    mou_opt_ok = (v["opt_mou0"] == 0 and v["opt_mou1"] == 1
+                  and v["opt_mou_dn"] == 4
+                  and v["opt_mou_ex"] == 0 and v["opt_mou_re"] == 4
+                  and v["opt_mou2"] == 0 and v["opt_mou_rs"] == 0
+                  and om_red == 0 and om_yel >= 100)
+    check(mou_opt_ok, "Options MOUSE default OFF, ON keeps REDEFINE KEYS & keyboard A/B/ENTER active + Trap-4 safe",
+          f"mou={v['opt_mou0']}->{v['opt_mou1']}->{v['opt_mou2']} "
+          f"dn={v['opt_mou_dn']} b_ex={v['opt_mou_ex']}->{v['opt_mou_re']} red={om_red} yel={om_yel} rs={v['opt_mou_rs']}")
     rk_ok = (v["rk_up1"] == 0o71 and v["rk_sel1"] == 1 and v["rk_sel0"] == 0
              and v["rk_up0"] == 0o154 and v["rk_a0"] == 0o113 and v["rk_b0"] == 0o107
              and v["rk_c0"] == 0o105 and v["rk_p0"] == 0o153
@@ -5520,6 +5626,15 @@ def main():
     check(ms50_ok, "MAX_STRUCT>=39 places Refinery in slot 38 (>36) on crowded M9 base",
           f"slot38(fl={v['ms50_fl']},ty={v['ms50_ty'] & 0xFF},pos=({v['ms50_x']>>8},{v['ms50_y']>>8})) gh={v['ms50_gh']}")
 
+    ms73_ok = (sym["MAX_STRUCT"] == 73
+               and (v["ms73_fl"] & 1) == 1 and (v["ms73_ty"] & 0xFF) == 15
+               and v["ms73_x"] == 45 * 256 and v["ms73_y"] == 43 * 256
+               and v["ms73_gh"] == 0
+               and v["ms73_fgh"] == 1 and v["ms73_fst"] == 2)
+    check(ms73_ok, "MAX_STRUCT==73 places 73rd structure in slot 72 & cleanly refuses 74th",
+          f"cap={sym['MAX_STRUCT']} s72(fl={v['ms73_fl']},ty={v['ms73_ty']&0xFF},pos=({v['ms73_x']>>8},{v['ms73_y']>>8})) "
+          f"gh={v['ms73_gh']} full(gh={v['ms73_fgh']},st={v['ms73_fst']})")
+
     cy_exp = (v["mcv_cy_ic0"] & 0xFF, v["mcv_cy_ic0"] >> 8,
               v["mcv_cy_ic2"] & 0xFF, v["mcv_cy_ic2"] >> 8)
     cy_got = (v["mcv_m0"] >> 8, v["mcv_m1"] & 0xFF,
@@ -5640,7 +5755,9 @@ def main():
           f"pal(st={v['m65_pl_st']},cd={v['m65_pl_cd']},dh=(fl={v['m65_dh_fl']},ty={v['m65_dh_ty']&0xFF}))")
 
     mm_hz = ((v["mm_fc1"] - v["mm_fc0"]) & 0xFFFF) / 4.0
-    mm_ok = (v["m9_mm_act"] == 0 and v["m9_mm_on"] == 0
+    mm_ok = (v["m9_mm_act"] == 1 and v["m9_mm_on"] == 0
+             and mm_init[0] == 252 and mm_init[1] == 0 and mm_init[2] >= 4
+             and mm_init[3] >= 14 and mm_init[4] == 0 and mm_init[5] == 0
              and v["mm_act1"] == 1 and v["mm_on1"] == 1
              and mm_hz >= 14.0
              and mm_m9[0] == 252 and mm_m9[1] == 0 and mm_m9[2] >= 10
@@ -5650,11 +5767,12 @@ def main():
              and v["mm_scr_rs"] == 0 and mm_scr[0] == 252 and mm_scr[1] == 0
              and v["mm_scr_mcx"] == v["mm_scr_cx"] and v["mm_scr_rm0"] != 0xFFFF
              and v["mm_off_act"] == 1 and v["mm_off_on"] == 0
-             and mm_off[0] == 252 and mm_off[1] == 0 and mm_off[2] >= 10 and mm_off[3] == 0
+             and mm_off[0] == 252 and mm_off[1] == 0 and mm_off[2] >= 10
+             and mm_off[3] >= 14 and mm_off[4] == 0 and mm_off[5] == 0
              and v["mm_on2"] == 1 and v["mm_opt0"] == 0 and v["mm_act0"] == 0
-             and mm_tog[0] < 100)
-    check(mm_ok, "M7-1 Fixed-HUD bottom-right radar (7-col solid, odd scroll, low-power, Pause toggle, FPS)",
-          f"init(act={v['m9_mm_act']},on={v['m9_mm_on']}) fps={mm_hz:.1f}Hz "
+             and mm_tog[0] == 0)
+    check(mm_ok, "M7-1 Fixed-HUD bottom-right radar (player structs+viewport no-Outpost/low-pwr, 7-col online, odd scroll, Pause toggle, FPS)",
+          f"init(act={v['m9_mm_act']},on={v['m9_mm_on']},rbrd={mm_init[0]}/252,p0={mm_init[1]},w={mm_init[2]},y={mm_init[3]}) fps={mm_hz:.1f}Hz "
           f"m9(act={v['mm_act1']},on={v['mm_on1']},brd={mm_m9[0]}/252,bl={mm_m9[1]},w={mm_m9[2]},y={mm_m9[3]},r={mm_m9[4]},ter={mm_m9[5]}) "
           f"odd(xb={v['mm_odd_xb']},rs={v['mm_odd_rs']},brd={mm_odd[0]}/252,bl={mm_odd[1]},ter={mm_odd[5]}) "
           f"scr(brd={mm_scr[0]}/252,bl={mm_scr[1]}) "

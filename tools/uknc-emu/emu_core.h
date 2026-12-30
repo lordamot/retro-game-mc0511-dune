@@ -195,6 +195,8 @@ public:
     bool SoundEnabled() const { return m_soundEnabled; }
     void SetSoundCovox(bool on);
     bool SoundCovoxEnabled() const { return m_covoxEnabled; }
+    void SetMouse(bool on);
+    bool MouseEnabled() const { return m_mouseEnabled; }
 
     // Real MS-0511 / KM1801VM2 strictness & fault-injection hooks
     void SetRealHwConfig(const RealHwConfig& cfg);
@@ -275,6 +277,7 @@ private:
     bool m_ayEnabled = true;
     bool m_soundEnabled = true;
     bool m_covoxEnabled = false;
+    bool m_mouseEnabled = false;
     RealHwConfig m_realHwCfg{};
     uint64_t m_totalFrames = 0;
 

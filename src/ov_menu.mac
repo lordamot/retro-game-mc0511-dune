@@ -106,12 +106,12 @@ MD_ACTS_DR:
 	CALL	HP_APP
 	MOV	MENU_YARD,R0
 	MOV	#S_UPGRADE,R3
-	BIT	#SF_UPG,S_FLAGS2(R0)
+	BITB	#SF_UPG,S_FLAGS2(R0)
 	BNE	13$
-	MOV	S_OBJTYPE(R0),R1
+	MOVB	S_OBJTYPE(R0),R1
 	ASL	R1
 	MOV	NAME_TAB(R1),R3
-	BIT	#SF_UNIT,S_FLAGS2(R0)
+	BITB	#SF_UNIT,S_FLAGS2(R0)
 	BEQ	13$
 	MOV	UNAME_TAB(R1),R3
 13$:	CALL	HP_APP
@@ -422,7 +422,7 @@ MC_CHOAM:
 YARD_ITEM_OK:
 	MOVB	3.(R2),R1		; time | req_upg<<6
 	ASH	#-6,R1			; req_upg (0/1)
-	CMP	R1,S_UPG(R0)
+	CMPB	R1,S_UPG(R0)
 	BGT	YIO_NO
 	CALL	OBJ_HOUSE_OF		; preserves R0, R2
 	MOV	(R2),R1			; req_lo
@@ -450,7 +450,7 @@ YARD_ITEM_OK:
 	BNE	15$
 	CMPB	O_HOUSE(R3),O_HOUSE(R0)
 	BNE	15$
-	CMP	S_OBJTYPE(R3),R1	; idle ConYard holds -1 (never matches 2/11)
+	CMPB	S_OBJTYPE(R3),R1	; idle ConYard holds -1 (never matches 2/11)
 	BEQ	YIO_NO
 15$:	ADD	#S_STRIDE,R3
 	SOB	R5,1$
@@ -468,7 +468,7 @@ YIO_NO:	CLR	R1
 FACT_ITEM_OK:
 	MOV	2(R2),R1
 	ASH	#-10.,R1		; req_upg (0..3)
-	CMP	R1,S_UPG(R0)
+	CMPB	R1,S_UPG(R0)
 	BGT	YIO_NO
 	CALL	OBJ_HOUSE_OF		; R4 = house (preserves R0, R2)
 	CALL	FACT_UT			; R1 = unit type (0..17)
@@ -522,6 +522,7 @@ MIC_NR:	MOV	(SP)+,R0
 	RETURN
 
 ; Overlay-local Mode B strings (0 bytes in DUNE.SAV!)
+S_HINT:		.ASCIZ	/A:OK     B:EXIT/
 S_PLACE:	.ASCIZ	/PLACE /
 S_CANCEL:	.ASCIZ	/CANCEL /
 S_STOPREP:	.ASCIZ	/STOP REPAIR/

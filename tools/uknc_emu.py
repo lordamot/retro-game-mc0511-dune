@@ -129,6 +129,8 @@ def _start_argv(args, emu, sock_path):
         argv.append("--no-ay")
     if args.no_sound:
         argv.append("--no-sound")
+    if getattr(args, "mouse", False):
+        argv.append("--mouse")
     start_stopped = (not args.gui and not args.autoboot) if args.stopped is None else (args.stopped and not args.autoboot)
     if start_stopped:
         argv.append("--stopped")
@@ -256,6 +258,7 @@ def main(argv=None):
     p_start.add_argument("--autoboot", action="store_true")
     p_start.add_argument("--no-ay", action="store_true")
     p_start.add_argument("--no-sound", action="store_true")
+    p_start.add_argument("--mouse", action="store_true", help="Enable Kakave+ mouse on PPU port 177400")
     p_start.add_argument("--stopped", action="store_true", default=None)
     p_start.add_argument("--running", action="store_false", dest="stopped")
     p_start.add_argument("--palette", choices=["grb", "rgb"], default="grb")

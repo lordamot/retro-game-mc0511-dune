@@ -11,8 +11,10 @@ and `../mc0511-dune-demo`'s gamedesign docs).
   then one of teams/structures/houses in turn; timers are "next due" times on
   the game clock; the clock stops in menus/mentat/selection modes.
 - **Records** (S2): units, structures, and houses preserve the cartridge's
-  semantics in compact PDP-11 records (`U_STRIDE = 66`, `S_STRIDE = 28`,
-  `H_STRIDE = 18`; no team pool, matching the cartridge's inert team bug).
+  semantics in compact PDP-11 records (`U_STRIDE = 56`, `S_STRIDE = 22`,
+  `H_STRIDE = 18`; nibble-packed 16-step `U_ROUTE`, byte `U_GOALX/Y` and
+  `S_UPG/STATE/FLAGS2/OBJTYPE/BCREM`; no team pool, matching the cartridge's
+  inert team bug).
 - **Movement** (S3), **combat** (S4), **economy** (S5: spice, harvester,
   refinery, credits, silos, power), **production** (S6: build queues, costs,
   times, prerequisites, upgrades, Starport).
@@ -153,9 +155,10 @@ while the countdown runs.
 - **Duplicates allowed.**  When every yard item is already built, the
   picker's fallback re-offers the first satisfied item, so a ConYard can
   build duplicates (several Windtraps) rather than idle.
-- **Structure & unit pool caps.**  `MAX_STRUCT = 44` and `MAX_UNIT = 36`
-  (covering every mission through M9's 28 units and 33–34 structures with
-  10–11 free structure slots).  Units, aircraft and the Sandworm share 32
+- **Structure & unit pool caps.**  `MAX_STRUCT = 73` (exact Mega Drive
+  cartridge structure limit — 39–40 free building slots even on 33–34-struct
+  M8/M9 bases before destroying any enemy buildings) and `MAX_UNIT = 36`
+  (covering every mission through M9's 28 starting units).  Units, aircraft and the Sandworm share 32
   slots (`U_CAP`); the last 4 belong to projectiles alone (`SHOT_ALLOC`,
   which spills into free unit slots), so a full pool never stops the
   shooting.  AI factories stop two units short of the cap, leaving the

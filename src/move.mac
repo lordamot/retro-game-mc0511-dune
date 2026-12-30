@@ -36,8 +36,8 @@ GIVE_ORDER:
 	MOV	(SP)+,R0
 ; UNIT_MOVE_TO - R0 = unit, R1 = gx, R2 = gy: clear harvest dust/orders & plan move.
 UNIT_MOVE_TO:
-	MOV	R1,U_GOALX(R0)
-	MOV	R2,U_GOALY(R0)
+	MOVB	R1,U_GOALX(R0)
+	MOVB	R2,U_GOALY(R0)
 	CALL	HARV_CLEAR_DUST		; preserves R0, never reads U_GOALX/Y!
 	MOVB	#ACT_MOVE,U_ACTION(R0)
 	CLR	U_TARGATK(R0)
@@ -137,10 +137,10 @@ PLAN:
 	BLT	PLAN_STEP
 	; route exhausted: check whether we reached (U_GOALX, U_GOALY)
 	MOVB	O_POSX+1(R0),R1
-	CMP	R1,U_GOALX(R0)
+	CMPB	R1,U_GOALX(R0)
 	BNE	5$
 	MOVB	O_POSY+1(R0),R1
-	CMP	R1,U_GOALY(R0)
+	CMPB	R1,U_GOALY(R0)
 	BEQ	PLAN_DONE		; arrived at goal
 5$:	CALL	PATH_FIND		; >16-step order: plan next 16 steps
 	MOV	(SP),R0
@@ -158,10 +158,14 @@ PLAN_DONE:
 7$:	CALL	SET_IDLE_ACT		; Harvesters -> STOP, fighters -> GUARD
 65$:	JMP	DONE
 PLAN_STEP:
-	MOV	R0,R3
-	ADD	#U_ROUTE,R3
-	ADD	R1,R3
-	MOVB	(R3),R0
+	MOV	R1,R3
+	ASR	R3			; byte offset 0..7 in nibble-packed U_ROUTE
+	ADD	R0,R3
+	MOVB	U_ROUTE(R3),R0
+	BIT	#1,R1			; odd step -> high nibble
+	BEQ	1$
+	ASH	#-4,R0
+1$:	BIC	#177760,R0		; step octant 0..7
 	ASH	#5,R0			; heading = d*32
 	MOV	(SP),R1
 	MOVB	R0,U_TFACE(R1)
@@ -226,9 +230,10 @@ START_STEP:
 	BEQ	SS_FREE
 	ADD	#4,SP			; discard speed & next_sq
 SS_BLK:	MOV	(SP),R0
-	MOV	U_GOALY(R0),R2
+	MOVB	U_GOALY(R0),R2
 	ASH	#6,R2
-	ADD	U_GOALX(R0),R2
+	MOVB	U_GOALX(R0),R1
+	ADD	R1,R2
 	CMP	R4,R2			; blocked right at goal -> stop beside it (no delay!)
 	BEQ	GIVEUP_G
 	CALL	PATH_FIND		; dynamic obstacle (unit or new struct/wall): replan!
@@ -282,7 +287,7 @@ SS_FREE:
 	MOV	R2,U_DESTX(R0)
 	MOV	R3,U_DESTY(R0)
 	MOV	#77777,U_DIST(R0)	; $7FFF
-	JMP	DONE
+	BR	DONE
 GIVEUP:	MOV	(SP),R0
 	CMPB	U_ACTION(R0),#ACT_MOVE
 	BEQ	GIVEUP_G
@@ -359,19 +364,25 @@ SU_BL:	; S3/S5/S8: pop Spice Bloom on ARRIVED (tile-centre snap, U_SPEED==0)
 	MOV	(SP),R0
 	BIT	#1,O_FLAGS(R0)		; B3-5: bloom killed stepping unit?
 	BEQ	DONE
-SU_FT:	CALL	SPR_FOOT		; new footprint
-	MOV	MOX0,R1
-	MOV	FX0,R2
-	XOR	R2,R1
-	BIT	#177770,R1		; byte column (x>>3) changed?
-	BNE	REPAIR
-	CMP	FY0,MOY0
+SU_FT:	CALL	FOOT_MOVED		; byte column or Y changed?
 	BEQ	DONE
 REPAIR:	CALL	DIRTY_MOX
 	MOV	(SP),R0
 	BIS	#4,O_FLAGS(R0)
 DONE:	TST	(SP)+
 	RETURN
+
+; FOOT_MOVED - R0 = unit ptr: compute SPR_FOOT & test against MOX0/MOY0.
+; Returns Z=0 (BNE) if sprite byte column (x>>3) or Y changed, Z=1 (BEQ) else.
+FOOT_MOVED:
+	CALL	SPR_FOOT
+	MOV	MOX0,R1
+	MOV	FX0,R2
+	XOR	R2,R1
+	BIT	#177770,R1
+	BNE	1$
+	CMP	FY0,MOY0
+1$:	RETURN
 ; Scratch aliases TILE_SCRATCH+126..139
 MV_TY = TILE_SCRATCH+26.		; mover type across STEP_UNIT3
 MOX0  = TILE_SCRATCH+126.
@@ -574,11 +585,8 @@ CRUSH_CHECK:
 	BHI	CR_RT1
 1$:	CALL	OBJ_IS_PL		; R1 = mover side
 	MOV	R1,-(SP)		; (SP)=mover side, 2(SP)=mover ptr
-	MOV	POOL_BASE,R0
-	MOV	#U_CAP,R5
-CR_LP:	MOV	O_FLAGS(R0),R4
-	BIC	#177766,R4		; active (bit 0) and not hidden/docked/carried (bit 3)
-	DEC	R4
+	CALL	POOL_U32
+CR_LP:	CALL	U_LIVE_VIS		; active (bit 0) and not hidden/docked/carried (bit 3)
 	BNE	CR_NX
 	CMP	R0,2(SP)
 	BEQ	CR_NX

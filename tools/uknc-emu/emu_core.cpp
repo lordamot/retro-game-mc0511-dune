@@ -299,6 +299,7 @@ bool UkncCore::Init(const std::string& romPath)
 
     m_board->SetSoundAY(m_ayEnabled);
     m_board->SetSoundCovox(m_covoxEnabled);
+    m_board->SetMouse(m_mouseEnabled);
     m_board->SetRealHwConfig(m_realHwCfg);
     RefreshSoundCallback();
 
@@ -1107,6 +1108,7 @@ std::string UkncCore::DescribeAddressOwner(MemSpace space, uint16_t addr) const
     if (addr >= 0177100 && addr <= 0177107) return "PPU PPI / Sound / Tape";
     if (addr >= 0177130 && addr <= 0177133) return "Floppy Controller (MZ)";
     if (addr >= 0177360 && addr <= 0177367) return "Aberrant 3xAY Sound Module (177360/62/64)";
+    if (addr >= 0177400 && addr <= 0177401) return "Kakave+ Mouse Port (177400)";
     if (addr >= 0177700) return "PPU System Timer / CPU Regs";
     return "PPU I/O Page";
 }
@@ -1181,6 +1183,12 @@ void UkncCore::SetSoundCovox(bool on)
 {
     m_covoxEnabled = on;
     if (m_board) m_board->SetSoundCovox(on);
+}
+
+void UkncCore::SetMouse(bool on)
+{
+    m_mouseEnabled = on;
+    if (m_board) m_board->SetMouse(on);
 }
 
 void UkncCore::SetRealHwConfig(const RealHwConfig& cfg)

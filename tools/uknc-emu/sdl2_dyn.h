@@ -30,8 +30,9 @@ static constexpr int      kSDL_BLENDMODE_BLEND         = 1;
 static constexpr uint16_t kSDL_AUDIO_S16LSB = 0x8010u;
 
 static constexpr uint32_t kSDL_QUIT            = 0x100;
-static constexpr uint32_t kSDL_WINDOWEVENT     = 0x200;
-static constexpr uint8_t  kSDL_WINDOWEVENT_CLOSE = 14;
+static constexpr uint32_t kSDL_WINDOWEVENT            = 0x200;
+static constexpr uint8_t  kSDL_WINDOWEVENT_FOCUS_LOST = 13;
+static constexpr uint8_t  kSDL_WINDOWEVENT_CLOSE      = 14;
 static constexpr uint32_t kSDL_KEYDOWN         = 0x300;
 static constexpr uint32_t kSDL_KEYUP           = 0x301;
 static constexpr uint32_t kSDL_TEXTINPUT       = 0x303;
@@ -151,6 +152,7 @@ struct SdlApi {
     void (*Delay)(uint32_t) = nullptr;
     void (*StartTextInput)() = nullptr;
     void (*StopTextInput)() = nullptr;
+    int (*SetRelativeMouseMode)(int) = nullptr;
     uint32_t (*OpenAudioDevice)(const char*, int, const SDL_AudioSpec*, SDL_AudioSpec*, int) = nullptr;
     void (*PauseAudioDevice)(uint32_t, int) = nullptr;
     int (*QueueAudio)(uint32_t, const void*, uint32_t) = nullptr;
@@ -203,6 +205,8 @@ struct SdlApi {
         LOAD_SYM(Delay, "SDL_Delay");
         LOAD_SYM(StartTextInput, "SDL_StartTextInput");
         LOAD_SYM(StopTextInput, "SDL_StopTextInput");
+        SetRelativeMouseMode = reinterpret_cast<decltype(SetRelativeMouseMode)>(
+            dlsym(handle, "SDL_SetRelativeMouseMode"));
         LOAD_SYM(OpenAudioDevice, "SDL_OpenAudioDevice");
         LOAD_SYM(PauseAudioDevice, "SDL_PauseAudioDevice");
         LOAD_SYM(QueueAudio, "SDL_QueueAudio");

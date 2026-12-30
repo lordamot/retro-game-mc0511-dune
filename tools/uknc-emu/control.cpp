@@ -434,7 +434,7 @@ int RunMcpStdioServer(CommandInterpreter& interp, UkncCore& core, bool traceStde
                 "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
                 "{\"name\":\"uknc_devices\",\"description\":\"List all emulated UKNC devices.\","
                 "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
-                "{\"name\":\"uknc_describe\",\"description\":\"Inspect live state and commands for one UKNC device (cpu, ppu, fdd, hdd, cart, ay, chan, timer, video, kbd).\","
+                "{\"name\":\"uknc_describe\",\"description\":\"Inspect live state and commands for one UKNC device (cpu, ppu, fdd, hdd, cart, ay, mouse, chan, timer, video, kbd).\","
                 "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"device\":{\"type\":\"string\"}},\"required\":[\"device\"]}}"
                 "]}}");
             continue;

@@ -110,6 +110,10 @@ def tap(wait=30):
     return [f"keydown {FIRE}", "run 20", f"keyup {FIRE}", f"run {wait}"]
 
 
+COMPACT_BYTES = {"S_UPG", "S_STATE", "S_FLAGS2", "S_OBJTYPE", "S_BCREM",
+                 "U_GOALX", "U_GOALY"}
+
+
 class Scene:
     """One emulator run: build a script, then read the sampled pool dumps."""
 
@@ -127,12 +131,18 @@ class Scene:
     def poke(self, addr, value):
         self.lines.append(f"pokecpu {addr:o} {value & 0xFFFF:o}")
 
+    def poke_b(self, addr, value):
+        self.lines.append(f"ms cpu {addr:o}={value & 0xFF:o} bytes")
+
     def var(self, name, value):
         self.poke(self.sym[name], value)
 
     def set(self, kind, i, **fields):
         for f, v in fields.items():
-            self.poke(self.addr(kind, i, f), v)
+            if f in COMPACT_BYTES:
+                self.poke_b(self.addr(kind, i, f), v)
+            else:
+                self.poke(self.addr(kind, i, f), v)
 
     def unit(self, i, type_, house, x, y, hp, action, **more):
         """Occupy slot i with a resting unit at the centre of cell (x, y)."""
@@ -180,7 +190,11 @@ class Sample:
         self.sc, self.pool, self.words = scene, pool, words
 
     def w(self, kind, i, field):
-        return struct.unpack_from("<H", self.pool, self.sc.addr(kind, i, field) - self.sc.base)[0]
+        off = self.sc.addr(kind, i, field) - self.sc.base
+        if field in COMPACT_BYTES:
+            b = self.pool[off]
+            return 0xFFFF if field == "S_OBJTYPE" and b == 0xFF else b
+        return struct.unpack_from("<H", self.pool, off)[0]
 
     def byte(self, kind, i, field):
         return self.pool[self.sc.addr(kind, i, field) - self.sc.base]
@@ -331,7 +345,8 @@ def routes_match_model(b, st):
             sc.sample()
         for (a, g), s in zip(orders, sc.go()):
             at = sc.addr("u", 0, "U_ROUTE") - sc.base
-            got = list(s.pool[at:at + s.byte("u", 0, "U_ROUTEN")])
+            got = [(s.pool[at + (k >> 1)] >> (4 if k & 1 else 0)) & 0xF
+                   for k in range(s.byte("u", 0, "U_ROUTEN"))]
             want = s3_model.path_find(a, g, 1, icon, land, speed, set())
             n += 1
             if got != want:
@@ -1928,7 +1943,7 @@ def round6_econ_carry_ui_regressions(b, st):
     sc.poke(sy["MAP_ICON"] + 48 * 64 + 44, spice_ic | (spice_ic << 8))
     sc.poke(sy["MAP_ICON"] + 48 * 64 + 46, spice_ic | (sand_ic << 8))
     sc.unit(3, 16, 1, 45, 48, 300, MOVE, U_FIREDEL=0 | (64 << 8), U_AMOUNT=10,
-            U_GOALX=48, U_GOALY=48, U_ROUTEI=0 | (3 << 8), U_ROUTE=2 | (2 << 8))
+            U_GOALX=48, U_GOALY=48, U_ROUTEI=0 | (3 << 8), U_ROUTE=0x0222)
     sc.unit(4, 16, 1, 46, 48, 300, STOP, U_FIREDEL=0 | (64 << 8), U_AMOUNT=10)
     sc.var("HARV_CLK", 24)
     sc.run(45)
@@ -1943,7 +1958,7 @@ def round6_econ_carry_ui_regressions(b, st):
     sc.set("s", 0, O_FLAGS=3, O_TYPE=12, O_HOUSE=1,
            O_POSX=45 * 256, O_POSY=46 * 256, O_HP=900, S_HPMAX=900, S_STATE=2)
     sc.unit(5, 16, 1, 42, 46, 300, MOVE, U_REFINE=ref_a, U_AMOUNT=80,
-            U_GOALX=44, U_GOALY=46, U_ROUTEI=0 | (2 << 8), U_ROUTE=2 | (2 << 8))
+            U_GOALX=44, U_GOALY=46, U_ROUTEI=0 | (2 << 8), U_ROUTE=0x0022)
     sc.unit(6, 0, 1, 42, 46, 100, STOP, U_AMOUNT=2, U_TARGMOV=u5_a, U_TARGATK=ref_a,
             U_DESTX=42 * 256 + 128, U_DESTY=46 * 256 + 128)
     sc.run(15)
@@ -2160,18 +2175,18 @@ def round8_regressions(b, st):
             U_DESTX=43 * 256 + 128, U_DESTY=46 * 256 + 128,
             U_STEPX=28, U_STEPY=0, U_SPEED=1, U_SPDPT=64, U_DIST=204,
             U_TARGMOV=1, U_GOALX=48, U_GOALY=46, U_DELAY=0,
-            U_ROUTEI=0 | (6 << 8), U_ROUTE=2 | (2 << 8), U_FIREDEL=0 | (64 << 8))
+            U_ROUTEI=0 | (6 << 8), U_ROUTE=0x2222, U_FIREDEL=0 | (64 << 8))
 
     # 2a) AI_HUNT (Deviator ignores structures, no enemy units alive) with stale 4-step route
     sc.unit(2, 8, 1, 42, 48, 120, HUNT, U_DELAY=0, U_GOALX=48, U_GOALY=48,
-            U_ROUTEI=0 | (4 << 8), U_ROUTE=2 | (2 << 8), U_FIREDEL=0 | (64 << 8))
+            U_ROUTEI=0 | (4 << 8), U_ROUTE=0x2222, U_FIREDEL=0 | (64 << 8))
     # 2b) AG_HOME (AreaGuard Tank at exact U_ORIGIN=(42,50), no enemies in leash) with stale 4-step route
     sc.unit(3, 9, 1, 42, 50, 200, sy["ACT_AREAGUARD"], U_ORIGIN=50 * 64 + 42,
             U_DELAY=0, U_GOALX=48, U_GOALY=50,
-            U_ROUTEI=0 | (4 << 8), U_ROUTE=2 | (2 << 8), U_FIREDEL=0 | (64 << 8))
+            U_ROUTEI=0 | (4 << 8), U_ROUTE=0x2222, U_FIREDEL=0 | (64 << 8))
     # 2c) WORM_TICK WT_UD (Sandworm at (20,52) on sand, all units on rock or docked) with stale 4-step route
     sc.unit(4, 25, 3, 20, 52, 1000, HUNT, U_DELAY=0, U_GOALX=26, U_GOALY=52,
-            U_ROUTEI=0 | (4 << 8), U_ROUTE=2 | (2 << 8), U_FIREDEL=0 | (64 << 8))
+            U_ROUTEI=0 | (4 << 8), U_ROUTE=0x2222, U_FIREDEL=0 | (64 << 8))
 
     # Run CB_STEP_ALL on frame 1 (CB_CLK=4) before MV_ONE starts stepping u2/u3/u4,
     # then run 90 frames (~30 MOVE_TICKs) to catch any re-plan or ghost-march!
@@ -2201,6 +2216,308 @@ def round8_regressions(b, st):
     ]
 
 
+def mouse_control_and_radar(b, st):
+    """Kakave+ mouse battle control, screen-edge scrolling & tactical radar click-to-jump:
+       1) Keyboard ENTER (Pause), A/B/C stay active alongside mouse; arrows (+ C fast pan)
+          scroll map ONLY (no center-lock);
+       2) Mouse moves playfield cursor freely across screen without scrolling CAM_X/CAM_Y;
+       3) Mouse LB duplicates A (select/order unit, open structure modal), RB duplicates B
+          (deselect, close modal), while keyboard SPACE/FIKS also work at the mouse cursor;
+       4) Pointer on bottom HUD/radar hides playfield cursor, draws exact 13-px Plane-1 XOR '+'
+          crosshair with 0 stray pixels on radar, ignores left-HUD clicks, and LB click on online
+          radar jumps screen center to clicked tile;
+       5) Pointer within MOU_EDGE (4 px) of any screen edge scrolls CAM_X/CAM_Y as if arrow keys
+          were pressed (cardinals, corners, C/SHIFT fast pan, silent just inside margin & when OFF)."""
+    sy = b.sym
+    sc = Scene(b, st["M9"], "mouse_radar")
+    sc.var("END_CLK", 0o140000); sc.var("REINF_N", 0)
+    for i in range(sy["MAX_UNIT"]):
+        sc.set("u", i, O_FLAGS=0)
+    for i in range(sy["MAX_STRUCT"]):
+        sc.set("s", i, O_FLAGS=0)
+    for row in range(42, 54):
+        sc.poke(sy["MAP_FOG"] + row * 8 + 4, 0xFFFF)
+        sc.poke(sy["MAP_FOG"] + row * 8 + 6, 0xFFFF)
+    sand_ic = b.idx_of[127]
+    for row in range(46, 52):
+        for col in range(40, 52, 2):
+            sc.poke(sy["MAP_ICON"] + row * 64 + col, sand_ic | (sand_ic << 8))
+    # Player ConYard (40,44), Windtrap (42,44), Outpost (44,44) -> powered online radar!
+    sc.set("h", 1, H_CREDITS=2000, H_POWERPROD=100, H_POWERUSE=50,
+           H_BUILT=0xFFFF, H_BUILTH=0xFFFF)
+    sc.set("s", 0, O_FLAGS=7, O_TYPE=8, O_HOUSE=1,
+           O_POSX=40 * 256, O_POSY=44 * 256, O_HP=800, S_HPMAX=800, S_STATE=0, S_OBJTYPE=0xFFFF)
+    sc.set("s", 1, O_FLAGS=7, O_TYPE=9, O_HOUSE=1,
+           O_POSX=42 * 256, O_POSY=44 * 256, O_HP=400, S_HPMAX=400, S_STATE=0, S_OBJTYPE=0xFFFF)
+    sc.set("s", 2, O_FLAGS=7, O_TYPE=18, O_HOUSE=1,
+           O_POSX=44 * 256, O_POSY=44 * 256, O_HP=600, S_HPMAX=600, S_STATE=0, S_OBJTYPE=0xFFFF)
+    # Player Tank in slot 0 at (42,48) -> screen (80, 144) when CAM=(1280, 1408)
+    sc.unit(0, 9, 1, 42, 48, 200, STOP)
+
+    # Enable Kakave+ hardware + game mouse mode (KEY_BIND_V syncs PPU arrows-only & PMOU_EN)
+    sc.lines.append("mouse on")
+    sc.var("FE_OPT_MOU", 1); sc.var("KEY_BIND_V", 1)
+    sc.var("CAM_X", 1280); sc.var("CAM_Y", 1408)
+    sc.var("PP_MOU_X", 160); sc.var("PP_MOU_Y", 112)
+    sc.var("MM_FORCE", 1)
+    sc.run(25)
+    sc.sample("KEY_BIND_V", "MM_ONLINE", "CAM_X", "CAM_Y", "PP_MOU_X", "PP_MOU_Y", "CUR_X", "CUR_Y", "HCUR_X")
+
+    # 1) Keyboard ENTER (Start/Pause) stays active when MOUSE: ON
+    sc.lines += ["keydown 153", "run 15", "keyup 153", "run 80"]
+    sc.sample("PAUSE_OPEN")
+    sc.lines += ["keydown 153", "run 15", "keyup 153", "run 100"]
+    sc.sample("PAUSE_OPEN")
+
+    # 2) Keyboard RIGHT arrow (+ SHIFT C fast scroll) scrolls CAM_X only while mouse stays at (160, 112)
+    sc.lines += ["keydown 133", "run 16", "keyup 133", "run 8"]
+    sc.sample("CAM_X", "CAM_Y", "PP_MOU_X", "PP_MOU_Y", "CUR_X", "CUR_Y")
+    sc.var("CAM_X", 1280); sc.run(30)
+    sc.lines += ["keydown 105", "run 4", "keydown 133", "run 16", "keyup 133", "keyup 105", "run 8"]
+    sc.sample("CAM_X")
+
+    # Restore exact camera (1280, 1408) and move mouse freely to Tank at screen (80, 144)
+    # Note: emulator `mouse DX DY L R` uses host screen coords (Y-down: +DY moves down, -DY up).
+    sc.var("CAM_X", 1280); sc.var("CAM_Y", 1408)
+    sc.run(30)
+    sc.lines += ["mouse -40 16 0 0", "run 6", "mouse -40 16 0 0", "run 12"]
+    sc.sample("CAM_X", "CAM_Y", "PP_MOU_X", "PP_MOU_Y", "CUR_X", "CUR_Y")
+
+    # 3a) Keyboard A (SPACE) & B (FIKS) stay active alongside mouse!
+    sc.lines += ["keydown 113", "run 10", "keyup 113", "run 10"]
+    sc.sample("SELECTED")
+    sc.lines += ["keydown 107", "run 10", "keyup 107", "run 10"]
+    sc.sample("SELECTED")
+
+    # 3b) Mouse LB duplicates A (selects Tank), RB duplicates B (deselects), LB+move+LB orders Tank to (44, 48)
+    sc.lines += ["mouse 0 0 1 0", "run 6", "mouse 0 0 0 0", "run 10"]
+    sc.sample("SELECTED")
+    sc.lines += ["mouse 0 0 0 1", "run 6", "mouse 0 0 0 0", "run 10"]
+    sc.sample("SELECTED")
+    sc.lines += ["mouse 0 0 1 0", "run 6", "mouse 0 0 0 0", "run 10",
+                 "mouse 32 0 0 0", "run 6", "mouse 32 0 0 0", "run 10",
+                 "mouse 0 0 1 0", "run 6", "mouse 0 0 0 0", "run 12"]
+    sc.sample("SELECTED")
+
+    # 4) Move mouse to ConYard (screen 32, 32), LB opens build modal, RB closes it
+    sc.lines += ["mouse -56 -56 0 0", "run 6", "mouse -56 -56 0 0", "run 12",
+                 "mouse 0 0 1 0", "run 10", "mouse 0 0 0 0", "run 20"]
+    sc.sample("MENU_OPEN")
+    sc.lines += ["mouse 0 0 0 1", "run 10", "mouse 0 0 0 0", "run 25"]
+    sc.sample("MENU_OPEN")
+
+    # Clean radar snapshot while mouse is on playfield (32, 32); stop Tank u0 (already verified above)
+    # so the 64x64 radar background stays stationary between shot_clean and shot_cur.
+    sc.set("u", 0, O_FLAGS=0)
+    sc.var("MM_FORCE", 1)
+    sc.run(10)
+    sc.var("DEMO_PAUSE", 1); sc.run(6)
+    shot_clean = b.tmp / "mouse_rad_clean.bmp"
+    sc.lines.append(f"screenshot {shot_clean}")
+    sc.var("DEMO_PAUSE", 0)
+
+    # 5) Move mouse onto left HUD (80, 252): LB ignored, playfield cursor hidden, HCUR drawn
+    for _ in range(4):
+        sc.lines += ["mouse 12 55 0 0", "run 4"]
+    sc.lines += ["run 10", "mouse 0 0 1 0", "run 6", "mouse 0 0 0 0", "run 12"]
+    sc.sample("CAM_X", "CAM_Y", "HCUR_X", "HCUR_Y", "CUR_KIND", "MENU_OPEN", "SELECTED")
+
+    # 6) Move mouse onto radar pixel (20, 18) = screen (276, 242), capture crosshair screenshot
+    for _ in range(4):
+        sc.lines += ["mouse 49 0 0 0", "run 4"]
+    sc.lines += ["mouse 0 -10 0 0", "run 16"]
+    sc.var("DEMO_PAUSE", 1); sc.run(6)
+    shot_cur = b.tmp / "mouse_rad_cur.bmp"
+    sc.lines.append(f"screenshot {shot_cur}")
+    sc.var("DEMO_PAUSE", 0)
+    sc.sample("PP_MOU_X", "PP_MOU_Y", "HCUR_X", "HCUR_Y", "CUR_KIND")
+
+    # 7) LB click on radar (20, 18) jumps screen center -> CAM_X = 20*32-144 = 496, CAM_Y = 18*32-96 = 480
+    sc.lines += ["mouse 0 0 1 0", "run 6", "mouse 0 0 0 0", "run 25"]
+    sc.sample("CAM_X", "CAM_Y", "HCUR_X", "HCUR_Y")
+
+    # 8) Move mouse back up onto playfield (y < 224) -> HCUR erased (-1), playfield cursor back!
+    sc.lines += ["mouse 0 -50 0 0", "run 4", "mouse 0 -50 0 0", "run 16"]
+    sc.sample("PP_MOU_Y", "HCUR_X", "CUR_KIND", "RESTARTS")
+
+    # 8b) No Outpost -> empty black-square minimap with exact yellow viewport frame & red border;
+    #     mouse click navigation still works!  Turning RADAR OFF (MM_OPT=0) hides & disables click.
+    sc.set("s", 2, O_FLAGS=0)
+    sc.set("h", 1, H_BUILTH=0)
+    sc.run(25)
+    sc.var("DEMO_PAUSE", 1); sc.run(6)
+    shot_empty = b.tmp / "mouse_rad_empty.bmp"
+    sc.lines.append(f"screenshot {shot_empty}")
+    sc.var("DEMO_PAUSE", 0)
+    sc.sample("MM_ACTIVE", "MM_ONLINE", "CAM_X", "CAM_Y")
+    sc.var("PP_MOU_X", 271); sc.var("PP_MOU_Y", 249); sc.run(6)  # radar (15, 25) -> CAM=(336, 704)
+    sc.lines += ["mouse 0 0 1 0", "run 6", "mouse 0 0 0 0", "run 25"]
+    sc.sample("CAM_X", "CAM_Y", "MM_CAM_X", "MM_CAM_Y")
+    sc.var("MM_OPT", 0); sc.run(20)
+    sc.var("PP_MOU_X", 276); sc.var("PP_MOU_Y", 242); sc.run(6)
+    sc.lines += ["mouse 0 0 1 0", "run 6", "mouse 0 0 0 0", "run 16"]
+    sc.sample("MM_ACTIVE", "CAM_X", "CAM_Y")
+    sc.var("MM_OPT", 1); sc.run(12)
+
+    # 9) Screen-edge scrolling (MOU_EDGE = 4 px: x<4, x>=316, y<4, y>=284)
+    # 9a) Just inside margin ((4,4) and (315,283) on radar) -> 0 scroll!
+    sc.var("CAM_X", 640); sc.var("CAM_Y", 640)
+    sc.var("PP_MOU_X", 4); sc.var("PP_MOU_Y", 4); sc.run(30)
+    sc.sample("CAM_X", "CAM_Y")
+    sc.var("PP_MOU_X", 315); sc.var("PP_MOU_Y", 283); sc.run(12)
+    sc.sample("CAM_X", "CAM_Y")
+
+    # 9b) Left edge via real Kakave+ motion (4->2) scrolls CAM_X down, CUR_X tracks CAM_X+16
+    sc.var("CAM_X", 640); sc.var("CAM_Y", 640)
+    sc.var("PP_MOU_X", 4); sc.var("PP_MOU_Y", 112); sc.run(30)
+    sc.lines += ["mouse -2 0 0 0", "run 16"]
+    sc.sample("PP_MOU_X", "CAM_X", "CAM_Y", "CUR_X")
+
+    # 9c) Right edge (clamped to 319) scrolls CAM_X up, CUR_X tracks CAM_X+304
+    sc.var("CAM_X", 640); sc.var("CAM_Y", 640)
+    sc.var("PP_MOU_X", 300); sc.var("PP_MOU_Y", 112); sc.run(30)
+    sc.lines += ["mouse 40 0 0 0", "run 16"]
+    sc.sample("PP_MOU_X", "CAM_X", "CAM_Y", "CUR_X")
+
+    # 9d) Top edge (clamped to 0) scrolls CAM_Y up, CUR_Y tracks CAM_Y+13
+    sc.var("CAM_X", 640); sc.var("CAM_Y", 640)
+    sc.var("PP_MOU_X", 160); sc.var("PP_MOU_Y", 10); sc.run(30)
+    sc.lines += ["mouse 0 -20 0 0", "run 16"]
+    sc.sample("PP_MOU_Y", "CAM_X", "CAM_Y", "CUR_Y")
+
+    # 9e) Bottom screen edge (y=286 on HUD) scrolls CAM_Y down while keeping HCUR clean & CUR_KIND=-1
+    sc.var("CAM_X", 640); sc.var("CAM_Y", 640)
+    sc.var("PP_MOU_X", 160); sc.var("PP_MOU_Y", 280); sc.run(30)
+    sc.lines += ["mouse 0 6 0 0", "run 16"]
+    sc.sample("PP_MOU_Y", "CAM_X", "CAM_Y", "HCUR_X", "HCUR_Y", "CUR_KIND")
+
+    # 9f) Bottom-right corner (319,287): diagonal scroll, accelerated by C / SHIFT (105)
+    sc.var("PP_MOU_X", 160); sc.var("PP_MOU_Y", 112)
+    sc.var("CAM_X", 640); sc.var("CAM_Y", 640); sc.run(30)
+    sc.var("PP_MOU_X", 319); sc.var("PP_MOU_Y", 287); sc.run(24)
+    sc.sample("CAM_X", "CAM_Y")
+    sc.var("PP_MOU_X", 160); sc.var("PP_MOU_Y", 112)
+    sc.var("CAM_X", 640); sc.var("CAM_Y", 640); sc.run(30)
+    sc.lines += ["keydown 105", "run 4"]
+    sc.var("PP_MOU_X", 319); sc.var("PP_MOU_Y", 287); sc.run(24)
+    sc.sample("CAM_X", "CAM_Y")
+    sc.lines += ["keyup 105", "run 4"]
+
+    # 9g) Mouse OFF (FE_OPT_MOU=0) with pointer parked at (0,0) -> 0 edge scroll
+    sc.var("FE_OPT_MOU", 0); sc.var("KEY_BIND_V", 1)
+    sc.var("PP_MOU_X", 0); sc.var("PP_MOU_Y", 0)
+    sc.var("CUR_X", 800); sc.var("CUR_Y", 752)
+    sc.var("CAM_X", 640); sc.var("CAM_Y", 640); sc.run(30)
+    sc.sample("CAM_X", "CAM_Y", "CUR_X", "CUR_Y", "RESTARTS")
+
+    (s0, s_p1, s_p0, s_arr, s_farr, s_mov, s_ksel, s_kdes, s_sel, s_des, s_ord, s_mop, s_mcl,
+     s_lhud, s_rhov, s_rjmp, s_back, s_no_op, s_ejmp, s_roff,
+     s_in1, s_in2, s_el, s_er, s_eu, s_ed, s_ec, s_ecf, s_off) = sc.go()
+
+    # Exact pixel diff inside 64x64 radar (x=256..319, y=224..287): ONLY the 13 pixels of 7x7 '+' at (276,242),
+    # and 0 leftover trail pixels around the previous left-HUD crosshair position (80, 252)!
+    im0 = Image.open(shot_clean).convert("RGB").load()
+    im1 = Image.open(shot_cur).convert("RGB").load()
+    ime = Image.open(shot_empty).convert("RGB").load()
+    exp_plus = ({(276 + d, 242) for d in range(-3, 4)}
+                | {(276, 242 + d) for d in range(-3, 4)})
+    diff_rad = {(x, y) for y in range(224, 288) for x in range(256, 320)
+                if im0[2 * x, y] != im1[2 * x, y]}
+    diff_old = sum(1 for y in range(248, 260) for x in range(72, 88)
+                   if im0[2 * x, y] != im1[2 * x, y])
+    # Empty no-Outpost minimap at CAM=(496,480) -> tile (15,15): exact 252 red border px,
+    # exact 30 yellow hollow 10x7 viewport px (x=15..24, y=15..21), exact 8 white player-building px
+    # (ConYard 2x2 @ 40,44 + Windtrap 2x2 @ 42,44), all other interior px black!
+    exp_vp = ({(256 + x, 224 + 15) for x in range(15, 25)}
+              | {(256 + x, 224 + 21) for x in range(15, 25)}
+              | {(256 + 15, 224 + y) for y in range(15, 22)}
+              | {(256 + 24, 224 + y) for y in range(15, 22)})
+    exp_bld = {(256 + x, 224 + y) for x in range(40, 44) for y in range(44, 46)}
+    emp_brd = sum(1 for x in range(256, 320) for y in (224, 287) if ime[2 * x, y] == (255, 0, 0))
+    emp_brd += sum(1 for y in range(225, 287) for x in (256, 319) if ime[2 * x, y] == (255, 0, 0))
+    emp_yel = {(x, y) for y in range(225, 287) for x in range(257, 319)
+               if ime[2 * x, y] == (255, 255, 0)}
+    emp_wht = {(x, y) for y in range(225, 287) for x in range(257, 319)
+               if ime[2 * x, y] == (255, 255, 255)}
+    emp_other = sum(1 for y in range(225, 287) for x in range(257, 319)
+                    if ime[2 * x, y] not in ((0, 0, 0), (255, 255, 0), (255, 255, 255)))
+    emp_ok = (s_no_op.words["MM_ACTIVE"] == 1 and s_no_op.words["MM_ONLINE"] == 0
+              and emp_brd == 252 and emp_yel == exp_vp
+              and emp_wht == exp_bld and emp_other == 0
+              and s_ejmp.words["CAM_X"] == 336 and s_ejmp.words["CAM_Y"] == 704
+              and s_ejmp.words["MM_CAM_X"] == 336 and s_ejmp.words["MM_CAM_Y"] == 704
+              and s_roff.words["MM_ACTIVE"] == 0
+              and s_roff.words["CAM_X"] == 336 and s_roff.words["CAM_Y"] == 704)
+
+    kbd_ok = (s0.words["KEY_BIND_V"] == 0 and s0.words["MM_ONLINE"] == 1
+              and s_p1.words["PAUSE_OPEN"] == 1 and s_p0.words["PAUSE_OPEN"] == 0
+              and s_arr.words["CAM_X"] > 1280 and s_arr.words["CAM_Y"] == 1408
+              and s_farr.words["CAM_X"] > s_arr.words["CAM_X"]
+              and s_arr.words["PP_MOU_X"] == 160 and s_arr.words["PP_MOU_Y"] == 112
+              and s_arr.words["CUR_X"] == s_arr.words["CAM_X"] + 160
+              and s_ksel.words["SELECTED"] == 0 and s_kdes.words["SELECTED"] == 0xFFFF)
+    play_ok = (s_mov.words["CAM_X"] == 1280 and s_mov.words["CAM_Y"] == 1408
+               and s_mov.words["PP_MOU_X"] == 80 and s_mov.words["PP_MOU_Y"] == 144
+               and s_mov.words["CUR_X"] == 1360 and s_mov.words["CUR_Y"] == 1552
+               and s_sel.words["SELECTED"] == 0 and s_des.words["SELECTED"] == 0xFFFF
+               and s_ord.words["SELECTED"] == 0xFFFF
+               and s_ord.byte("u", 0, "U_ACTION") == MOVE
+               and s_ord.w("u", 0, "U_GOALX") == 44 and s_ord.w("u", 0, "U_GOALY") == 48
+               and s_mop.words["MENU_OPEN"] == 1 and s_mcl.words["MENU_OPEN"] == 0)
+    rad_ok = (s_lhud.words["CAM_X"] == 1280 and s_lhud.words["CAM_Y"] == 1408
+              and s_lhud.words["HCUR_X"] == 80 and s_lhud.words["HCUR_Y"] == 28
+              and s_lhud.words["CUR_KIND"] == 0xFFFF
+              and s_lhud.words["MENU_OPEN"] == 0 and s_lhud.words["SELECTED"] == 0xFFFF
+              and s_rhov.words["PP_MOU_X"] == 276 and s_rhov.words["PP_MOU_Y"] == 242
+              and s_rhov.words["HCUR_X"] == 276 and s_rhov.words["HCUR_Y"] == 18
+              and s_rhov.words["CUR_KIND"] == 0xFFFF
+              and diff_rad == exp_plus and diff_old == 0
+              and s_rjmp.words["CAM_X"] == 496 and s_rjmp.words["CAM_Y"] == 480
+              and s_back.words["PP_MOU_Y"] == 142 and s_back.words["HCUR_X"] == 0xFFFF
+              and s_back.words["CUR_KIND"] == 0 and s_back.words["RESTARTS"] == 0
+              and emp_ok)
+    edge_ok = (s_in1.words["CAM_X"] == 640 and s_in1.words["CAM_Y"] == 640
+               and s_in2.words["CAM_X"] == 640 and s_in2.words["CAM_Y"] == 640
+               and s_el.words["PP_MOU_X"] == 2 and s_el.words["CAM_X"] < 640
+               and s_el.words["CAM_Y"] == 640 and s_el.words["CUR_X"] == s_el.words["CAM_X"] + 16
+               and s_er.words["PP_MOU_X"] == 319 and s_er.words["CAM_X"] > 640
+               and s_er.words["CAM_Y"] == 640 and s_er.words["CUR_X"] == s_er.words["CAM_X"] + 304
+               and s_eu.words["PP_MOU_Y"] == 0 and s_eu.words["CAM_X"] == 640
+               and s_eu.words["CAM_Y"] < 640 and s_eu.words["CUR_Y"] == s_eu.words["CAM_Y"] + 13
+               and s_ed.words["PP_MOU_Y"] == 286 and s_ed.words["CAM_X"] == 640
+               and s_ed.words["CAM_Y"] > 640 and s_ed.words["HCUR_X"] == 160
+               and s_ed.words["HCUR_Y"] == 62 and s_ed.words["CUR_KIND"] == 0xFFFF
+               and s_ec.words["CAM_X"] > 640 and s_ec.words["CAM_Y"] > 640
+               and s_ecf.words["CAM_X"] > s_ec.words["CAM_X"]
+               and s_ecf.words["CAM_Y"] > s_ec.words["CAM_Y"]
+               and s_off.words["CAM_X"] == 640 and s_off.words["CAM_Y"] == 640
+               and s_off.words["CUR_X"] == 800 and s_off.words["CUR_Y"] == 752
+               and s_off.words["RESTARTS"] == 0)
+    return [
+        (kbd_ok and play_ok,
+         "Kakave+ mouse playfield: arrows scroll map only, free cursor (0 cam drag), LB=A & RB=B",
+         f"arr_cam={s_arr.words['CAM_X']} mov=({s_mov.words['CAM_X']},{s_mov.words['CAM_Y']},"
+         f"cur={s_mov.words['CUR_X']},{s_mov.words['CUR_Y']}) "
+         f"sel={s_sel.words['SELECTED']}->{s_des.words['SELECTED']} "
+         f"ord=({s_ord.w('u',0,'U_GOALX')},{s_ord.w('u',0,'U_GOALY')}) "
+         f"mod={s_mop.words['MENU_OPEN']}->{s_mcl.words['MENU_OPEN']}"),
+        (rad_ok,
+         "Kakave+ mouse HUD/radar: exact 13-px XOR '+' crosshair, online & empty no-Outpost click-jump, RADAR OFF blocks click",
+         f"lhud=({s_lhud.words['HCUR_X']},{s_lhud.words['HCUR_Y']},k={s_lhud.words['CUR_KIND']:04x}) "
+         f"plus={len(diff_rad)}/{len(exp_plus)}(exact={diff_rad==exp_plus}) "
+         f"jump=({s_rjmp.words['CAM_X']},{s_rjmp.words['CAM_Y']}) "
+         f"empty=(brd={emp_brd}/252,vp={len(emp_yel)}/{len(exp_vp)},bld={len(emp_wht)}/{len(exp_bld)},oth={emp_other},"
+         f"ejmp=({s_ejmp.words['CAM_X']},{s_ejmp.words['CAM_Y']}),roff=({s_roff.words['MM_ACTIVE']},{s_roff.words['CAM_X']},{s_roff.words['CAM_Y']})) "
+         f"back=(h={s_back.words['HCUR_X']:04x},k={s_back.words['CUR_KIND']},rs={s_back.words['RESTARTS']})"),
+        (edge_ok,
+         "Kakave+ mouse edge scroll: 4-px L/R/U/D/corner scroll + SHIFT fast pan, idle inside margin & when OFF",
+         f"in=({s_in1.words['CAM_X']},{s_in1.words['CAM_Y']};{s_in2.words['CAM_X']},{s_in2.words['CAM_Y']}) "
+         f"L={s_el.words['CAM_X']} R={s_er.words['CAM_X']} U={s_eu.words['CAM_Y']} D={s_ed.words['CAM_Y']} "
+         f"BR=({s_ec.words['CAM_X']},{s_ec.words['CAM_Y']})->SHIFT({s_ecf.words['CAM_X']},{s_ecf.words['CAM_Y']}) "
+         f"off=({s_off.words['CAM_X']},{s_off.words['CAM_Y']},rs={s_off.words['RESTARTS']})"),
+    ]
+
+
 SCENARIOS_M9 = [enemy_attacks, retaliation,
                 infantry_under_building, hflip_and_muzzle_regressions,
                 carryall_pad_regressions, deviation_regressions,
@@ -2209,7 +2526,7 @@ SCENARIOS_M9 = [enemy_attacks, retaliation,
                 round4_combat_ai_regressions, round4_move_econ_prod_ppu_regressions,
                 round5_combat_ai_regressions, round5_econ_carry_prod_regressions,
                 round6_combat_ai_regressions, round6_econ_carry_ui_regressions,
-                round7_regressions, round8_regressions]
+                round7_regressions, round8_regressions, mouse_control_and_radar]
 SCENARIOS_M5 = [round_mountain, routes_match_model]
 SCENARIOS_FULL = [full_pool_fight, full_pool_reinf, blocked_factory]
 SCENARIOS = SCENARIOS_M9 + SCENARIOS_M5 + SCENARIOS_FULL

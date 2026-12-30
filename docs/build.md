@@ -189,15 +189,16 @@ installed on the host.
   suppression, mid-step `AF_HLD` convoy hold without overshoot, and
   `AI_HUNT`/`AG_HOME`/`WORM_TICK` stale route clearing).
   `tools/verify_build.py` boots headless (ROM menu + RT-11
-  preamble) and runs **114 live checks**: M4 Front End flow, art & `VERSION`
-  ink, Options GRB↔RGB palette toggle & Redefine Keys, Battle Pause text-modal
+  preamble) and runs **116 live checks**: M4 Front End flow, art & `VERSION`
+  ink, Options GRB↔RGB palette toggle, `MOUSE: OFF/ON` toggle & Redefine Keys, Battle Pause text-modal
   (incl. `RADAR: ON/OFF`), `RESTARTS==0`, `AY_FOUND==3`, spawn counts,
   cursor/selection/move/attack, S3–S10 model cross-checks, Mission 1 Concrete
   Slab & connectivity, 2-step placement exit, status-bar hover health (incl.
   `Y=0` unit regression), modal prices, dead-selection & destroyed-Refinery
   cleanup, M1/M2/Harkonnen M1/64×64 M9 streaming & mechanics (Barracks,
   HeavyFactory, Spice Blooms, Rocket Turret, Turret rubble, timed `REINF`,
-  Sandworm swallow & Death Hand immunity, 64×64 Carryall flight, MCV deploy,
+  Sandworm swallow & Death Hand immunity, 64×64 Carryall flight, `MAX_STRUCT==73`
+  full-cap placement & 74th-slot refusal, MCV deploy,
   structure & Repair Facility repair, Palace superweapons, Starport CHOAM &
   Frigate, AI rebuild/repair/Palace, 64×64 minimap, Double Fire, Sonic Tank,
   Deviator, infantry crushing, partial `Slab4`, slab HP, upgrades, Carryall
@@ -206,12 +207,12 @@ installed on the host.
   WAV & unpaused battle mute silence, gap2 window-tile dump (11,853 words),
   pixel snapshots A/B/C vs host composite (**100.00%**), and loop-rate gate
   (`>= 20 Hz` M1 / `>= 14 Hz` M9 radar ON).
-- `make test` — `tools/test_all.py` (**176 checks**): 10 static checks across
+- `make test` — `tools/test_all.py` (**182 checks**): 10 static checks across
   all 27 missions, all 6 merged sprite packs, all 194 tiny-LZ tiles, all 27
   briefings, all 29 passwords, `snd_static.bin` + 4 songs at 1.7734 MHz,
   `symaddr`/`rt11fs`/`savlink`/`artlib`/`tut_gen`/`fe_gen`/host-model invariants, and
-  binary/reloc caps; 15 `test_emu.py` emulator/debugger/MCP/GUI/client/no-`trace.log`
-  checks (`--selftest` honours `TMPDIR`); and the 151 live checks above, all
+  binary/reloc caps; 16 `test_emu.py` emulator/debugger/MCP/GUI/client/no-`trace.log`
+  checks (`--selftest` honours `TMPDIR`); and the 156 live checks above, all
   three live suites running concurrently.
 - `make shot` — headless screenshot of the Title screen (`tmp/run-title.png`).
 

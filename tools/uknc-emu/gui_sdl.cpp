@@ -1773,10 +1773,34 @@ int RunGuiSdl(UkncCore& core, CommandInterpreter& interp, ControlSocketServer& s
     core.SetBreakpointsActive(true);
 
     bool prevRunning = core.IsRunning();
+    bool prevMouseEn = core.MouseEnabled();
+    bool mouseCaptured = false;
+    bool mouseBtnL = false;
+    bool mouseBtnR = false;
+    SDL_Rect screenDst{0, showMenus ? 22 : 0, winW, std::max(1, winH - (showMenus ? 22 : 0))};
+
     auto updateWindowTitle = [&]() {
-        sdl.SetWindowTitle(mainWin, core.IsRunning()
-            ? "UKNC-EMU (MS-0511)"
-            : "UKNC-EMU (MS-0511) [PAUSED - F12/F9 to resume]");
+        if (!core.IsRunning()) {
+            sdl.SetWindowTitle(mainWin, "UKNC-EMU (MS-0511) [PAUSED - F12/F9 to resume]");
+        } else if (mouseCaptured) {
+            sdl.SetWindowTitle(mainWin, "UKNC-EMU (MS-0511) [MOUSE CAPTURED - Middle-Click / Alt+G to release]");
+        } else if (core.MouseEnabled()) {
+            sdl.SetWindowTitle(mainWin, "UKNC-EMU (MS-0511) [Mouse ON (177400) - click screen to capture]");
+        } else {
+            sdl.SetWindowTitle(mainWin, "UKNC-EMU (MS-0511)");
+        }
+    };
+    auto setMouseCapture = [&](bool cap) {
+        if (cap && (!core.MouseEnabled() || !core.IsRunning())) cap = false;
+        if (cap == mouseCaptured) return;
+        mouseCaptured = cap;
+        if (sdl.SetRelativeMouseMode)
+            sdl.SetRelativeMouseMode(cap ? 1 : 0);
+        if (!cap && (mouseBtnL || mouseBtnR)) {
+            mouseBtnL = mouseBtnR = false;
+            core.MouseMove(0, 0, false, false);
+        }
+        updateWindowTitle();
     };
     updateWindowTitle();
 
@@ -1822,7 +1846,10 @@ int RunGuiSdl(UkncCore& core, CommandInterpreter& interp, ControlSocketServer& s
 
         // Image picker lives in the main window's ImGui overlay so it can never
         // end up hidden behind the main window or a standalone tool window.
-        if (ui.pickerOpen && !pickerWasOpen) sdl.RaiseWindow(mainWin);
+        if (ui.pickerOpen && !pickerWasOpen) {
+            setMouseCapture(false);
+            sdl.RaiseWindow(mainWin);
+        }
         if (!ui.pickerOpen && pickerWasOpen) {
             if (ui.pickerReturnDrives && ui.wantDrives && drvWin.IsOpen())
                 drvWin.RequestRaise();
@@ -1859,6 +1886,10 @@ int RunGuiSdl(UkncCore& core, CommandInterpreter& interp, ControlSocketServer& s
             else if (ev.type == kSDL_MOUSEBUTTONDOWN || ev.type == kSDL_MOUSEBUTTONUP) evWinId = ev.button.windowID;
             else if (ev.type == kSDL_MOUSEWHEEL) evWinId = ev.wheel.windowID;
 
+            if (ev.type == kSDL_WINDOWEVENT && ev.window.event == kSDL_WINDOWEVENT_FOCUS_LOST) {
+                if (evWinId == mainWinId) setMouseCapture(false);
+                continue;
+            }
             if (ev.type == kSDL_WINDOWEVENT && ev.window.event == kSDL_WINDOWEVENT_CLOSE) {
                 if (evWinId == mainWinId) { quit = true; break; }
 #ifdef UKNC_HAS_IMGUI
@@ -1868,6 +1899,32 @@ int RunGuiSdl(UkncCore& core, CommandInterpreter& interp, ControlSocketServer& s
                 else if (drvWin.IsOpen() && evWinId == drvWin.id) ui.wantDrives = false;
                 else if (dlistWin.IsOpen() && evWinId == dlistWin.id) ui.wantDlist = false;
 #endif
+                continue;
+            }
+
+            // Route captured mouse motion/buttons straight to Kakave+ PPU port 0177400
+            bool isMouseEv = (ev.type == kSDL_MOUSEMOTION ||
+                              ev.type == kSDL_MOUSEBUTTONDOWN ||
+                              ev.type == kSDL_MOUSEBUTTONUP);
+            if (isMouseEv && evWinId == mainWinId && mouseCaptured) {
+                if (ev.type == kSDL_MOUSEMOTION) {
+                    if (ev.motion.xrel != 0 || ev.motion.yrel != 0)
+                        core.MouseMove((int16_t)ev.motion.xrel, (int16_t)ev.motion.yrel, mouseBtnL, mouseBtnR);
+                } else if (ev.type == kSDL_MOUSEBUTTONDOWN) {
+                    if (ev.button.button == 2) {
+                        setMouseCapture(false); // middle-click releases capture
+                    } else if (ev.button.button == 1 || ev.button.button == 3) {
+                        if (ev.button.button == 1) mouseBtnL = true;
+                        else mouseBtnR = true;
+                        core.MouseMove(0, 0, mouseBtnL, mouseBtnR);
+                    }
+                } else if (ev.type == kSDL_MOUSEBUTTONUP) {
+                    if (ev.button.button == 1 || ev.button.button == 3) {
+                        if (ev.button.button == 1) mouseBtnL = false;
+                        else mouseBtnR = false;
+                        core.MouseMove(0, 0, mouseBtnL, mouseBtnR);
+                    }
+                }
                 continue;
             }
 
@@ -1882,6 +1939,27 @@ int RunGuiSdl(UkncCore& core, CommandInterpreter& interp, ControlSocketServer& s
             if (targetCtx) FeedImGuiEvent(targetCtx, ev);
 #endif
 
+            // Left-click inside the UKNC screen area captures mouse when Kakave+ Mouse is ON
+            if (ev.type == kSDL_MOUSEBUTTONDOWN && ev.button.button == 1 &&
+                evWinId == mainWinId && !mouseCaptured &&
+                core.MouseEnabled() && core.IsRunning()) {
+                bool uiWantsMouse = false;
+#ifdef UKNC_HAS_IMGUI
+                if (ui.pickerOpen) uiWantsMouse = true;
+                else if (showMenus) {
+                    ImGui::SetCurrentContext(mainCtx);
+                    if (mainIo.WantCaptureMouse) uiWantsMouse = true;
+                }
+#endif
+                int cx = ev.button.x, cy = ev.button.y;
+                if (!uiWantsMouse &&
+                    cx >= screenDst.x && cx < screenDst.x + screenDst.w &&
+                    cy >= screenDst.y && cy < screenDst.y + screenDst.h) {
+                    setMouseCapture(true);
+                    continue;
+                }
+            }
+
             if (ev.type == kSDL_KEYDOWN || ev.type == kSDL_KEYUP) {
                 bool down = (ev.type == kSDL_KEYDOWN);
                 int sc = ev.key.keysym.scancode;
@@ -1891,14 +1969,29 @@ int RunGuiSdl(UkncCore& core, CommandInterpreter& interp, ControlSocketServer& s
                 bool alt = (mod & (kSDL_KMOD_LALT | kSDL_KMOD_RALT)) != 0;
 
                 if (down && !ev.key.repeat) {
-                    if (sc == 58) { toggleMenus(); continue; } // F1
+                    if (mouseCaptured && ctrl && alt && (sc == 224 || sc == 226 || sc == 228 || sc == 230)) {
+                        setMouseCapture(false);
+                        continue;
+                    } // Ctrl+Alt releases mouse capture
+                    if (alt && sc == 10 && mouseCaptured) { setMouseCapture(false); continue; } // Alt+G
+                    if (alt && sc == 16) { // Alt+M toggles Kakave+ Mouse on/off
+                        bool next = !core.MouseEnabled();
+                        core.SetMouse(next);
+                        if (!next) setMouseCapture(false);
+                        updateWindowTitle();
+                        continue;
+                    }
+                    if (sc == 58) { setMouseCapture(false); toggleMenus(); continue; } // F1
                     if (alt && sc == 19) { SetPaletteLayout(g_paletteGRB ? "rgb" : "grb"); continue; } // Alt+P
                     if (sc == 62) { mkdir("tmp", 0755); core.SaveState("tmp/quicksave.uknc"); continue; } // F5
                     if (sc == 63) { core.LoadState("tmp/quicksave.uknc"); continue; } // F6
                     if (sc == 66) { core.SetBreakpointsActive(!shift); core.SetRunning(true); continue; } // F9
                     if (sc == 69) {
                         if (ctrl) { mkdir("tmp", 0755); core.SaveScreenshotPNG("tmp/uknc_shot.png"); }
-                        else core.SetRunning(!core.IsRunning());
+                        else {
+                            if (core.IsRunning()) setMouseCapture(false);
+                            core.SetRunning(!core.IsRunning());
+                        }
                         continue;
                     } // F12 (toggle pause/resume)
 #ifdef UKNC_HAS_IMGUI
@@ -1989,8 +2082,10 @@ int RunGuiSdl(UkncCore& core, CommandInterpreter& interp, ControlSocketServer& s
             }
             nextFrameMs = nowMs + kFrameMs;
         }
-        if (core.IsRunning() != prevRunning) {
+        if (core.IsRunning() != prevRunning || core.MouseEnabled() != prevMouseEn) {
             prevRunning = core.IsRunning();
+            prevMouseEn = core.MouseEnabled();
+            if (!prevRunning || !prevMouseEn) setMouseCapture(false);
             updateWindowTitle();
         }
 
@@ -2019,6 +2114,7 @@ int RunGuiSdl(UkncCore& core, CommandInterpreter& interp, ControlSocketServer& s
             dstH = std::max(1, (int)std::lround(kAspectH * sc));
         }
         SDL_Rect dst{(availW - dstW) / 2, topBar + (availH - dstH) / 2, dstW, dstH};
+        screenDst = dst;
 
         // At exact integer multiples of 640x288 (e.g. 1920x1440 = 3x5, 3840x2880 = 6x10),
         // blit directly with zero filtering; at other sizes, optionally run 2-pass sharp bilinear.
@@ -2147,6 +2243,14 @@ int RunGuiSdl(UkncCore& core, CommandInterpreter& interp, ControlSocketServer& s
                     if (ImGui::MenuItem("Aberrant 3xAY Sound", nullptr, &ay)) core.SetSoundAY(ay);
                     bool snd = core.SoundEnabled();
                     if (ImGui::MenuItem("Speaker Sound", nullptr, &snd)) core.SetSoundEnabled(snd);
+                    bool mou = core.MouseEnabled();
+                    if (ImGui::MenuItem("Kakave+ Mouse (PPU 177400)", "Alt+M", &mou)) {
+                        core.SetMouse(mou);
+                        if (!mou) setMouseCapture(false);
+                        updateWindowTitle();
+                    }
+                    if (ImGui::MenuItem("Capture Mouse", "Alt+G", mouseCaptured, core.MouseEnabled() && core.IsRunning()))
+                        setMouseCapture(!mouseCaptured);
                     if (ImGui::MenuItem(g_paletteGRB ? "Palette: GRB (hardware)" : "Palette: RGB", "Alt+P"))
                         SetPaletteLayout(g_paletteGRB ? "rgb" : "grb");
                     ImGui::EndMenu();
@@ -2187,10 +2291,11 @@ int RunGuiSdl(UkncCore& core, CommandInterpreter& interp, ControlSocketServer& s
                 }
 
                 ImGui::Separator();
-                ImGui::Text("%s | %s | AY:%s | FDD:%s%s",
+                ImGui::Text("%s | %s | AY:%s | MOU:%s | FDD:%s%s",
                             core.IsRunning() ? "RUN" : "PAUSE",
                             g_paletteGRB ? "GRB" : "RGB",
                             core.SoundAYEnabled() ? "ON" : "OFF",
+                            core.MouseEnabled() ? (mouseCaptured ? "CAP" : "ON") : "OFF",
                             core.Board()->IsFloppyEngineOn() ? "BUSY" : "idle",
                             sock.Active() ? " | SOCK" : "");
                 ImGui::EndMainMenuBar();
@@ -2246,6 +2351,8 @@ int RunGuiSdl(UkncCore& core, CommandInterpreter& interp, ControlSocketServer& s
         }
     }
 
+    if (mouseCaptured && sdl.SetRelativeMouseMode)
+        sdl.SetRelativeMouseMode(0);
 #ifdef UKNC_HAS_IMGUI
     sdl.StopTextInput();
     dbgWin.Close(sdl);

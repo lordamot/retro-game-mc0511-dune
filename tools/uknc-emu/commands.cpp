@@ -172,6 +172,7 @@ std::string CommandInterpreter::BuildStatusJson() const
        << ",\"palette\":\"" << GetPaletteLayoutName() << "\""
        << ",\"ay\":" << (m_core.SoundAYEnabled() ? "true" : "false")
        << ",\"sound\":" << (m_core.SoundEnabled() ? "true" : "false")
+       << ",\"mouse\":" << (m_core.MouseEnabled() ? "true" : "false")
        << ",\"strict_hw\":" << (strictHw ? "true" : "false")
        << ",\"realhw\":{\"ram0_rom\":" << rhs.ram0RomReads
        << ",\"double_bto\":" << rhs.doubleBtoHalts
@@ -267,7 +268,7 @@ CommandResult CommandInterpreter::ExecuteLine(const std::string& rawLine)
             << "               m [ADDR] [bytes|hex|nochars] | ms ADDR=VAL [bytes] | find [space] ...\n"
             << "               peekcpu/pokecpu/dumpcpu/loadcpu | peekppu/pokeppu/dumpppu | peekw/pokew/dump | peekrom/dumprom | peekcart | ppuport | memsave\n"
             << "  Peripherals: disk1..4 attach|detach | hdd1..2 attach|detach | cart1..2 attach|detach | rom load FILE\n"
-            << "               ay on|off | sound on|off | covox on|off | palette grb|rgb | realhw [reset] | wav FILE | wavclose | mouse DX DY L R\n"
+            << "               ay on|off | sound on|off | covox on|off | palette grb|rgb | realhw [reset] | wav FILE | wavclose | mouse [on|off | DX DY L R]\n"
             << "  Keyboard:    k/kd/ku KEY | k MOD+KEY | press OCTAL [HOLD] | keydown/keyup OCTAL\n"
             << "  Inspect:     screenshot/screen [FILE|-] | screentext [FILE] | dlist [START] [N] | chan | timer | i [floppy|hdd] | devices | describe DEV\n"
             << "  State/Meta:  statesave FILE | stateload FILE | sym load FILE | sym NAME|ADDR | t [FLAGS] | tc | json on|off | status | quit\n";
@@ -303,6 +304,7 @@ CommandResult CommandInterpreter::ExecuteLine(const std::string& rawLine)
                 << " uptime=" << m_core.UptimeSeconds() << "s"
                 << " palette=" << GetPaletteLayoutName()
                 << " ay=" << (m_core.SoundAYEnabled() ? "on" : "off")
+                << " mouse=" << (m_core.MouseEnabled() ? "on" : "off")
                 << " last_stop=" << StopReasonName(lr.reason) << "\n";
         }
     }
@@ -1143,9 +1145,26 @@ CommandResult CommandInterpreter::ExecuteLine(const std::string& rawLine)
             else m_core.PressKey(sc, hold, 3);
         }
     }
-    else if (cmd == "mouse" && tok.size() >= 5) {
-        m_core.MouseMove((int16_t)atoi(tok[1].c_str()), (int16_t)atoi(tok[2].c_str()),
-                         atoi(tok[3].c_str()) != 0, atoi(tok[4].c_str()) != 0);
+    else if (cmd == "mouse") {
+        if (tok.size() == 1) {
+            out << "mouse: " << (m_core.MouseEnabled() ? "on (kakave+ 177400)" : "off") << "\n";
+        } else if (tok.size() == 2) {
+            std::string v = Lower(tok[1]);
+            if (v == "on" || v == "1" || v == "true") {
+                m_core.SetMouse(true);
+                out << "mouse: on (177400)\n";
+            } else if (v == "off" || v == "0" || v == "false") {
+                m_core.SetMouse(false);
+                out << "mouse: off\n";
+            } else {
+                return fail("usage: mouse [on|off | DX DY L R]");
+            }
+        } else if (tok.size() >= 5) {
+            m_core.MouseMove((int16_t)atoi(tok[1].c_str()), (int16_t)atoi(tok[2].c_str()),
+                             atoi(tok[3].c_str()) != 0, atoi(tok[4].c_str()) != 0);
+        } else {
+            return fail("usage: mouse [on|off | DX DY L R]");
+        }
     }
     // ---- Floppy, HDD, Cartridges ----------------------------------------
     else if (cmd.size() == 5 && cmd.rfind("disk", 0) == 0 && cmd[4] >= '1' && cmd[4] <= '4') {
@@ -1346,6 +1365,7 @@ CommandResult CommandInterpreter::ExecuteLine(const std::string& rawLine)
             }
             out << "  sound: " << (m_core.SoundEnabled() ? "on" : "off")
                 << "  ay3: " << (m_core.SoundAYEnabled() ? "on" : "off")
+                << "  mouse: " << (m_core.MouseEnabled() ? "on (177400)" : "off")
                 << "  palette: " << GetPaletteLayoutName() << "\n";
         }
     }
@@ -1356,6 +1376,7 @@ CommandResult CommandInterpreter::ExecuteLine(const std::string& rawLine)
             << "hdd     IDE/WD hard drive controller (2 drives: hdd1..hdd2)\n"
             << "cart    ROM cartridge slots (cart1..cart2, 24 KB each)\n"
             << "ay      Aberrant 3xAY-3-8910 sound module (177360/62/64)\n"
+            << "mouse   Kakave+ PS/2 mouse adapter (PPU 177400)\n"
             << "chan    CPU<->PPU inter-processor channels (K0..K2)\n"
             << "timer   PPU programmable timer\n"
             << "video   3-plane 640x288 display processor (line table @ 000270)\n"
@@ -1379,6 +1400,9 @@ CommandResult CommandInterpreter::ExecuteLine(const std::string& rawLine)
         else if (dev == "ay") {
             out << "device=ay enabled=" << (m_core.SoundAYEnabled() ? "on" : "off")
                 << " ports=177360,177362,177364 commands=[ay on|off]\n";
+        } else if (dev == "mouse") {
+            out << "device=mouse enabled=" << (m_core.MouseEnabled() ? "on" : "off")
+                << " port=177400 protocol=kakave+v3.6 commands=[mouse on|off, mouse DX DY L R]\n";
         } else if (dev == "kbd") {
             char buf[64];
             snprintf(buf, sizeof(buf), "device=kbd scanned_key=%06o commands=[k, kd, ku, press]\n",

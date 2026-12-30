@@ -21,7 +21,12 @@
 MM_SEND:
 	CALL	PP_WAIT
 	MOV	R0,MM_ARG
-	MOV	#7,R0
+	TST	R0			; mode 0 (clear) or 2 (draw) writes MM_VRAM
+	BEQ	1$
+	CMP	R0,#2
+	BNE	2$
+1$:	CALL	HCUR_ERASE		; clear HUD crosshair before PPU writes radar
+2$:	MOV	#7,R0
 	JMP	SEND_PP_R0
 
 ; MM_EXEC - synchronous COMMAND_15 dispatch (used for initial full scan).
@@ -60,43 +65,35 @@ MM_MARK_Y:
 9$:	RETURN
 
 ; MM_CHECK_STATE - sync MM_ACTIVE / MM_ONLINE from MM_OPT, Outpost
-; (H_BUILTH bit 2 = type 18), and player power balance.  Clears radar box
-; on 1->0 and runs one full WIN_MM_BASE scan on online 0->1.  Clobbers R0-R5.
+; (H_BUILTH bit 2 = type 18), and player power balance.  While MM_OPT != 0,
+; MM_ACTIVE is always 1 (showing an empty black-square minimap with yellow
+; viewport frame & red border when no Outpost or low power, and full 7-col
+; radar when Outpost is built & powered).  Clears radar box on MM_OPT 1->0
+; and runs one full WIN_MM_BASE scan on online 0->1.  Clobbers R0-R5.
 MM_CHECK_STATE:
 	TST	MM_OPT
 	BNE	1$
 	TST	MM_ACTIVE
 	BEQ	MCS_RT			; Radar OFF & already off: skip all work
-	BR	MCS_OFF			; 1 -> 0: clear HUD radar box once
-1$:	MOVB	MIS_HEADER+10.,R1
-	CALL	HOUSE_OF		; R4 = player house record (clobbers R2,R3!)
-	CLR	R2			; R2 = wanted MM_ACTIVE
-	CLR	R3			; R3 = wanted MM_ONLINE
-	BIT	#4,H_BUILTH(R4)		; bit 18 (Outpost) built?
-	BEQ	MCS_CMP
-	MOV	#1,R2			; Outpost present -> show minimap
-	MOV	H_POWERPROD(R4),R0
-	CMP	R0,H_POWERUSE(R4)
-	BLT	MCS_CMP			; low power -> offline (red border)
-	MOV	#1,R3			; powered -> online (full tactical map)
-MCS_CMP:
-	CMP	R2,MM_ACTIVE
-	BEQ	MCS_SA
-	TST	R2
-	BNE	MCS_ON
-MCS_OFF:
 	CLR	MM_ACTIVE
 	CLR	MM_ONLINE
 	CLR	R0			; mode 0: clear 64x64 HUD radar box
 	BR	MM_SEND
-MCS_ON:
-	MOV	#1,MM_ACTIVE
-	BR	MCS_SET
-MCS_SA:	TST	R2
-	BEQ	MCS_RT
+1$:	MOVB	MIS_HEADER+10.,R1
+	CALL	HOUSE_OF		; R4 = player house record (clobbers R2,R3!)
+	CLR	R3			; R3 = wanted MM_ONLINE (0 = empty/offline)
+	BIT	#4,H_BUILTH(R4)		; bit 18 (Outpost) built?
+	BEQ	MCS_CMP
+	MOV	H_POWERPROD(R4),R0
+	CMP	R0,H_POWERUSE(R4)
+	BLT	MCS_CMP			; low power -> offline (empty + red border)
+	INC	R3			; powered Outpost -> online (full tactical map)
+MCS_CMP:
+	TST	MM_ACTIVE
+	BEQ	MCS_ON
 	CMP	R3,MM_ONLINE
 	BEQ	MCS_RT
-MCS_SET:
+MCS_ON:	MOV	#1,MM_ACTIVE
 	MOV	R3,MM_ONLINE
 	MOV	#1,MM_FORCE
 	TST	R3
@@ -111,25 +108,20 @@ MM_SCAN_ALL:
 MCS_RT:	RETURN
 
 ; MM_FRAME - called at end of VIEW_UPDATE (after SCROLL_SET).
-; Updates radar state, triggers an async full radar redraw every 32 ticks
-; (or every 8 ticks online when camera moved / dirty rows were scanned),
-; and scans at most 1 dirty row per non-draw tick so heavy fog exploration
-; can never starve radar redraws.  Zero PPU work on clean idle ticks!
+; Updates radar state: when active & online, triggers an async full radar
+; redraw every 32 ticks (or every 8 ticks on scroll/dirty) and scans at most
+; 1 dirty row per non-draw tick; when active & offline/no-Outpost, redraws
+; only on state/click/structure force or when camera crosses a 32-px tile
+; (0 idle work!).
 MM_FRAME:
 	CALL	MM_CHECK_STATE
 	TST	MM_ACTIVE
 	BEQ	MF_RT
 	TST	MM_FORCE
 	BNE	MF_DRW
-	BIT	#37,FRAME_CNT		; periodic sweep every 32 ticks (~1 Hz)
-	BEQ	MF_DRW
-	TST	MM_ONLINE
-	BEQ	MF_RT			; offline: skip scroll & dirty-row work
-	BIT	#7,FRAME_CNT		; responsive 8-tick check on scroll/dirty
+	BIT	#7,FRAME_CNT		; responsive 8-tick check on scroll/dirty/sweep
 	BNE	MF_SCAN
-	TST	MM_NEED_DRW
-	BNE	MF_DRW
-	MOV	CAM_X,R0		; only redraw radar when camera crosses a 32-px tile
+	MOV	CAM_X,R0		; redraw radar when camera crosses a 32-px tile
 	MOV	MM_CAM_X,R1
 	XOR	R1,R0
 	MOV	CAM_Y,R1
@@ -138,7 +130,15 @@ MM_FRAME:
 	BIS	R1,R0
 	BIT	#177740,R0
 	BNE	MF_DRW
+	TST	MM_ONLINE		; offline/no-Outpost: 0 idle redraws (STORAGE_RECOUNT forces!)
+	BEQ	MF_RT
+	BIT	#37,FRAME_CNT		; online periodic sweep every 32 ticks (~1 Hz)
+	BEQ	MF_DRW
+	TST	MM_NEED_DRW
+	BNE	MF_DRW
 MF_SCAN:
+	TST	MM_ONLINE		; offline/no-Outpost: skip terrain scanning
+	BEQ	MF_RT
 	; Pop lowest set dirty-row bit from MM_RMASK (0..63), if any
 	CLR	R1
 1$:	MOVB	MM_RMASK(R1),R2

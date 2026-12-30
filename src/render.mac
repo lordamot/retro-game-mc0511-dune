@@ -330,7 +330,7 @@ VIEW_FILL:	CMP	FX0,FX1
 
 ; ---- the dirty list -----------------------------------------------------
 
-DIRTY_MAX = 7.
+DIRTY_MAX = 5.
 DIRTY_N:	.WORD	0
 DIRTY_L:	.BLKW	4*DIRTY_MAX	; x0, y0, x1, y1 per entry
 
@@ -399,20 +399,22 @@ DIRTY_FLUSH:	TST	DIRTY_N
 		RETURN
 
 ; CLIP_FILL - clip FX0..FX1 x FY0..FY1 to the painted rectangle DL..DR x
-; DT..DB so a dirty mark never paints outside the canvas.  Clobbers R0.
-CLIP_FILL:	CMP	FX0,DL
-		BGE	1$
-		MOV	DL,FX0
-1$:		CMP	FX1,DR
-		BLE	2$
-		MOV	DR,FX1
-2$:		CMP	FY0,DT
-		BGE	3$
-		MOV	DT,FY0
-3$:		CMP	FY1,DB
-		BLE	4$
-		MOV	DB,FY1
-4$:		RETURN
+; DT..DB so a dirty mark never paints outside the canvas.  Clobbers R0-R2.
+CLIP_FILL:	MOV	#FX0,R0
+		MOV	#DL,R1
+		MOV	#2,R2
+1$:		CMP	(R0),(R1)
+		BGE	2$
+		MOV	(R1),(R0)
+2$:		TST	(R0)+
+		TST	(R1)+
+		CMP	(R0),(R1)
+		BLE	3$
+		MOV	(R1),(R0)
+3$:		TST	(R0)+
+		TST	(R1)+
+		SOB	R2,1$
+		RETURN
 
 ; ---- the camera ---------------------------------------------------------
 
@@ -485,7 +487,6 @@ VIEW_UPDATE:	MOV	#-1,TCACHE		; sim phase shares TILE_SCRATCH
 		CMP	R0,#PF_SLACK
 		BLE	6$
 5$:		CALL	TRY_HSHIFT		; 1-tile band shift (zero back-kick!)
-		TST	R0
 		BEQ	55$
 		CMP	CAM_Y,CAM_Y_A		; pure horizontal -> skip vertical diff!
 		BNE	54$
@@ -507,15 +508,11 @@ VIEW_UPDATE:	MOV	#-1,TCACHE		; sim phase shares TILE_SCRATCH
 		CMP	WT,DB
 		BLE	10$
 
-15$:		MOV	WL,FX0			; full repaint of the viewport
-		MOV	WR,FX1
-		MOV	WT,FY0
-		MOV	WB,FY1
+15$:		MOV	#FX0,R1			; full repaint of the viewport
+		CALL	VU_CPY4
 		CALL	VIEW_FILL
-		MOV	WL,DL
-		MOV	WR,DR
-		MOV	WT,DT
-		MOV	WB,DB
+		MOV	#DL,R1
+		CALL	VU_CPY4
 		CLR	HS_YPART		; full repaint filled all 32 lines of DT..DB
 		CLR	DIRTY_N			; the repaint covered everything
 		CALL	FLAG_ALL
@@ -590,6 +587,11 @@ VIEW_UPDATE:	MOV	#-1,TCACHE		; sim phase shares TILE_SCRATCH
 		CALL	SCROLL_SET
 24$:		MOV	CAM_Y,CAM_Y_A		; sync even on exact multiple-of-256 Y jumps
 		JMP	MM_FRAME		; async fixed-HUD radar update after scroll
+VU_CPY4:	MOV	#WL,R0			; copy 4-word WL..WB -> (R1)
+		MOV	#4,R2
+1$:		MOV	(R0)+,(R1)+
+		SOB	R2,1$
+		RETURN
 SCROLL_ROW_A:	.WORD	-1
 SCROLL_XB_A:	.WORD	-1
 CAM_Y_A:	.WORD	0
@@ -755,12 +757,8 @@ HS_LN:		MOV	R1,R0
 		ADD	FX0,R0
 		MOV	R0,@R3
 		MOV	#SPR_MSCRATCH,R2	; keep TCACHE warm in TILE_SCRATCH!
-		MOV	#10.,R0			; 40 words read (4x unrolled, parallel w/ PPU)
+		MOV	#20.,R0			; 40 words read (2x unrolled, parallel w/ PPU)
 HS_RD:		MOV	@R5,(R2)+
-		INC	@R3
-		MOV	@R5,(R2)+
-		INC	@R3
-		MOV	@R5,(R2)+
 		INC	@R3
 		MOV	@R5,(R2)+
 		INC	@R3
@@ -769,12 +767,8 @@ HS_RD:		MOV	@R5,(R2)+
 		ADD	FX1,R0
 		MOV	R0,@R3
 		MOV	#SPR_MSCRATCH,R2
-		MOV	#10.,R0			; 40 words write (4x unrolled)
+		MOV	#20.,R0			; 40 words write (2x unrolled)
 HS_WR:		MOV	(R2)+,@R5
-		INC	@R3
-		MOV	(R2)+,@R5
-		INC	@R3
-		MOV	(R2)+,@R5
 		INC	@R3
 		MOV	(R2)+,@R5
 		INC	@R3

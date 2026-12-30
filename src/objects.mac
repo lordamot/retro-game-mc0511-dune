@@ -12,14 +12,14 @@
 MAX_UNIT   = 36.		; all slots: U_CAP units/aircraft + U_RES projectile-only
 U_RES      = 4.		; slots no unit may take, so a full pool can still fire
 U_CAP      = MAX_UNIT-U_RES	; (the cartridge keeps projectiles in their own range)
-MAX_STRUCT = 44.		; M8/M9 start 33-34 -> 10-11 free (slot 38 tested)
-U_STRIDE   = 66.		; compact port records (S4 RAM unlock): the
-S_STRIDE   = 28.		;   cartridge offsets are remapped below, words
-H_STRIDE   = 18.		;   stay even-aligned (house fields are 9 words)
+MAX_STRUCT = 73.		; exact Mega Drive cartridge cap (M8/M9: 39-40 free slots!)
+U_STRIDE   = 56.		; compact port records (nibble-packed U_ROUTE + byte U_GOALX/Y)
+S_STRIDE   = 22.		; compact struct records (byte S_UPG/STATE/FLAGS2/OBJTYPE/BCREM)
+H_STRIDE   = 18.		; house fields (9 words)
 
 ; plane-0 art staging: DUNE.DAT is read here in 8-block chunks (4096 B) and
-; then reused as the object pool (36*66 + 44*28 + 6*18 = 3716 B) + FX_POOL
-; & counters (58 B) + MAP_FOG (512 B) = 4286 B (exact fit; CB_VARS intra-tick
+; then reused as the object pool (36*56 + 73*22 + 6*18 = 3730 B) + FX_POOL
+; & counters (58 B) + MAP_FOG (512 B) = 4300 B (exact fit; CB_VARS intra-tick
 ; scratch lives in TILE_SCRATCH+28..83).  build_dune.py asserts size.
 P0_STAGE_SZ = <MAX_UNIT*U_STRIDE>+<MAX_STRUCT*S_STRIDE>+<6*H_STRIDE>+570.
 P0_STAGE:	.BLKB	P0_STAGE_SZ
@@ -39,65 +39,63 @@ POOL_BASE:	.WORD	UNITS
 FE_DATA_DST:	.WORD	P0_STAGE+1536.
 
 ; ---- shared record offsets (unit & structure) ---------------------------
-U_GOALX   = 0			; w  unit-only: move goal square x
+U_GOALX   = 0			; b  unit-only: move goal square x (0..63)
+U_GOALY   = 1			; b  unit-only: move goal square y (0..63)
 O_TYPE    = 2			; b  type index
 O_FLAGS   = 4			; w  bit0 used, 1 allocated, 2 redraw
 				;      requested, 3 inStructure (docked
 				;      Harvester), 5 fireTwiceFlip (UF_TWICE),
 				;      9 byScenario (UF_SCEN)
-U_GOALY   = 6.			; w  unit-only: move goal square y (S_FLAGS2 in struct)
+U_DELAY   = 6.			; w  S7 unit script delay (5-tick steps)
 UF_TWICE  = 40			; O_FLAGS bit 5: firesTwice toggle (S4)
 UF_SCEN   = 1000		; O_FLAGS bit 9: scenario-spawned (S7)
 O_HOUSE   = 8.			; b  house id
-U_SEEN    = 9.			; b  S7 seenByHouses mask (free byte)
+U_SEEN    = 9.			; b  S7 seenByHouses mask (unit-only)
 O_POSY    = 10.			; w  y, 1/256 tile
 O_POSX    = 12.			; w  x, 1/256 tile
 U_ORIGIN  = 14.			; w  bullet: shooter+1; unit: home sq (ty<<6|tx)
-U_DELAY   = 16.			; w  S7 unit script delay (5-tick steps)
+U_STEPX   = 16.			; w  per-carry x offset [$78]
 O_HP      = 18.			; w  hitpoints
 
-; ---- unit-only (compact offsets; cartridge offset in brackets) ---------
-U_ROUTE   = 20.			; 16b  planned route octants [$7C]
-U_DESTY   = 36.			; w  currentDestination y [$4E], 0 between steps
-U_DESTX   = 38.			; w  currentDestination x [$50]
-U_ACTION  = 40.			; b  order id [$54] (S10)
-U_NEXTACT = 41.			; b  [$55] / Harvester: dust frame 0=off, 1..3
-U_HF      = 41.			; b  Harvester harvest dust anim (0..3)
-U_FIREDEL = 42.			; b  [$56]
-U_FACE    = 43.			; b  facing [$57]; octant = (f+16)>>5
-U_DIST    = 44.			; w  distance to destination [$58]
-U_TARGATK = 46.			; w  target ref (attack) [$5A]
-U_TARGMOV = 48.			; w  target ref (move) [$5C]
-U_AMOUNT  = 50.			; b  spice 0..100 [$5E]
-U_DEV     = 51.			; b  S4 Deviator ticks left (0..120, 0=none)
-U_REFINE  = 52.			; w  Harvester: linked Refinery (0 none)
-U_TSPD    = 54.			; b  hull turn speed [$68] (signed, 0 idle)
-U_TFACE   = 55.			; b  hull target facing [$69]
-U_SPDPT   = 56.			; b  speedPerTick [$6E]
-U_SPDREM  = 57.			; b  speedRemainder [$6F]
-U_ROUTEI  = 58.			; b  route cursor (even, adjacent to U_ROUTEN)
-U_ROUTEN  = 59.			; b  route length
-U_STEPX   = 60.			; w  per-carry x offset [$78]
-U_STEPY   = 62.			; w  per-carry y offset [$7A]
-U_SPEED   = 64.			; b  speed (whole steps) [$70]
-U_OHOUSE  = 65.			; b  S4 originalHouse before deviation
+; ---- unit-only (compact 56 B offsets; cartridge offset in brackets) -----
+U_ROUTE   = 20.			; 8b   16 x 4-bit nibble-packed route octants [$7C]
+U_DESTY   = 28.			; w  currentDestination y [$4E], 0 between steps
+U_DESTX   = 30.			; w  currentDestination x [$50]
+U_ACTION  = 32.			; b  order id [$54] (S10)
+U_NEXTACT = 33.			; b  [$55] / Harvester: dust frame 0=off, 1..3
+U_HF      = 33.			; b  Harvester harvest dust anim (0..3)
+U_FIREDEL = 34.			; b  [$56]
+U_FACE    = 35.			; b  facing [$57]; octant = (f+16)>>5
+U_DIST    = 36.			; w  distance to destination [$58]
+U_TARGATK = 38.			; w  target ref (attack) [$5A]
+U_TARGMOV = 40.			; w  target ref (move) [$5C]
+U_AMOUNT  = 42.			; b  spice 0..100 [$5E]
+U_DEV     = 43.			; b  S4 Deviator ticks left (0..120, 0=none)
+U_REFINE  = 44.			; w  Harvester: linked Refinery (0 none)
+U_TSPD    = 46.			; b  hull turn speed [$68] (signed, 0 idle)
+U_TFACE   = 47.			; b  hull target facing [$69]
+U_SPDPT   = 48.			; b  speedPerTick [$6E]
+U_SPDREM  = 49.			; b  speedRemainder [$6F]
+U_ROUTEI  = 50.			; b  route cursor (even, adjacent to U_ROUTEN)
+U_ROUTEN  = 51.			; b  route length
+U_STEPY   = 52.			; w  per-carry y offset [$7A]
+U_SPEED   = 54.			; b  speed (whole steps) [$70]
+U_OHOUSE  = 55.			; b  S4 originalHouse before deviation
 
-; ---- structure-only -----------------------------------------------------
-S_UPG     = 0			; w  M7-3 S6 upgrade level (0..3; free offset 0)
+; ---- structure-only (compact 22 B offsets) ------------------------------
+S_UPG     = 0			; b  M7-3 S6 upgrade level (0..3)
+S_STATE   = 1			; b  refinery 0 idle/1 claimed/2 docked/3 pickup;
+				;      S6 yard 0 idle/1 producing/2 ready-retry
 S_LINKED  = 3.			; b  Refinery: docked Harvester slot+1 (0 none)
-S_FLAGS2  = 6.			; w  bit0 onHold, bit1 SF_UNIT, bit2 SF_REPAIR, bit3 SF_UPG
+S_FLAGS2  = 6.			; b  bit0 onHold, bit1 SF_UNIT, bit2 SF_REPAIR, bit3 SF_UPG
 SF_UNIT   = 2
 SF_REPAIR = 4
 SF_UPG    = 10
-S_OBJTYPE = 20.			; w  build queue item (-1 none)
-S_COUNTDN = 22.			; w  build progress
-S_STATE   = 24.			; w  refinery 0 idle/1 claimed/2 docked;
-				;      S6 yard 0 idle/1 producing/2 ready-retry
-S_HPMAX   = 26.			; w  hitpoints ceiling (power balance, S5)
-S_BCREM   = 14.			; w  S6 buildCostRemainder (1/256 credits
-				;      carried between build ticks)
-S_PAID    = 16.			; w  S6 credits paid so far (the cancel
-				;      refunds it in whole, MD creditsPaid)
+S_OBJTYPE = 7.			; b  signed build queue item (-1 none, 0..26)
+S_BCREM   = 9.			; b  S6 buildCostRemainder (0..255 unsigned 1/256 cr)
+S_PAID    = 14.			; w  S6 credits paid so far (cancel refunds 100%)
+S_COUNTDN = 16.			; w  build progress / Palace recharge / Turret reload
+S_HPMAX   = 20.			; w  hitpoints ceiling (power balance, S5)
 
 ; ---- house offsets (18 B: 9 words) --------------------------------------
 H_FLAGS   = 0			; w  bit1 human, bit3 isAIActive
@@ -145,7 +143,7 @@ STRUCT_ALLOC:	MOV	#STRUCTS,R0
 		MOV	#S_STRIDE,R1
 		CALL	ENT_ALLOC
 		BEQ	1$
-		MOV	#-1,S_OBJTYPE(R0)
+		MOVB	#-1,S_OBJTYPE(R0)
 1$:		RETURN
 ENT_ALLOC:	BIT	#1,O_FLAGS(R0)
 		BEQ	2$
@@ -164,13 +162,26 @@ ENT_ALLOC:	BIT	#1,O_FLAGS(R0)
 OBJ_FREE:	BIC	#3,O_FLAGS(R0)
 		RETURN
 
-; UNIT_AT1 - R0 = slot+1 -> R0 = address.  UNIT_AT - R0 = slot -> address.
-; U_STRIDE = 66 = 64 + 2 (shift-add is ~2.3x faster than hardware MUL #66).
+; U_LIVE_VIS - R0 = unit ptr -> Z=1 (BEQ) iff active (bit 0) and not hidden/docked/carried (bit 3).
+; Preserves R0,R2-R5; clobbers R1.
+U_LIVE_VIS:	MOV	O_FLAGS(R0),R1
+		BIC	#177766,R1
+		DEC	R1
+		RETURN
+
+; POOL_U32 - load R0 = POOL_BASE, R5 = U_CAP for inline unit scans.
+POOL_U32:	MOV	POOL_BASE,R0
+		MOV	#U_CAP,R5
+		RETURN
+
+; UNIT_AT1_R1 / UNIT_AT1 - slot+1 (R1 or R0) -> R0 = address.  UNIT_AT - slot -> address.
+; U_STRIDE = 56 = 64 - 8 (shift-sub is ~2.3x faster than hardware MUL #56).
+UNIT_AT1_R1:	MOV	R1,R0
 UNIT_AT1:	DEC	R0
-UNIT_AT:	ASL	R0		; * 2
+UNIT_AT:	ASH	#3,R0		; * 8
 		MOV	R0,R1
-		ASH	#5,R1		; * 64
-		ADD	R1,R0		; * 66
+		ASH	#3,R0		; * 64
+		SUB	R1,R0		; * 56
 		ADD	#UNITS,R0
 		RETURN
 

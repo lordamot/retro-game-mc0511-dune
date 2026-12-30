@@ -36,6 +36,7 @@ Backward-compatible symlinks `bin/ukncbtl/uknc-headless` and
 - `--symbols PATH` — load MACRO-11 `.lst` symbol table (`build/dune.lst`).
 - `--palette grb|rgb` — physical MS-0511 colour wiring (`grb` default).
 - `--no-ay` / `--no-sound` — disable Aberrant 3×AY module (raises authentic Q-bus Trap 4 bus timeout on `177360/62/64`) / disable host audio output.
+- `--mouse` / `--no-mouse` — enable / disable the Kakave+ mouse adapter on PPU port `0177400`/`0177401` (default: off; when off, accesses raise authentic Q-bus Trap 4, matching Tang Nano UKNC `kakave.v`). Supports the full Kakave+ v3.6 command protocol (`0` RTC present → `0000`, `1` PS/2 ID → `00AA`, `7` firmware `"3.6"` → `3336`, other echoed) and `[dy7..1 L dx7..1 R]` signed 7-bit relative motion (PS/2 Y-up positive, saturated to `±63`, cleared on read).
 - `--strict-hw` — enforce real MS-0511 / KM1801VM2 hardware constraints: PPU direct reads and instruction fetches (`nextop`) from `120000..176777₈` (and `100000..117777₈` when `177054` bit 0 is set) always return PPU ROM (even under `177054` RAM0 mapping, distinguishing real source reads from `MOVB`/`CLRB`/`MFPS` dummy destination reads), flag `177054` writes combining RAM0 block 0 (bit 4) with cartridge bank bits `2:1` (and track/drop colliding `110000..117777₈` HDD-window RAM0 reads and writes), raise Trap 4 and double-BTO HALT (vector `0174`) on both even and odd absent-AY ports (`177360..177365₈`), track odd-address word accesses, and initialize RAM planes to `0xA5` on reset.
 - `--dirty-ram` — initialize RAM planes to `0xA5` on reset (implied by `--strict-hw`).
 - `--drop-k1 N` / `--drop-k1-vp120` — fault-inject dropped Channel K1 CPU→PPU VIRQs every `N`-th write (with optional Tang FPGA `vp1_120.v` `177066` re-arm semantics).
@@ -61,6 +62,8 @@ Backward-compatible symlinks `bin/ukncbtl/uknc-headless` and
 | `F9` / `Shift+F9` | Run with breakpoints / Run ignoring breakpoints |
 | `F12` / `Ctrl+F12` | Toggle Pause/Resume whole machine / Save colour PNG screenshot (`tmp/uknc_shot.png`) |
 | `Alt+P` | Live switch physical palette wiring (`GRB` ↔ `RGB`) |
+| `Alt+M` | Toggle Kakave+ Mouse hardware (`0177400`) On / Off |
+| `Alt+G` / Middle-Click / `Ctrl+Alt` | Release captured mouse cursor (click the UKNC screen when Mouse is ON to capture) |
 | `F2` | Toggle breakpoint at disassembly cursor (Debugger open, paused) |
 | `F4` | Run to disassembly cursor (Debugger open, paused) |
 | `F7` | Step Into 1 instruction on active processor (whole-machine time-synced) |
@@ -175,7 +178,7 @@ symbol (`SYM`, `SYM+off`, or `SYM-off`).
 - `hdd1..2 attach FILE | detach` — IDE/WD hard drives.
 - `cart1..2 attach FILE | detach` — 24 KB ROM cartridges.
 - `ay on|off`, `sound on|off`, `covox on|off`, `palette grb|rgb`, `realhw [reset]`, `wav FILE`, `wavclose`.
-- `k/kd/ku KEY`, `k MOD+KEY`, `press CODE [HOLD]`, `keydown CODE`, `keyup CODE`, `mouse DX DY L R`.
+- `k/kd/ku KEY`, `k MOD+KEY`, `press CODE [HOLD]`, `keydown CODE`, `keyup CODE`, `mouse [on|off | DX DY L R]`.
 - `screenshot [FILE|-]` / `screen [FILE|-]` — colour BMP or PNG (`-` returns in-memory PNG bytes over socket/MCP).
 - `screentext [FILE]` — KOI8-R OCR of the text screen to UTF-8.
 - `dlist [START] [COUNT]` — decode UKNC display line table (`000270`).

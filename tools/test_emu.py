@@ -68,6 +68,8 @@ def main():
                     "params": {"name": "uknc_devices", "arguments": {}}}),
         json.dumps({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
                     "params": {"name": "uknc_describe", "arguments": {"device": "ay"}}}),
+        json.dumps({"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                    "params": {"name": "uknc_describe", "arguments": {"device": "mouse"}}}),
         json.dumps({"jsonrpc": "2.0", "id": 9, "method": "no/such_method", "params": {}}),
         json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/call",
                     "params": {"name": "no_such_tool", "arguments": {}}}),
@@ -75,7 +77,7 @@ def main():
     r = subprocess.run([str(EMU), "--mcp", "--rom", str(ROM)],
                        input=mcp_in, capture_output=True, text=True, timeout=15)
     lines = [l for l in r.stdout.splitlines() if l.strip()]
-    mcp_ok = (r.returncode == 0 and len(lines) == 10)
+    mcp_ok = (r.returncode == 0 and len(lines) == 11)
     if mcp_ok:
         msgs = [json.loads(l) for l in lines]
         tools = [t["name"] for t in msgs[1]["result"]["tools"]]
@@ -86,9 +88,11 @@ def main():
                   and len(shot_img["data"]) > 1000
                   and "result" in msgs[5]
                   and "fdd" in msgs[6]["result"]["content"][0]["text"].lower()
+                  and "mouse" in msgs[6]["result"]["content"][0]["text"].lower()
                   and "177360" in msgs[7]["result"]["content"][0]["text"]
-                  and msgs[8].get("error", {}).get("code") == -32601
-                  and msgs[9].get("error", {}).get("code") == -32601)
+                  and "177400" in msgs[8]["result"]["content"][0]["text"]
+                  and msgs[9].get("error", {}).get("code") == -32601
+                  and msgs[10].get("error", {}).get("code") == -32601)
     # SIGINT must interrupt blocking stdin read cleanly (SA_RESTART disabled);
     # synchronize via ping round-trip first so sigaction & getline are guaranteed active!
     sig_p = subprocess.Popen([str(EMU), "--mcp", "--rom", str(ROM)],
@@ -588,6 +592,110 @@ def main():
             except subprocess.TimeoutExpired:
                 rproc.kill()
                 rproc.wait()
+
+        # 5b. Kakave+ mouse (PPU 0177400/0177401) hardware protocol & on/off switch checks
+        msock = td / "mouse.sock"
+        mproc = subprocess.Popen(
+            [str(EMU), "--headless", "--rom", str(ROM),
+             "--control-sock", str(msock), "--stopped", "--strict-hw", "--mouse"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            mready = uknc_emu._wait_for_sock(msock, timeout=5.0)
+            mou_ok = False
+            mou_detail = ""
+            if mready:
+                mc = uknc_emu.UkncClient(msock)
+                mst0 = mc.status()
+                mr = mc.batch([
+                    "ppu",
+                    "run 2",
+                    # Install PPU trap-4 counter at 004400 -> increments 004500 and RTI
+                    "pokeppu 000004 004400",
+                    "pokeppu 000006 000340",
+                    "pokeppu 004500 000000",
+                    "pokeppu 004530 000000",
+                    "asm ppu 004400 INC @#004500",
+                    "asm ppu 004404 RTI",
+                    "rsp=002000",
+                    "rps=000340",
+                    # With --mouse ON: cmd 7 -> 0x3336 (031466), cmd 0 -> 000000,
+                    # motion before MOVB #1 -> dummy dst read MUST NOT clear motion;
+                    # read 1 -> 0x00AA (000252), read 2 -> preserved motion (dx=+5, dy=+3 -> 003012),
+                    # read 3 -> cleared 000000, echo 012345 -> 012345
+                    "asm ppu 004100 MOV #7, @#177400",
+                    "asm ppu 004106 MOV @#177400, @#004510",
+                    "asm ppu 004114 MOV #0, @#177400",
+                    "asm ppu 004122 MOV @#177400, @#004512",
+                    "rpc=004100",
+                    "step ppu 4",
+                    "mouse 5 -3 0 0",
+                    "asm ppu 004130 MOVB #1, @#177400",
+                    "asm ppu 004136 MOV @#177400, @#004514",
+                    "asm ppu 004144 MOV @#177400, @#004516",
+                    "asm ppu 004152 MOV @#177400, @#004520",
+                    "asm ppu 004160 MOV #012345, @#177400",
+                    "asm ppu 004166 MOV @#177400, @#004522",
+                    "rpc=004130",
+                    "step ppu 6",
+                    # Saturation to +-63 (no leftover!) & buttons + odd-byte read 177401
+                    "mouse 40 40 1 1",
+                    "mouse 40 40 1 1",
+                    "asm ppu 004200 MOV @#177400, @#004524",
+                    "asm ppu 004206 MOV @#177400, @#004526",
+                    "rpc=004200",
+                    "step ppu 2",
+                    "mouse 0 1 1 0",
+                    "asm ppu 004214 MOVB @#177401, @#004530",
+                    "rpc=004214",
+                    "step ppu 1",
+                    # Switch mouse OFF live -> TST (R3) @177400 and TSTB 1(R3) @177401 raise Trap 4 (count=2)
+                    "mouse off",
+                    "asm ppu 004222 MOV #177400, R3",
+                    "asm ppu 004226 TST (R3)",
+                    "asm ppu 004230 TSTB 1(R3)",
+                    "asm ppu 004234 NOP",
+                    "rpc=004222",
+                    "step ppu 7",
+                    "peekppu 004500",
+                    "peekppu 004510",
+                    "peekppu 004512",
+                    "peekppu 004514",
+                    "peekppu 004516",
+                    "peekppu 004520",
+                    "peekppu 004522",
+                    "peekppu 004524",
+                    "peekppu 004526",
+                    "peekppu 004530",
+                    "describe mouse",
+                ])
+                mst1 = mc.status()
+                mout = mr.get("output", "")
+                mou_ok = (mst0["ok"] and mst0["status"].get("mouse") is True
+                          and mst1["ok"] and mst1["status"].get("mouse") is False
+                          and mr["ok"]
+                          and "004500 = 000002" in mout   # 2 Trap 4s after mouse off (177400 & 177401)
+                          and "004510 = 031466" in mout   # cmd 7 -> 0x3336 ("3.6")
+                          and "004512 = 000000" in mout   # cmd 0 -> 0x0000 (no RTC)
+                          and "004514 = 000252" in mout   # MOVB #1 -> 0x00AA (PS/2 mouse)
+                          and "004516 = 003012" in mout   # preserved dx=+5, dy=+3 (0x060A)
+                          and "004520 = 000000" in mout   # cleared on read
+                          and "004522 = 012345" in mout   # echo
+                          and "004524 = 101577" in mout   # sat dx=+63, dy=-63, L+R (0x837F)
+                          and "004526 = 000401" in mout   # cleared deltas, L+R still held (0x0101)
+                          and "004530 = 000377" in mout   # MOVB @#177401 -> 0xFF (dy=-1, L=1)
+                          and "enabled=off port=177400" in mout)
+                mou_detail = (f"on={mst0['status'].get('mouse')} off={mst1['status'].get('mouse')} "
+                              + " ".join(l.strip() for l in mout.splitlines() if l.startswith("peekppu")))
+                mc.send("quit")
+            check(mou_ok,
+                  "Kakave+ mouse (PPU 177400/177401: --mouse, v3.6 cmds, MOVB dummy-read guard, Y-up, +-63 sat, live off->Trap 4)",
+                  mou_detail)
+        finally:
+            try:
+                mproc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                mproc.kill()
+                mproc.wait()
 
         # 6 & 7. Live dune.dsk stress + ov_intro STOP exit (in parallel!)
         if DSK.exists() and LST.exists():

@@ -148,7 +148,7 @@ def main():
         max_u = max(max_u, nu); max_s = max(max_s, ns); max_r = max(max_r, nr)
         n_reinf_hdr = struct.unpack_from("<H", mr["reinf_bin"], 0)[0]
         n_choam_hdr = struct.unpack_from("<H", mr["choam_bin"], 0)[0]
-        if (mw != exp_w or nu > 32 or ns > 44 or nr > 16
+        if (mw != exp_w or nu > 32 or ns > sym["MAX_STRUCT"] or nr > 16
                 or n_reinf_hdr != nr or n_choam_hdr != mr["nchoam"]
                 or len(mr["yard_bin"]) > 58 or len(mr["fact_bin"]) > 70
                 or len(rr["bstamp_bin"]) > 166):
@@ -205,9 +205,9 @@ def main():
             sp_groups[skey][2] = True
         if 12 in mr["pl_units"] or 12 in mr["en_units"]:
             sp_groups[skey][3] = True
-    check(len(m_bad) == 0,
+    check(len(m_bad) == 0 and sym["MAX_STRUCT"] == 73,
           "all 27 campaign missions (H/A/O x M1..9) compile, remap & fit caps",
-          f"27/27 ok, max(u={max_u}/32, s={max_s}/44, reinf={max_r}/16)" if not m_bad else ", ".join(m_bad[:5]))
+          f"27/27 ok, max(u={max_u}/32, s={max_s}/{sym['MAX_STRUCT']}, reinf={max_r}/16)" if not m_bad else ", ".join(m_bad[:5]))
 
     # 4. All 6 shared sprite packs fit PPU bank, gap2 & SPR_POOL cap
     pool_cap = dict(build_dune.ARENA_FIELDS)["SPR_POOL"]

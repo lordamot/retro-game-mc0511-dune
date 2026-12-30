@@ -84,7 +84,9 @@ BATTLE_LOOP:	TST	DEMO_PAUSE		; host snapshot flag: freeze between
 		BEQ	123$
 		JMP	MN_MENU		; the menu owns the keys; the sim
 					; stops while it is open
-123$:		CALL	KEY_EDGE		; atomic consume of all latched press edges
+123$:		MOV	PP_MOU_X,MOU_X		; per-frame atomic mouse snapshot
+		MOV	PP_MOU_Y,MOU_Y
+		CALL	KEY_EDGE		; atomic consume of all latched press edges
 		MOV	R0,-(SP)		; keep edge bitmap across CURSOR_MOVE & FIRE
 		MOV	R0,R1			; R1 = fresh edges for arrow tap detection
 		BIS	PP_KEYS_DATA,R0		; R0 = held | fresh edges
@@ -99,7 +101,11 @@ BATTLE_LOOP:	TST	DEMO_PAUSE		; host snapshot flag: freeze between
 		BR	BL_DRAW
 14$:		BIT	#KEY_FIRE,R0
 		BEQ	20$
-		TST	PAL_TGT			; M6-3: Death Hand target-pick mode?
+		CALL	MOU_ON_HUD		; mouse on HUD/radar?
+		BCC	142$
+		CALL	MOU_HUD_CLK		; radar jump (if online & X>=256); ignore left HUD
+		BR	20$
+142$:		TST	PAL_TGT			; M6-3: Death Hand target-pick mode?
 		BEQ	145$
 		CALL	PAL_LAUNCH_DH		; Phase 3 resident (0 disk I/O)
 		BR	20$
@@ -114,7 +120,6 @@ BATTLE_LOOP:	TST	DEMO_PAUSE		; host snapshot flag: freeze between
 		CALL	HOUSE_ENSURE		; deliver Harvester via Carryall
 		BR	20$
 15$:		CALL	BUILD_START		; S6: open unified structure modal?
-		TST	R0
 		BEQ	16$
 		TST	(SP)+			; drop key-edge word
 		CALL	HUD_UPDATE		; stream ov_menu immediately
@@ -142,15 +147,22 @@ BS_DN:		CALL	HUD_UPDATE		; S10: credits/blink, S5 power, S6 bar
 		TST	LEVEL_OVER		; ov_end.bin owns BATTLE_ARENA at end
 		BNE	BL_NOFX
 		CALL	FX_TICK
-BL_NOFX:	CALL	CAM_CENTER
-BL_DRAW:	CALL	VSYNC			; blit right at VBlank / top-of-frame
-		INC	FRAME_CNT
-		MOV	LEVEL_OVER,R0		; any modal owns viewport?
+BL_NOFX:	TST	FE_OPT_MOU		; mouse mode: cursor does NOT drag camera
+		BNE	BL_DRAW
+		CALL	CAM_CENTER
+BL_DRAW:	MOV	LEVEL_OVER,R0		; any modal owns viewport?
 		BIS	PAUSE_OPEN,R0
 		BIS	MENU_OPEN,R0
+		MOV	R0,-(SP)
+		BNE	1$
+		CALL	HCUR_DRAW		; draw HUD/radar crosshair BEFORE VSYNC
+1$:		CALL	VSYNC			; blit right at VBlank / top-of-frame
+		INC	FRAME_CNT
+		TST	(SP)+
 		BNE	BL_LOOP
 		CALL	CURSOR_SYNC
 		CALL	VIEW_UPDATE
+		CALL	HCUR_DRAW		; restore crosshair if MM_SEND redrew radar
 BL_LOOP:	JMP	BATTLE_LOOP
 
 ; Unified Battle FSM clock table: (.WORD clk_ptr, divisor, handler), 0 end
@@ -253,20 +265,108 @@ MN_MENU:	CALL	BATTLE_ARENA+8.		; OVMN_KEY(R0=keys)
 MN_PDONE:	CALL	HUD_UPDATE		; draws modal / restores view + runs MENU_ACT
 		JMP	BL_DRAW
 
-; CURSOR_MOVE - R0 = held | edges, R1 = fresh edges: arrow tap moves 8 px
-; immediately (1 byte col, never jumps over a 32-px unit), then repeats every
-; 2 ticks while held (24 px/tick with C / SHIFT held for fast map panning).
-; Clobbers R0-R2.
+; MOU_ON_HUD - C=1 (BCS) iff FE_OPT_MOU != 0 and MOU_Y >= BAR_Y.  Preserves R0-R5.
+MOU_ON_HUD:
+	TST	FE_OPT_MOU
+	BEQ	1$
+	CMP	MOU_Y,#BAR_Y
+	BGE	2$
+1$:	CLC
+	RETURN
+2$:	SEC
+	RETURN
+
+; MOU_HUD_CLK - LB click on bottom HUD: if minimap active and MOU_X >= 256,
+; jump screen center to the clicked minimap position.  Clobbers R0-R2.
+MOU_HUD_CLK:
+	TST	MM_ACTIVE
+	BEQ	9$
+	MOV	MOU_X,R0
+	SUB	#256.,R0		; rx = 0..63 (<0 -> left HUD, ignore)
+	BMI	9$
+	MOV	MOU_Y,R1
+	SUB	#BAR_Y,R1		; ry = 0..63
+	MOV	#4,R2			; 32x32 map: 16 px / radar px
+	CMP	MIS_MAP_W,#32.
+	BEQ	1$
+	INC	R2			; 64x64 map: 32 px / radar px
+1$:	ASH	R2,R0
+	ASH	R2,R1
+	SUB	#144.,R0		; center viewport (160 - 16)
+	MOV	R0,CAM_X
+	SUB	#96.,R1			; center viewport (112 - 16)
+	MOV	R1,CAM_Y
+	CALL	CAM_CLAMP
+	MOV	#1,MM_FORCE		; redraw radar viewport box immediately
+	JMP	SFX_CLK
+9$:	RETURN
+
+MOU_EDGE = 4.				; screen-edge scroll margin (px)
+
+; CURSOR_MOVE - R0 = held | edges, R1 = fresh edges.
+; Keyboard mode (FE_OPT_MOU == 0): arrow tap moves 8 px immediately, then
+; repeats every 2 ticks (24 px/tick with C / SHIFT held).
+; Mouse mode (FE_OPT_MOU != 0): arrows AND screen-edge cursor position
+; (< MOU_EDGE or >= width/height - MOU_EDGE) scroll CAM_X/CAM_Y (8 px/tick,
+; 24 px/tick with C / SHIFT held), and CUR_X/CUR_Y track free mouse position
+; (MOU_X, MOU_Y) on playfield.  Clobbers R0-R3.
 CURSOR_MOVE:
+	MOV	#8.,R2			; 8-px steps match UKNC byte-column scroll
+	BIT	#KEY_JUMP,R0		; C held -> 24-px fast pan (both modes)
+	BEQ	10$
+	MOV	#24.,R2
+10$:	TST	FE_OPT_MOU
+	BEQ	CM_KBD
+	MOV	MOU_X,R1		; screen-edge scroll acts as arrow keys
+	CMP	R1,#MOU_EDGE
+	BGE	11$
+	BIS	#KEY_LEFT,R0
+11$:	CMP	R1,#320.-MOU_EDGE
+	BLT	12$
+	BIS	#KEY_RIGHT,R0
+12$:	MOV	MOU_Y,R1
+	CMP	R1,#MOU_EDGE
+	BGE	13$
+	BIS	#KEY_UP,R0
+13$:	CMP	R1,#SCR_H-MOU_EDGE
+	BLT	14$
+	BIS	#KEY_DOWN,R0
+14$:	MOV	#CAM_X,R3
 	BIT	#<KEY_UP+KEY_DOWN+KEY_LEFT+KEY_RIGHT>,R0
+	BEQ	CM_MSYNC
+	CALL	CM_APPLY		; preserves R1 (MOU_Y), R3 (#CAM_X)
+	CALL	CAM_CLAMP		; preserves R1 (MOU_Y), R3 (#CAM_X)
+CM_MSYNC:
+	CMP	R1,#BAR_Y		; on HUD/radar -> leave CUR_X/Y untouched
+	BGE	CM_RET
+	MOV	MOU_X,R0
+	JSR	R5,CM_CLM
+	.WORD	16.,304.
+	ADD	(R3)+,R0		; + CAM_X
+	MOV	R0,CUR_X
+	MOV	R1,R0			; MOU_Y
+	JSR	R5,CM_CLM
+	.WORD	13.,210.
+	ADD	(R3),R0			; + CAM_Y
+	MOV	R0,CUR_Y
+	RETURN
+; CM_CLM - R0 = clamp(R0, (R5)+, (R5)+).  Preserves R1-R5.
+CM_CLM:
+	CMP	R0,(R5)
+	BGE	1$
+	MOV	(R5),R0
+1$:	TST	(R5)+
+	CMP	R0,(R5)
+	BLE	2$
+	MOV	(R5),R0
+2$:	TST	(R5)+
+	RTS	R5
+CM_KBD:	BIT	#<KEY_UP+KEY_DOWN+KEY_LEFT+KEY_RIGHT>,R0
 	BNE	CM_ACT
 	CLR	CUR_REP			; arrows released: reset tap-repeat state
 	RETURN
-CM_ACT:	BIT	#KEY_JUMP,R0		; C held -> immediate 24-px fast pan
-	BEQ	CM_NRM
-	MOV	#24.,R2
-	BR	CM_GO
-CM_NRM:	MOV	#8.,R2			; 8-px steps match UKNC byte-column scroll
+CM_ACT:	CMP	R2,#8.			; C held (24 px) -> skip tap-repeat delay
+	BNE	CM_GO
 	BIT	#<KEY_UP+KEY_DOWN+KEY_LEFT+KEY_RIGHT>,R1
 	BNE	CM_TAP			; fresh tap always steps immediately
 	TST	CUR_REP
@@ -276,19 +376,9 @@ CM_TAP:	MOV	#8.,CUR_REP		; fresh tap -> step 8 px now, ~180ms delay at 45 Hz
 CM_RPT:	DEC	CUR_REP
 	BGT	CM_RET			; waiting for repeat delay
 	MOV	#2.,CUR_REP		; held repeat: 8 px every 2nd tick (~140 px/s)
-CM_GO:	BIT	#KEY_UP,R0
-	BEQ	1$
-	SUB	R2,CUR_Y
-1$:	BIT	#KEY_DOWN,R0
-	BEQ	2$
-	ADD	R2,CUR_Y
-2$:	BIT	#KEY_LEFT,R0
-	BEQ	3$
-	SUB	R2,CUR_X
-3$:	BIT	#KEY_RIGHT,R0
-	BEQ	4$
-	ADD	R2,CUR_X
-4$:	MOV	#CUR_X,R0
+CM_GO:	MOV	#CUR_X,R3
+	CALL	CM_APPLY
+	MOV	#CUR_X,R0
 	CALL	CLAMP_PX
 	MOV	#CUR_Y,R0
 CLAMP_PX:
@@ -302,14 +392,37 @@ CLAMP_PX:
 	MOV	R1,(R0)
 2$:
 CM_RET:	RETURN
+; CM_APPLY - apply R0 arrow bits (+/- R2) to consecutive word pair (R3)=X, 2(R3)=Y.
+CM_APPLY:
+	BIT	#KEY_UP,R0
+	BEQ	1$
+	SUB	R2,2(R3)
+1$:	BIT	#KEY_DOWN,R0
+	BEQ	2$
+	ADD	R2,2(R3)
+2$:	BIT	#KEY_LEFT,R0
+	BEQ	3$
+	SUB	R2,(R3)
+3$:	BIT	#KEY_RIGHT,R0
+	BEQ	4$
+	ADD	R2,(R3)
+4$:	RETURN
 CUR_REP:	.WORD	0
 
 ; CURSOR_SYNC - repair the last DRAWN cursor footprint and request a
 ; redraw whenever the cursor position, its kind (0 square, 1 crosshair,
-; 2 placement area cursor) or the placement validity mask differs from
-; what is on screen.  Clobbers R0-R5.
+; 2 placement area cursor, -1 hidden on HUD) or the placement validity
+; mask differs from what is on screen.  Clobbers R0-R5.
 CURSOR_SYNC:
-	TST	GHOST_ON
+	CALL	MOU_ON_HUD		; mouse on HUD/radar? hide playfield cursor once
+	BCC	CS_PF
+	TST	CUR_KIND
+	BMI	CS_RET
+	CALL	CS_REPAIR
+	MOV	#-1,CUR_KIND
+	BIC	#4,CUR_FLAG
+	RETURN
+CS_PF:	TST	GHOST_ON
 	BNE	CS_PLC
 	TST	PAL_TGT			; Death Hand target pick -> crosshair
 	BNE	15$
@@ -350,17 +463,20 @@ CS_PLC:	CALL	CUR_CELL
 	CALL	EVAL_PLACE		; sets PL_W, PL_H, PL_MASK
 	CMP	CUR_KIND,#2
 	BNE	CS_REP
-	CMP	PL_CX,PL_DX
+	MOV	#PL_W,R0		; compare 5-word PL_W..PL_MASK vs PL_DW..PL_DMASK
+	MOV	#PL_DW,R1
+	MOV	#5,R2
+2$:	CMP	(R0)+,(R1)+
 	BNE	CS_REP
-	CMP	PL_CY,PL_DY
-	BNE	CS_REP
-	CMP	PL_W,PL_DW
-	BNE	CS_REP
-	CMP	PL_H,PL_DH
-	BNE	CS_REP
-	CMP	PL_MASK,PL_DMASK
-	BEQ	CS_RET
-CS_REP:	CMP	CUR_KIND,#2
+	SOB	R2,2$
+	RETURN
+CS_REP:	TST	CUR_KIND		; returning from HUD (-1)? nothing to repair!
+	BMI	CS_FLG
+	CALL	CS_REPAIR
+CS_FLG:	BIS	#4,CUR_FLAG
+CS_RET:	RETURN
+CS_REPAIR:
+	CMP	CUR_KIND,#2
 	BEQ	CS_RPL
 	; repair the old drawn normal cursor footprint (32x26 at -16,-13)
 	MOV	CUR_DX,R0
@@ -371,8 +487,7 @@ CS_REP:	CMP	CUR_KIND,#2
 	ADD	#15.,R2
 	MOV	CUR_DY,R3
 	ADD	#12.,R3
-	CALL	CDB_SH			; >>5 all four coords + DIRTY_RECT
-	BR	CS_FLG
+	JMP	CDB_SH			; >>5 all four coords + DIRTY_RECT
 CS_RPL:	; repair the old drawn placement area cursor (PL_DX..+PL_DW-1)
 	MOV	PL_DX,R0
 	MOV	PL_DY,R1
@@ -382,9 +497,7 @@ CS_RPL:	; repair the old drawn placement area cursor (PL_DX..+PL_DW-1)
 	MOV	R1,R3
 	ADD	PL_DH,R3
 	DEC	R3
-	CALL	DIRTY_RECT
-CS_FLG:	BIS	#4,CUR_FLAG
-CS_RET:	RETURN
+	JMP	DIRTY_RECT
 
 ; FIRE_CLICK - resident A-key unit select / follow (caravan) / attack / move / dock.
 ; Issuing any order deselects (SELECTED = -1) so the cursor returns to square.
@@ -395,9 +508,7 @@ FIRE_CLICK:
 	MOV	MIS_HEADER+10.,R5
 	MOV	POOL_BASE,R0
 	MOV	#U_CAP,R2
-1$:	MOV	O_FLAGS(R0),R1
-	BIC	#177766,R1
-	DEC	R1
+1$:	CALL	U_LIVE_VIS
 	BNE	2$
 	CMPB	O_TYPE(R0),#1
 	BLE	2$
@@ -433,8 +544,7 @@ FIRE_CLICK:
 	CLR	U_TARGMOV(R4)
 	BR	12$
 121$:	MOV	R0,-(SP)
-	MOV	R1,R0
-	CALL	UNIT_AT1		; preserves R2,R3,R5
+	CALL	UNIT_AT1_R1		; preserves R2,R3,R5
 	MOV	R0,R4
 	MOV	(SP)+,R0
 	SOB	R5,120$
@@ -455,11 +565,8 @@ FIRE_CLICK:
 	RETURN
 20$:	CALL	UNIT_AT
 	MOV	R0,ATK_SEL
-	MOV	POOL_BASE,R0
-	MOV	#U_CAP,R5
-3$:	MOV	O_FLAGS(R0),R1
-	BIC	#177766,R1
-	DEC	R1
+	CALL	POOL_U32
+3$:	CALL	U_LIVE_VIS
 	BNE	4$
 	MOVB	O_TYPE(R0),R1
 	BEQ	4$			; skip Carryall (0)
@@ -491,7 +598,6 @@ FIRE_CLICK:
 45$:	MOV	ATK_CX,R4
 	MOV	ATK_CY,R5
 	CALL	STRUCT_AT_SQ		; R0 = struct or 0, R2 = slot
-	TST	R0
 	BEQ	6$
 	CALL	OBJ_OWN_PL
 	BNE	55$

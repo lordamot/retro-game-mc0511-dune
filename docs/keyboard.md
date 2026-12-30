@@ -29,6 +29,50 @@ All 8 gameplay controls (`UP`, `DOWN`, `LEFT`, `RIGHT`, `ACTION A`, `CANCEL B`,
 (`KEY_BIND` synced to PPU `PP_KMAP`; duplicate bindings swap automatically;
 `DEFAULTS` restores UKNC defaults; `СТОП` stays fixed as RT-11 exit).
 
+## Kakave+ mouse control (`Options → MOUSE: ON / OFF`)
+
+The game supports an optional **Kakave+ PPU mouse** (`0177400`/`0177401`, see
+`emulator.md` for enabling `--mouse` or the **Mouse** GUI menu/capture):
+
+- **Options → `MOUSE: OFF / ON`** (default **OFF**, stored in `FE_OPT_MOU`
+  and synced to PPU `PMOU_EN` via `PP_KSYNC`):
+  - **All 8 keyboard bindings (`UP`/`DOWN`/`LEFT`/`RIGHT`, `A`, `B`, `C`,
+    `ENTER` Start/Pause) and Options → Redefine Keys stay active** when
+    `MOUSE: ON` — mouse LB/RB duplicate `A`/`B` so the player can combine
+    mouse and keyboard freely.
+  - PPU `PP_MOU_POLL` polls `@#177400` at 50 Hz under a PPU Trap-4 guard
+    (`PMOU_FLT` + double-`NOP` flush): if no Kakave+ mouse is present, it
+    clears mouse buttons cleanly without crashing.
+- **Battle behaviour when `MOUSE: ON`**:
+  - **Arrow keys scroll the map (`CAM_X`/`CAM_Y`) only** (`8 px/tick`, or
+    `24 px/tick` with `C` / `SHIFT` held) — they do not lock or recenter the
+    cursor.
+  - **Mouse moves the cursor freely across the entire `320×288` screen**
+    (`PP_MOU_X` `0..319`, `PP_MOU_Y` `0..287`, with PS/2 Y-up negated to
+    screen Y-down) without recentering the camera.  On the `320×224`
+    playfield, `CUR_X/Y` follow `CAM_X/Y + clamp(MOU_X/Y)`.
+  - **Screen-edge map scrolling (`MOU_EDGE = 4 px`)**: moving the pointer
+    within 4 pixels of any screen edge (`MOU_X < 4`, `MOU_X >= 316`,
+    `MOU_Y < 4`, or `MOU_Y >= 284`) scrolls `CAM_X`/`CAM_Y` exactly as if
+    the matching arrow key(s) were held (`8 px/tick`, `24 px/tick` with
+    `C` / `SHIFT` held, including diagonal corners; active only in live
+    battle, never in modals or Front End).
+  - **Mouse LB duplicates A** (`KEY_FIRE`, bit `040`) and **Mouse RB
+    duplicates B** (`KEY_AP2`, bit `200`), with `0→1` rising edges latched
+    into `PK_LATCH` alongside keyboard taps.
+  - **HUD & Radar minimap (`y = 224..287`)**: moving onto the bottom bar hides
+    the playfield cursor (`CUR_KIND = -1`), clears battlefield hover, and
+    draws a `7×7` (`13-px`) Plane-1 XOR `+` crosshair (`HCUR_DRAW`/`HCUR_ERASE`
+    in `src/hud.mac`, synced with `PP_WAIT` around async `COMMAND_15`).
+    Left-clicking the left HUD (`x < 256`) is ignored; **left-clicking on the
+    active `64×64` tactical radar (`x = 256..319`, `MM_ACTIVE != 0` — always
+    shown while `RADAR: ON` in Pause, rendering a red-bordered black square
+    with white player buildings and the yellow viewport frame when no Outpost
+    is built or power is low, and full 7-colour radar once a powered Outpost
+    is online) jumps the viewport so its center lands on the clicked map
+    position** (`MOU_HUD_CLK`).  In modals (`ov_menu.bin`) and Front End screens, arrow
+    keys + LB (A) / RB (B) navigate and confirm/cancel normally.
+
 A (SPACE) is context-sensitive, in priority order: when placement mode is active
 (`GHOST_ON != 0`), it places the finished building at the cursor
 (`PLACE_AT_CURSOR`); otherwise `BUILD_START` opens the build menu on an idle

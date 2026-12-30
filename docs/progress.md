@@ -14,19 +14,20 @@ M4 Front End, **M4b-2 (full 27-mission campaign: all 3 Houses × Missions
 - **Boot, universal gap2 atlas & per-mission streaming**: `build/dune.dsk`
   is an RT-11 volume (RT11BASE + **80-block** `DUNE.SAV` + **892-block**
   phase-clustered `DUNE.DAT`, `SET USR SWAP` / `SET EXIT SWAP` / `R DUNE` in
-  STARTS.COM).  `DUNE.SAV` is truncated at `RT_BOOT_END = 117612₈` (leaving
+  STARTS.COM).  `DUNE.SAV` is truncated at `RT_BOOT_END = 117734₈` (leaving
   all `7,546 B` of uninitialized arena/table BSS out of the `.SAV`) so copying
   `DUNE.SAV` + `DUNE.DAT` onto an untouched RT-11SJ HDD with `SET USR NOSWAP`
   + `SET SL ON` / `SET AC ON` (`130320₈..131704₈`) loads cleanly without
   `?KMON-F-Insufficient memory`; `RT_ENTRY` clears `CONFG2` `EXNSWP`,
   automatically unlocks/swaps resident `USR` (`RMON+300` bit 9 + `.UNLOC`) if
-  needed to grant `.SETTO #136000` (`PP_START = 135636₈`, `98 B` free under
+  needed to grant `.SETTO #136000` (`PP_START = 135760₈`, `16 B` free under
   `PROG_TOP`), and opens `DK:DUNE.DAT` (with safe `.DSTAT`/`.FETCH` at
   `PROG_TOP` when a non-resident handler fits `<= USRLOC` and `SY:DUNE.DAT`
   fallback).  Boot
-  streams `ppu.bin` (`7,404 / 7,546 B`, `142 B` free, staged via free
+  streams `ppu.bin` (`7,540 / 7,546 B`, `6 B` free, staged via free
   `BATTLE_ARENA` at boot, carrying the PPU 3×AY sequencer + synchronous
-  pre-load `PP_IO_MUTE`, dynamic keymap + raw-key sync + lossless press-edge latch, atomic `@#332=340` K1 masking with
+  pre-load `PP_IO_MUTE`, dynamic keymap + raw-key sync + lossless press-edge latch,
+  50 Hz Trap-4-guarded Kakave+ mouse poller `@#177400`, atomic `@#332=340` K1 masking with
   50 Hz dropped-K1 recovery, single-write double-BTO-safe `AY_DETECT`,
   `COMMAND_14` S3 obstacle pathfinder with preloaded `PFB_ML` terrain-first
   check, Brent cycle detection, 32-step side / 64-step total budget, CW
@@ -35,8 +36,8 @@ M4 Front End, **M4b-2 (full 27-mission campaign: all 3 Houses × Missions
   `COMMAND_16` in-place `BATTLE_ARENA <-> RAM0` `ov_menu` swap), allocates the
   **13.0 KB** PPU bank (`OV_BANK_W = 6638.`: 4,720w sprite P0 + 178w static
   sound/SFX, `PP_AY_SH` & `PP_SFX_CH` + 558w active song + 112w `PF_SCR_DST` scratch + 1,040w 16-entry
-  low-RAM tile-P0 cache & tags + 30w `PP_VOICES`; `20.2 KB` / `20,680 B` total PPU RAM with
-  `~1.9 KB` free on floppy / `~1.4 KB` free with `WDR.SAV` on HDD)
+  low-RAM tile-P0 cache & tags + 30w `PP_VOICES`; `20.3 KB` / `20,786 B` total PPU RAM with
+  `~1.8 KB` free on floppy / `~1.3 KB` free with `WDR.SAV` on HDD)
   via synchronized `K2WAIT`, probes all 3 Aberrant AY chips
   (`@#177360`/`62`/`64`) under a PPU trap-4 guard (`AY_DETECT` -> `AY_FOUND =
   0..3`), keeps disk `.READW` calls compatible with floppy, HDD, CF, and SD
@@ -56,13 +57,13 @@ M4 Front End, **M4b-2 (full 27-mission campaign: all 3 Houses × Missions
   optimal-DP tiny-LZ p1+p2 streams into Planes 1+2 `WIN_TILE_BASE =
   133040..162377₈` at `PF_STRIDE = 44.`, unpacked via even-word
   `LZ_UNPACK_WIN` with 4×-unrolled Fog fast-path), uploads `snd_static.bin`
-  once, and **preloads `ov_menu.bin` (`1,478 / 1,536 B`) ONCE into PPU `RAM0`
+  once, and **preloads `ov_menu.bin` (`1,494 / 1,536 B`) ONCE into PPU `RAM0`
   at `P0_OVU_BASE = 173040..176037₈`** (480 B below `177000₈`) before running
   the one-time **Boot Intro overlay** `ov_intro.bin` (`2,336 / 2,560 B`:
   8-colour Virgin Interactive & Westwood Studios opening screen playing
   `SONG_VIRGIN` / Front Bank Song 0; the Russian/English credits & snowfall
   splash `OVI_SPLASH` is shown via `OI_SPL = 1`) and then entering the disk-streamed M4
-  Front End overlay (`frontend.bin`, `6,564 / 6,656 B`, 13 blocks: Title with
+  Front End overlay (`frontend.bin`, `6,602 / 6,656 B`, 13 blocks: Title with
   `START GAME`/`PASSWORD`/`OPTIONS`/`TUTORIAL`, House, Options, Password with
   continuous `SONG_TITLE`, 8-colour House Mentat Briefing & Advice + 8-colour
   10-territory Arrakis Campaign Map with `SONG_BRIEF`), plus the separate
@@ -93,13 +94,13 @@ M4 Front End, **M4b-2 (full 27-mission campaign: all 3 Houses × Missions
   `RESTORE_ARENA_2` for `ov_end`, and RAM0 `SWAP_OVU` for `ov_menu`, with true PPU
   `PP_MUS_CMD = 3` music resume preserving song bar/step, leaving
   `MIS_SPN_BLK..MAP_ICON` and `P0_STAGE` untouched):
-  - `ov_mis.bin` (`1,186 / 1,536 B`): mission start/replay init only (`COMBAT_INIT`,
+  - `ov_mis.bin` (`1,212 / 1,536 B`): mission start/replay init only (`COMBAT_INIT`,
     `HUD_INIT`, `CLS_320`, `SET_COLORS`, `MISSION_LOAD`, `ECON_INIT`, `PROD_INIT`,
-    minimap state reset, tile-centered spawns/cursor, cartridge Palace initial
+    minimap & mouse pointer reset, tile-centered spawns/cursor, cartridge Palace initial
     countdown & Sandworm 3-meal init).
   - `ov_end.bin` (`1,008 / 1,024 B`, 2 blocks): Victory/Defeat modals + cartridge 9-step
     rank ladder and Battle Pause modal (`ENTER`, incl. `RADAR: ON/OFF` toggle).
-  - `ov_menu.bin` (`1,478 / 1,536 B`, **boot-cached in PPU `RAM0` `173040₈`**,
+  - `ov_menu.bin` (`1,494 / 1,536 B`, **boot-cached in PPU `RAM0` `173040₈`**,
     swapped in-place via `COMMAND_16` in ~4 ms with **zero floppy reads and
     zero music pause**): unified Structure / Build / Factory / CHOAM text modal
     (structure-name header, local `FACT_ITEM_OK`, `YARD_ITEM_OK`,
@@ -179,8 +180,8 @@ M4 Front End, **M4b-2 (full 27-mission campaign: all 3 Houses × Missions
     surviving damage).
   Cross-checked against `tools/s4_model.py`.
 - **M4 Front End & Full 27-Mission Campaign (M4b-2)**: `src/frontend.mac` +
-  `tools/fe_gen.py` assemble at `.=BATTLE_ARENA` (`6,564 B / 6,656 B` cap,
-  `92 B` free, 0 permanent battle RAM cost) while the 2,560 B logo/planet/
+  `tools/fe_gen.py` assemble at `.=BATTLE_ARENA` (`6,602 B / 6,656 B` cap,
+  `54 B` free, 0 permanent battle RAM cost) while the 2,560 B logo/planet/
   intro/stars/key-table/password tables (`fe_data.bin`, `2,560 / 2,750 B` cap at
   `P0_STAGE+1536`, `190 B` free) stream separately with Front End; both ship
   in `DUNE.DAT` alongside `briefings.bin` (all 27 cartridge missions' Mentat briefings, advices,
@@ -208,6 +209,12 @@ M4 Front End, **M4b-2 (full 27-mission campaign: all 3 Houses × Missions
   - **Options**: Music ON/OFF, Sounds ON/OFF, live **COLOR: GRB / RGB**
     palette toggle (switches `COLORWORD2`/`COLORWORD4` between `027572₈` GRB
     default and `047574₈` RGB wiring and applies immediately via `SET_COLORS`),
+    **MOUSE: OFF / ON** (optional Kakave+ PPU mouse `@#177400` with Trap-4
+    guard; when ON, keeps Redefine Keys and all 8 keyboard keys active while
+    arrows + `C` fast-pan scroll the map only, moves the cursor freely across
+    `320×288` with 4-px screen-edge map scrolling and LB/RB duplicating A/B,
+    draws a `7×7` Plane-1 XOR `+` crosshair on the bottom HUD/radar, and jumps
+    screen center on radar clicks),
     **Redefine Keys** (all 8 gameplay controls synced live to PPU `PP_KMAP`,
     duplicate swap, `CTRL` `0046` & full Latin/special key labels, reset
     defaults), and live `AY CARD: 3XAY / 1XAY / NONE` readout from `AY_FOUND`.
@@ -215,8 +222,8 @@ M4 Front End, **M4b-2 (full 27-mission campaign: all 3 Houses × Missions
     passwords (`passwords.txt`), jumping straight into any of the 27
     campaign missions plus `SPLURGEOLA` (25,000 credits).
   - **M2–M9 Gameplay**: true 64×64 `MAP_ICON`/`MAP_FOG` (`MAX_UNIT = 36` at
-    `U_STRIDE = 66`: 32 units + 4 reserved projectile slots, `MAX_STRUCT = 44` at `S_STRIDE = 28` and `H_STRIDE = 18`
-    giving 10–11 free building slots even on 33–34-struct M8/M9 bases), `GEN` concrete
+    `U_STRIDE = 56`: 32 units + 4 reserved projectile slots, `MAX_STRUCT = 73` at `S_STRIDE = 22` and `H_STRIDE = 18`
+    matching the full Mega Drive cartridge cap and giving 39–40 free building slots even on 33–34-struct M8/M9 bases), `GEN` concrete
     slabs/walls, `MAP Bloom` spice blooms (`BLOOM_CHECK` / `BLOOM_POP` spreads
     a radius-5 spice circle with thick-spice centre on unit arrival or projectile
     impact), 32-bit `H_BUILT`/`H_BUILTH` prerequisites, full ConYard
@@ -380,9 +387,10 @@ M4 Front End, **M4b-2 (full 27-mission campaign: all 3 Houses × Missions
   (yellow `>= 50%`, red `< 50%`), scanning immediately on cell move and
   refreshing every 8 passes while stationary.
 - **Verification**: `make test` - 10 static campaign/budget/LZ/disk-layout
-  checks + 15 `test_emu.py` emulator checks + 114 live `verify_build.py` checks
-  + 37 live `verify_battle.py` battle-rule checks (23 parallel `--strict-hw`
-  scenarios on real M5/M9 maps, `176` checks total): M4 Front End overlay flow (Title -> Options
+  checks + 16 `test_emu.py` emulator checks (incl. Kakave+ mouse protocol) +
+  116 live `verify_build.py` checks (incl. Options `MOUSE: OFF/ON` and `MAX_STRUCT == 73`) + 40 live
+  `verify_battle.py` battle-rule checks (24 parallel `--strict-hw` scenarios
+  on real M5/M9 maps, incl. `mouse_control_and_radar`, `182` checks total): M4 Front End overlay flow (Title -> Options
   music toggle, live `COLOR: GRB / RGB` palette toggle, & Redefine Keys live
   `UP->W` + reset -> House Select -> Mentat Briefing + Advice -> Campaign Map
   -> Launch Mission 1 -> Return to Title via B), logo/planet/briefing/`VERSION`
@@ -416,8 +424,8 @@ M4 Front End, **M4b-2 (full 27-mission campaign: all 3 Houses × Missions
   28 units, 33 structs, 11 `REINF`), scrollable ConYard modal (`>6` items) &
   HeavyFactory `Tank` build, Rocket Turret auto-fire, timed `REINF` spawn,
   Sandworm swallow, 64×64 Carryall flight past `x=31`, M9 Concrete 2×2 (`Slab4`)
-  4-tile stamp / 0-slot / overlap-reject check, `MAX_STRUCT>=39` Refinery
-  placement in slot 38 (`>36`) on crowded M9 base, M6-1 MCV deployment
+  4-tile stamp / 0-slot / overlap-reject check, `MAX_STRUCT==73` full-cap
+  placement (slot 38 Refinery + 73rd structure in slot 72 & clean 74th refusal) on crowded M9 base, M6-1 MCV deployment
   (sand refusal, disconnected 2×2 rock deploy -> ConYard type 8 / 800 HP /
   4-tile stamp / modal open), M6-2 in-place structure repair (modal-only
   `REPAIR` row in damaged Refinery and ConYard modals — no 1-click silent
@@ -437,7 +445,9 @@ M4 Front End, **M4b-2 (full 27-mission campaign: all 3 Houses × Missions
   fixed bottom-HUD tactical radar/minimap** (`MM_VRAM = BAR_BASE + 32`, cols
   `32..39`: auto-off without Outpost, online yellow border + terrain/fog +
   white player structs + red enemy units + viewport box with Outpost & power,
-  low-power red-border offline mode, and Battle Pause `RADAR: ON/OFF` toggle),
+  no-Outpost / low-power offline mode (red border, black square, white player
+  buildings & yellow viewport frame, still supporting mouse click-to-jump
+  navigation), and Battle Pause `RADAR: ON/OFF` toggle),
   **M7-2 special unit behaviours**
   (Double Fire quick 2nd shot + `<=50%` HP single-shot fallback, Sonic Tank
   piercing wave across multiple units + `sonicProtection` immunity + structure
@@ -497,17 +507,17 @@ M4 Front End, **M4b-2 (full 27-mission campaign: all 3 Houses × Missions
 
 ## RAM budget
 
-- `DUNE.SAV` on disk is truncated at `RT_BOOT_END = 117612₈` (**80 SAV
+- `DUNE.SAV` on disk is truncated at `RT_BOOT_END = 117734₈` (**80 SAV
   blocks**, `40,960 B`) so RT-11 KMON can load it on untouched HDDs with
   `SET USR NOSWAP` + `SET SL ON` / `SET AC ON`; runtime working RAM ends at
-  `PP_START = 135636₈` (`48,030 B`, **98 bytes free under `PROG_TOP =
+  `PP_START = 135760₈` (`48,112 B`, **16 bytes free under `PROG_TOP =
   136000₈`**) with **all active battle simulation logic 100% resident** and
-  `ov_menu.bin` (`1,478 / 1,536 B`) **boot-cached in PPU `RAM0`** (zero floppy
+  `ov_menu.bin` (`1,494 / 1,536 B`) **boot-cached in PPU `RAM0`** (zero floppy
   I/O and zero music pause when opening/closing any building modal mid-battle;
-  only `ov_intro.bin` `2,336 / 2,560 B`, `frontend.bin` `6,564 / 6,656 B` (13 blk),
-  `ov_boot.bin` `490 / 512 B`, `ov_mis.bin` `1,186 / 1,536 B`, `ov_end.bin`
+  only `ov_intro.bin` `2,336 / 2,560 B`, `frontend.bin` `6,602 / 6,656 B` (13 blk),
+  `ov_boot.bin` `490 / 512 B`, `ov_mis.bin` `1,212 / 1,536 B`, `ov_end.bin`
   `1,008 / 1,024 B` (2 blk), and `ov_tut.bin` `1,500 / 1,536 B` (3 blk) stream on demand from
-  `DUNE.DAT`, plus Front End `fe_data.bin` `2,560 / 2,750 B` @ `P0_STAGE+1536`,
+  `DUNE.DAT`, plus Front End `fe_data.bin` `2,560 / 2,764 B` @ `P0_STAGE+1536`,
   48 blocks of streamed 8-colour Virgin/Mentat/Campaign art, and 99 blocks of
   Tutorial Demo data).
   `PF_STRIDE = 44.` opens `37,824 B` of gap2 on Planes 1+2
@@ -523,19 +533,19 @@ M4 Front End, **M4b-2 (full 27-mission campaign: all 3 Houses × Missions
   accessed solely via `@#177010/@#177012`).  Universal tile streams, `spr_cpu`, and all
   music/SFX data take **0 bytes** of CPU RAM, alongside the 64×64
   `BATTLE_ARENA` (`5,958 B`, overlaid together with `TILES_UNI + move.bin +
-  cmb.bin` `1,588 B` by `frontend.bin` `6,564 / 6,656 B`, `92 B` free,
-  restored by `ov_boot.bin` on mission launch) and the `4,286 B` `P0_STAGE`
-  object pool (`36×66` units + `44×28` structures + `6×18` houses = `3,716 B`
+  cmb.bin` `1,588 B` by `frontend.bin` `6,602 / 6,656 B`, `54 B` free,
+  restored by `ov_boot.bin` on mission launch) and the `4,300 B` `P0_STAGE`
+  object pool (`36×56` units + `73×22` structures + `6×18` houses = `3,730 B`
   + `58 B` FX/counters + `512 B` 64×64 `MAP_FOG`, with intra-tick `CB_VARS`
   aliased to `TILE_SCRATCH+28..83`; also serving as 512 B briefing
   scratch + 1,536 B `BANK_STREAM` staging + 2,560 B `fe_data.bin` at `+1536`
   during Front End).  Mission build tables are compact (`MIS_YARD` `58 B`,
   `MIS_FACT` `70 B`, `MIS_BSTAMP` `166 B`; houses head the streamed spawn
   data, no `MIS_HOUSES`).  `MIS_DIR` (27-mission directory) lives in block
-  204 of `DUNE.DAT` (0 permanent CPU RAM); `ppu.mac` (`7,404 / 7,546 B`, `142 B`
+  204 of `DUNE.DAT` (0 permanent CPU RAM); `ppu.mac` (`7,540 / 7,546 B`, `6 B`
   free, staged via free `BATTLE_ARENA` at boot, including the full 3×AY
   sequencer + synchronous pre-load `PP_IO_MUTE`, dynamic keymap + raw-key sync + lossless
-  press-edge latch, atomic
+  press-edge latch, 50 Hz Trap-4-guarded Kakave+ mouse poller `@#177400`, atomic
   `@#332=340` K1 masking with 50 Hz dropped-K1 recovery, single-write
   double-BTO-safe `AY_DETECT`, ring-wrapping `COMMAND_12` band-adjust,
   `P0_BAND_CPY` + partial-row `COMMAND_13`, `COMMAND_14` S3 pathfinder with
@@ -554,8 +564,8 @@ M4 Front End, **M4b-2 (full 27-mission campaign: all 3 Houses × Missions
   independent unflipped P0 & mask dedup in `sprite_gen.py`), the PPU bank is
   **`OV_BANK_W = 6638.` words (13.0 KB)**: `4,720 w` sprite P0 + `178 w` static
   sound/SFX, `PP_AY_SH` & `PP_SFX_CH` + `558 w` active song + `112 w` `PF_SCR_DST` scratch + `1,040 w`
-  16-entry low-RAM tile-P0 cache & tags + `30 w` `PP_VOICES` (`20.2 KB` / `20,690 B` total PPU RAM,
-  `~1.9 KB` free on floppy / `~1.4 KB` free with `WDR.SAV` on HDD).  All 6 merged `(pl_house, en_line)`
+  16-entry low-RAM tile-P0 cache & tags + `30 w` `PP_VOICES` (`20.3 KB` / `20,786 B` total PPU RAM,
+  `~1.8 KB` free on floppy / `~1.3 KB` free with `WDR.SAV` on HDD).  All 6 merged `(pl_house, en_line)`
   sprite packs fit comfortably inside all caps (`3,440..4,554 / 4,720 w` PPU
   bank, `12,058..12,650 / 12,800 B` gap2, `74..81 / 82` `SPR_POOL`).
   `DUNE.DAT` is **892 blocks** (~457 KB, `366` blocks free), phase-clustered for monotonic

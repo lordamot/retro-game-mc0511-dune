@@ -55,7 +55,7 @@
          }
      }
  
-@@ -308,16 +330,31 @@
+@@ -308,16 +330,32 @@
      void        SetTerminalCallback(TERMINALOUTCALLBACK callback) { m_TerminalOutCallback = callback; }
      /// \brief Assign callback for CPU/PPU instruction execution, nullptr to remove
      void        SetInstructionCallback(INSTRUCTIONCALLBACK callback);
@@ -78,6 +78,7 @@
 +    bool        IsSoundAYEnabled() const { return m_okSoundAY; }
      void        SetSoundCovox(bool onoff) { m_okSoundCovox = onoff; }
      void        SetMouse(bool onoff);
++    bool        IsMouseEnabled() const;
 +
 +    void                SetRealHwConfig(const RealHwConfig& cfg);
 +    const RealHwConfig& GetRealHwConfig() const { return m_realHwCfg; }
@@ -87,7 +88,7 @@
  private: // Timing
      uint16_t    m_multiply;
      uint16_t    freq_per[6];
-@@ -350,6 +387,14 @@
+@@ -350,6 +388,14 @@
      uint8_t     m_nSoundAYReg[3];  ///< AY current register
      bool        m_okSoundCovox;
  
@@ -231,7 +232,19 @@
  }
  
  void CMotherboard::SetSoundAYVal(int chip, uint8_t val)
-@@ -710,10 +758,10 @@
+@@ -672,6 +720,11 @@
+     reinterpret_cast<CSecondMemoryController*>(m_pSecondMemCtl)->SetMouse(onoff);
+ }
+ 
++bool CMotherboard::IsMouseEnabled() const
++{
++    return reinterpret_cast<const CSecondMemoryController*>(m_pSecondMemCtl)->IsMouseEnabled();
++}
++
+ void CMotherboard::MouseMove(int16_t dx, int16_t dy, bool btnLeft, bool btnRight)
+ {
+     reinterpret_cast<CSecondMemoryController*>(m_pSecondMemCtl)->MouseMove(dx, dy, btnLeft, btnRight);
+@@ -710,10 +763,10 @@
  #define FRAMETICKS 10000  // Number of ticks in one frame
  #define SYSTEMFRAME_EXECUTE_CPU     { m_pCPU->Execute(); }
  #define SYSTEMFRAME_EXECUTE_PPU     { m_pPPU->Execute(); }
@@ -246,7 +259,7 @@
  bool CMotherboard::SystemFrame()
  {
      int frameticks = 0;  // count 10000 ticks
-@@ -730,34 +778,73 @@
+@@ -730,34 +783,73 @@
      if (m_TapeReadCallback != nullptr || m_TapeWriteCallback != nullptr)
          tapeSamplesPerFrame = m_nTapeSampleRate / FRAMERATE;
  
@@ -301,7 +314,8 @@
 +            const bool cpuIdle = (m_pCPU->GetInternalTick() >= 16) || m_pCPU->IsWaitIdle();
 +            const bool ppuIdle = (m_pPPU->GetInternalTick() >= ppuNeed) || m_pPPU->IsWaitIdle();
 +            if (cpuIdle && ppuIdle)
-+            {
+             {
+-                SYSTEMFRAME_EXECUTE_PPU
 +                if (!m_pCPU->IsStopped() && m_pCPU->GetInternalTick() >= 16) m_pCPU->SubInternalTick(16);
 +                if (!m_pPPU->IsStopped() && m_pPPU->GetInternalTick() >= ppuNeed) m_pPPU->SubInternalTick(ppuNeed);
 +            }
@@ -325,8 +339,7 @@
 +                }
 +            }
 +            if (m_realHwCfg.jitterSeed != 0 && (frameticks & 63) == 0)
-             {
--                SYSTEMFRAME_EXECUTE_PPU
++            {
 +                m_jitRng = m_jitRng * 1664525u + 1013904223u;
 +                uint32_t r = (m_jitRng >> 16) & 7u;
 +                if (r == 0) { SYSTEMFRAME_EXECUTE_CPU }
@@ -338,7 +351,7 @@
          {
              /*  0 */  SYSTEMFRAME_EXECUTE_BP_CPU  SYSTEMFRAME_EXECUTE_BP_PPU
              /*  1 */  SYSTEMFRAME_EXECUTE_BP_CPU  SYSTEMFRAME_EXECUTE_BP_PPU
-@@ -775,6 +862,13 @@
+@@ -775,6 +867,13 @@
              {
                  SYSTEMFRAME_EXECUTE_BP_PPU
              }
@@ -352,7 +365,7 @@
          }
  
          if ((frameticks & 31) == 0)  // (frameticks % 32 == 0)
-@@ -1110,7 +1204,14 @@
+@@ -1110,7 +1209,14 @@
      if ((m_chanppurx[chan].irq) && (oldp_ready == 0))
      {
          m_chanppurx[chan].rdwr = 0;
@@ -368,7 +381,7 @@
      }
  
      if (chan == 0 && m_TerminalOutCallback != nullptr)
-@@ -1300,7 +1401,12 @@
+@@ -1300,7 +1406,12 @@
          m_chanppurx[0].rdwr = 0;
          m_pPPU->InterruptVIRQ(5, 0320);
      }
@@ -382,7 +395,7 @@
      {
          m_chanppurx[1].rdwr = 0;
          m_pPPU->InterruptVIRQ(7, 0330);
-@@ -1521,6 +1627,9 @@
+@@ -1521,6 +1632,9 @@
      if (m_SoundPrevValue == 0 && global != 0)
          m_SoundChanges++;
  
@@ -420,6 +433,30 @@
      /// \brief Attach/reattach bus devices
      void        AttachDevices(const CBusDevice** pDevices);
      virtual void UpdateMemoryMap();
+@@ -154,8 +156,10 @@
+     void KeyboardEvent(uint8_t scancode, bool okPressed);  ///< Keyboard key pressed or released
+     bool TapeInput(bool inputBit);
+     bool TapeOutput();
+-    void SetMouse(bool onoff) { m_okMouse = onoff; }
++    void SetMouse(bool onoff);
++    bool IsMouseEnabled() const { return m_okMouse; }
+     void MouseMove(int16_t dx, int16_t dy, bool btnLeft, bool btnRight);
++    uint16_t PeekMouseWord() const;
+ protected:  // Implementation
+     uint16_t    m_Port177010;  ///< Plane address register
+     uint16_t    m_Port177012;  ///< Plane 0 data register
+@@ -177,8 +181,10 @@
+     uint8_t     m_Port177101;  ///< i8255 port B
+     uint8_t     m_Port177102;  ///< i8255 port C
+ 
+-    int16_t     m_mousedx, m_mousedy; // Mouse delta X, Y
++    int16_t     m_mousedx, m_mousedy; // Mouse delta X, Y (PS/2 sense, saturated to +-63)
+     uint16_t    m_mouseflags;
++    uint16_t    m_mouseCmdWord;       // Kakave+ v3.6 latched command word
++    bool        m_mouseCmdPending;    // Next read of 0177400 returns command answer
+     bool        m_okMouse;
+ };
+ 
 --- a/Memory.cpp
 +++ b/Memory.cpp
 @@ -26,6 +26,7 @@
@@ -564,7 +601,26 @@
  
      switch (addrtype)
      {
-@@ -834,7 +941,7 @@
+@@ -807,6 +914,8 @@
+     m_okMouse = false;
+     m_mousedx = m_mousedy = 0;
+     m_mouseflags = 0;
++    m_mouseCmdWord = 0;
++    m_mouseCmdPending = false;
+ }
+ 
+ void CSecondMemoryController::DCLO_Signal()
+@@ -818,6 +927,9 @@
+ {
+     Init_177716();
+     m_pBoard->ChanResetByPPU();
++    m_mousedx = m_mousedy = 0;
++    m_mouseCmdWord = 0;
++    m_mouseCmdPending = false;
+     //TODO
+ }
+ 
+@@ -834,7 +946,7 @@
          memset(m_pMapping + 0100000, ADDRTYPE_RAM0, 020000);
      else if ((m_Port177054 & 1) != 0)  // ROM selected
          memset(m_pMapping + 0100000, ADDRTYPE_ROM, 020000);
@@ -573,7 +629,7 @@
      {
          int slot = ((m_Port177054 & 8) == 0) ? 1 : 2;
          filler = (slot == 1) ? ADDRTYPE_ROMCART1 : ADDRTYPE_ROMCART2;
-@@ -882,7 +989,7 @@
+@@ -882,7 +994,7 @@
                  *pOffset = address - 0100000;
                  return ADDRTYPE_ROM;
              }
@@ -582,7 +638,7 @@
              {
                  int slot = ((m_Port177054 & 8) == 0) ? 1 : 2;
                  if (m_pBoard->IsHardImageAttached(slot) && address >= 0110000)
-@@ -1061,8 +1168,35 @@
+@@ -1061,27 +1173,57 @@
          return 0;
  
      case 0177360:  // Sound AY
@@ -617,8 +673,41 @@
 +        }
          return 0; //m_pBoard->GetSoundAYVal((address >> 1) & 3);
  
-     case 0177400:  // Mouse
-@@ -1261,8 +1395,35 @@
+-    case 0177400:  // Mouse
++    case 0177400:  // Mouse (Kakave+ v3.6)
++    case 0177401:
+         if (!m_okMouse)
+         {
+             m_pProcessor->MemoryError();
+             break;
+         }
+-        else
++        if (m_pProcessor->IsDummyDstRead())
++            return 0;
+         {
+-            int16_t dx = m_mousedx;
+-            if (dx < -63) dx = -63;
+-            if (dx > 63) dx = 63;
+-            m_mousedx -= dx;
+-            int16_t dy = m_mousedy;
+-            if (dy < -63) dy = -63;
+-            if (dy > 63) dy = 63;
+-            m_mousedy -= dy;
+-            uint16_t word = (uint16_t)( ((((uint16_t)dy) & 127) << 9) | ((((uint16_t)dx) & 127) << 1) | (m_mouseflags & 0x0101) );
++            uint16_t word = PeekMouseWord();
++            if (m_mouseCmdPending)
++            {
++                m_mouseCmdPending = false;
++            }
++            else
++            {
++                m_mousedx = 0;
++                m_mousedy = 0;
++            }
+             return word;
+         }
+ 
+@@ -1261,15 +1403,47 @@
          break;
  
      case 0177360:  // Sound AY
@@ -654,7 +743,20 @@
          m_pBoard->SetSoundAYVal((address >> 1) & 3, byte);
          break;
  
-@@ -1430,6 +1591,14 @@
+-    case 0177400:
++    case 0177400:  // Mouse (Kakave+ v3.6)
+     case 0177401:
+         if (!m_okMouse)
++        {
+             m_pProcessor->MemoryError();
++            break;
++        }
++        m_mouseCmdPending = true;
++        m_mouseCmdWord = word;
+         break;
+ 
+     case 0177700:  // Keyboard status
+@@ -1430,6 +1604,14 @@
          {
              uint16_t oldvalue = m_Port177054;
              m_Port177054 = word & 01777;
@@ -669,7 +771,7 @@
              if (oldvalue != m_Port177054)
                  UpdateMemoryMap();
          }
-@@ -1489,8 +1658,35 @@
+@@ -1489,14 +1671,47 @@
          break;
  
      case 0177360:  // Sound AY
@@ -704,6 +806,84 @@
 +        }
          m_pBoard->SetSoundAYReg((address >> 1) & 3, word & 0xFF);
          break;
+ 
+-    case 0177400:  // Mouse
++    case 0177400:  // Mouse (Kakave+ v3.6)
++    case 0177401:
+         if (!m_okMouse)
++        {
+             m_pProcessor->MemoryError();
++            break;
++        }
++        m_mouseCmdPending = true;
++        m_mouseCmdWord = word;
+         break;
+ 
+     case 0177700:  // Keyboard status
+@@ -1579,6 +1794,8 @@
+     case 0177024:  return m_Port177024;
+     case 0177026:  return m_Port177026;
+     case 0177054:  return m_Port177054;
++    case 0177400:
++    case 0177401:  return PeekMouseWord();
+     case 0177700:  return m_Port177700;
+     case 0177716:  return m_Port177716;
+ 
+@@ -1647,14 +1864,49 @@
+     m_Port177716 &= 0117461;
+ }
+ 
++void CSecondMemoryController::SetMouse(bool onoff)
++{
++    if (m_okMouse != onoff)
++    {
++        m_okMouse = onoff;
++        m_mousedx = m_mousedy = 0;
++        m_mouseflags = 0;
++        m_mouseCmdWord = 0;
++        m_mouseCmdPending = false;
++    }
++}
++
++uint16_t CSecondMemoryController::PeekMouseWord() const
++{
++    if (!m_okMouse)
++        return 0;
++    if (m_mouseCmdPending)
++    {
++        switch (m_mouseCmdWord & 0xFF)
++        {
++        case 0:  return 0x0000;  // RTC availability (no RTC at 0177410)
++        case 1:  return 0x00AA;  // PS/2 device type/id: 0xAA = standard mouse, id 0x00
++        case 7:  return 0x3336;  // Kakave+ firmware version "3.6"
++        default: return m_mouseCmdWord;  // echo
++        }
++    }
++    return (uint16_t)( ((((uint16_t)m_mousedy) & 127) << 9)
++                     | ((((uint16_t)m_mousedx) & 127) << 1)
++                     | (m_mouseflags & 0x0101) );
++}
++
+ void CSecondMemoryController::MouseMove(int16_t dx, int16_t dy, bool btnLeft, bool btnRight)
+ {
+-    m_mousedx += dx;
+-    if (m_mousedx > 256) m_mousedx = 256;
+-    if (m_mousedx < -256) m_mousedx = -256;
+-    m_mousedy -= dy;
+-    if (m_mousedy > 256) m_mousedy = 256;
+-    if (m_mousedy < -256) m_mousedy = -256;
++    if (!m_okMouse)
++        return;
++    int32_t nx = (int32_t)m_mousedx + (int32_t)dx;
++    if (nx > 63) nx = 63;
++    else if (nx < -63) nx = -63;
++    m_mousedx = (int16_t)nx;
++    int32_t ny = (int32_t)m_mousedy - (int32_t)dy;  // PS/2 counts Y up, USB/host counts Y down
++    if (ny > 63) ny = 63;
++    else if (ny < -63) ny = -63;
++    m_mousedy = (int16_t)ny;
+     m_mouseflags = (btnLeft ? 0x0100 : 0) | (btnRight ? 0x0001 : 0);
+ }
  
 --- a/Processor.h
 +++ b/Processor.h

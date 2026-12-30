@@ -67,7 +67,10 @@ screen playing Front Bank Song 0; Russian/English greetings & snowfall splash is
 shown before it via `OI_SPL = 1`), the Front End
 overlay (Title with `START GAME`/`PASSWORD`/`OPTIONS`/`TUTORIAL`, House,
 8-colour Mentat Briefing & Advice, 8-colour Arrakis 10-territory Campaign Map,
-Options with live GRB↔RGB palette switch & Redefine Keys, 29 Passwords), the
+Options with live GRB↔RGB palette switch, optional Kakave+ mouse control
+(`MOUSE: OFF/ON`, keeping Redefine Keys & all 8 keyboard keys active while
+arrows + `C` and 4-px screen-edge pointer scroll the map, free screen cursor,
+LB/RB duplicating A/B, HUD XOR crosshair & radar click-to-jump), & Redefine Keys, 29 Passwords), the
 separate disk-streamed **Tutorial Demo** overlay (`ov_tut.bin` + `tut_data.bin`,
 porting all 6 original Mega Drive tutorial scripts using native in-game UKNC
 tiles, buildings, sprites, `FONT8`, and 1-px yellow modal frames with
@@ -83,31 +86,31 @@ richer 6-voice melodic notes and low noise) + 3-channel SFX run from one
 800 KB RT-11 floppy (`build/dune.dsk`).
 
 All active battle logic and all mid-battle structure/build/Factory/CHOAM
-modals are **zero-disk-I/O** (`ov_menu.bin`, `1,478 / 1,536 B`, is preloaded
+modals are **zero-disk-I/O** (`ov_menu.bin`, `1,494 / 1,536 B`, is preloaded
 once at boot into PPU `RAM0` at `P0_OVU_BASE = 173040₈` and swapped in/out in
 ~4 ms via PPU `COMMAND_16` with zero floppy reads and zero music pause).
 Only 6 disk-streamed overlays read `DUNE.DAT` (`892` blocks, phase-clustered
 with 6 merged per-house-pair sprite packs + deduplicated per-pack `OVL_SLOT`)
 on demand outside live battle:
 `ov_intro.bin` (`2,336 / 2,560 B`, once at boot), `frontend.bin`
-(`6,564 / 6,656 B`, 13 blocks) plus Front End `fe_data.bin`
-(`2,560 / 2,750 B` at `P0_STAGE+1536`) and streamed 8-colour
+(`6,602 / 6,656 B`, 13 blocks) plus Front End `fe_data.bin`
+(`2,560 / 2,764 B` at `P0_STAGE+1536`) and streamed 8-colour
 Virgin/Mentat/Campaign art (`48` blocks), `ov_tut.bin` (`1,500 / 1,536 B`, 3 blocks) plus
 `tut_data.bin` (`99` blocks, single continuous 6-scene stream), `ov_boot.bin`
 (`490 / 512 B`, with `LAST_SPR_PACK` same-pack cache), `ov_mis.bin`
-(`1,186 / 1,536 B`), and `ov_end.bin` (`1,008 / 1,024 B`, 2 blocks, Pause &
+(`1,212 / 1,536 B`), and `ov_end.bin` (`1,008 / 1,024 B`, 2 blocks, Pause &
 Victory/Defeat).  `DUNE.SAV` is **80 blocks**
-(truncated at `RT_BOOT_END = 117612₈` so untouched HDDs with `SET USR NOSWAP` +
+(truncated at `RT_BOOT_END = 117734₈` so untouched HDDs with `SET USR NOSWAP` +
 `SET SL ON` / `SET AC ON` load it cleanly and `RT_ENTRY` auto-swaps `USR`;
-runtime RAM ends at `PP_START = 135636₈`, `98 B` free under `PROG_TOP =
-136000₈`); `ppu.bin` is `7,404 / 7,546 B` (`142 B` free) plus a `6,638`-word
-(`13.0 KB`) PPU bank (`~1.9 KB` free on floppy / `~1.4 KB` with `WDR.SAV` on
+runtime RAM ends at `PP_START = 135760₈`, `16 B` free under `PROG_TOP =
+136000₈`); `ppu.bin` is `7,540 / 7,546 B` (`6 B` free) plus a `6,638`-word
+(`13.0 KB`) PPU bank (`~1.8 KB` free on floppy / `~1.3 KB` with `WDR.SAV` on
 HDD, incl. `36 B` `PP_AY_SH` @ `SND_STAT_DST + 288`, `30 B` `PP_SFX_CH` @
 `+324`, `112 w` `PF_SCR_DST` scratch, and `30 w` `PP_VOICES`).
-`make verify` runs `tools/verify_live.py`: the 114 checks of `verify_build.py`
-and the 37 battle-rule checks (23 parallel `--strict-hw` scenarios) of
+`make verify` runs `tools/verify_live.py`: the 116 checks of `verify_build.py`
+and the 40 battle-rule checks (24 parallel `--strict-hw` scenarios) of
 `verify_battle.py` (real M5/M9 maps) side by side; `make test` adds the 10
-static and 15 `test_emu.py` checks (`176` checks total, running all three live
+static and 16 `test_emu.py` checks (`182` checks total, running all three live
 suites in parallel; `uknc-emu --selftest` honours `TMPDIR`).  See `docs/ram.md`,
 `docs/overlays.md`, and `docs/progress.md`.
 

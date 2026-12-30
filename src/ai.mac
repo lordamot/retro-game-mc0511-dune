@@ -36,12 +36,10 @@ AI_VAL_TARG:
 	BEQ	9$
 	BMI	2$
 	MOV	R0,-(SP)
-	MOV	R1,R0
-	CALL	UNIT_AT1
-	MOV	O_FLAGS(R0),R1
+	CALL	UNIT_AT1_R1
+	CALL	U_LIVE_VIS		; active (bit 0) and not hidden/docked/carried (bit 3)
 	MOV	(SP)+,R0
-	BIC	#177766,R1		; active (bit 0) and not hidden/docked/carried (bit 3)
-	DEC	R1
+	TST	R1
 	BEQ	8$
 	BR	7$
 2$:	BIT	#40000,R1		; B3-2/5: map-square target (Wall 11 / Bloom 14)?
@@ -114,19 +112,19 @@ AP_CLM:	CMP	R2,R3
 2$:	RETURN
 AP_GOK:	TSTB	U_SPEED(R0)
 	BEQ	0$			; between steps: plan if empty or goal moved
-	CMP	R2,U_GOALX(R0)		; mid-step: if target moved, drop stale route
+	CMPB	R2,U_GOALX(R0)		; mid-step: if target moved, drop stale route
 	BNE	8$
-	CMP	R3,U_GOALY(R0)
+	CMPB	R3,U_GOALY(R0)
 	BEQ	9$
-8$:	MOV	R2,U_GOALX(R0)
-	MOV	R3,U_GOALY(R0)
+8$:	MOVB	R2,U_GOALX(R0)
+	MOVB	R3,U_GOALY(R0)
 	CLR	U_ROUTEI(R0)
 	BR	9$
 0$:	CMPB	U_ROUTEI(R0),U_ROUTEN(R0)
 	BGE	1$			; route empty -> must plan
-	CMP	R2,U_GOALX(R0)
+	CMPB	R2,U_GOALX(R0)
 	BNE	1$			; target moved to new square -> re-plan
-	CMP	R3,U_GOALY(R0)
+	CMPB	R3,U_GOALY(R0)
 	BEQ	9$			; existing route still heads to target
 1$:	CMPB	R2,O_POSX+1(R0)		; already on goal square? (avoid U_ROUTEN=0 -> 120-tick freeze!)
 	BNE	12$
@@ -134,8 +132,8 @@ AP_GOK:	TSTB	U_SPEED(R0)
 	BNE	12$
 	CLR	U_ROUTEI(R0)		; drop any stale route before returning
 	BR	9$
-12$:	MOV	R2,U_GOALX(R0)
-	MOV	R3,U_GOALY(R0)
+12$:	MOVB	R2,U_GOALX(R0)
+	MOVB	R3,U_GOALY(R0)
 	CLRB	U_SPDREM(R0)
 	CALL	PATH_FIND
 	TSTB	U_ROUTEN(R0)		; blocked? back off 120 ticks & drop unreachable target
@@ -151,6 +149,7 @@ AP_GOK:	TSTB	U_SPEED(R0)
 15$:	CALL	SET_IDLE_ACT		; unreachable attack/follow -> Guard (or Stop for Harv)
 	BR	9$			; R1=0 so AI_HUNT does not overwrite U_DELAY=24 with 2!
 2$:	MOVB	U_ROUTE(R0),R1		; keep ongoing turn if first step matches U_TFACE
+	BIC	#177760,R1		; step 0 = low nibble (0..7)
 	ASH	#5,R1
 	CMPB	R1,U_TFACE(R0)
 	BEQ	3$
@@ -214,8 +213,7 @@ AI_IDL24:
 	CLR	U_ROUTEI(R0)		; drop stale chase route; mid-step finishes cleanly
 	MOV	#24.,U_DELAY(R0)	; delay 120 game ticks
 	RETURN
-AH_ENG:	CALL	AI_CHECK_RANGE		; R4 = dist, R1 = fireRange, R2/R3 = dx/dy
-	CMP	R4,R1
+AH_ENG:	CALL	AI_CHECK_RANGE		; R4 = dist, R1 = fireRange, CC = CMP R4,R1
 	BLE	AI_FIRE_NOW
 	CALL	AI_PURSUE
 	TST	R1
@@ -245,17 +243,13 @@ AG_HOME:
 	MOV	#12.,U_DELAY(R0)	; delay 60
 	RETURN
 AG_ENG:	CALL	AI_CHECK_RANGE		; R4 = dist(self, target), R1 = fireRange
-	CMP	R4,R1
 	BLE	AI_FIRE_NOW
 AG_LEASH:
 	; check dist(self, U_ORIGIN) <= 2*fireRange (leash)
 	ASL	R1			; 2 * fireRange
 	MOV	R1,-(SP)
 	MOV	U_ORIGIN(R0),R1
-	CALL	SQ_TO_POS
-	SUB	O_POSX(R0),R2
-	SUB	O_POSY(R0),R3
-	CALL	AI_PACK_DIST		; R4 = dist(self, origin)
+	CALL	SQ_DIST_U		; R4 = dist(self, origin)
 	MOV	(SP)+,R1		; 2 * fireRange
 	CMP	R4,R1
 	BLE	AG_PUR
@@ -277,7 +271,6 @@ AI_GUARD:
 	CALL	AI_ACQ
 	BEQ	1$
 	CALL	AI_CHECK_RANGE
-	CMP	R4,R1
 	BLE	AI_FIRE_NOW
 	CLR	U_TARGATK(R0)		; Guard does not pursue out of range
 1$:	MOV	#3.,U_DELAY(R0)		; idle Guard backoff (15 frames = 0.3 s; 4x cheaper!)
@@ -291,7 +284,6 @@ AI_ATTACK:
 	MOVB	#ACT_GUARD,U_ACTION(R0)
 	RETURN
 AA_ENG:	CALL	AI_CHECK_RANGE
-	CMP	R4,R1
 	BLE	AI_FIRE_NOW
 	JMP	AI_PURSUE
 
@@ -336,8 +328,7 @@ AF_HLD:	MOV	CB_UNIT,R0
 	MOVB	#ACT_GUARD,U_ACTION(R0)	; prevent MOVE_TICK->PLAN re-planning stale U_GOAL
 	TSTB	U_SPEED(R0)		; mid-step: let MOVE_PHASE finish cleanly
 	BNE	AF_RT
-	MOVB	O_TYPE(R0),R1
-	CALL	CMB_OF
+	CALL	CMB_OF_U
 	CMPB	4(R1),#377		; Harvester/MCV -> wait beside leader
 	BEQ	AF_RT
 	MOV	R1,CB_CMB
@@ -349,12 +340,9 @@ AF_BRK:	MOV	CB_UNIT,R0
 AF_RT:	RETURN
 
 ; AI_CHECK_RANGE - R0 = unit with valid U_TARGATK -> CB_TX/CB_TY,
-; R2 = dx, R3 = dy, R4 = packed dist, R1 = fireRange<<8.  Preserves R0.
+; R2 = dx, R3 = dy, R4 = packed dist, R1 = fireRange<<8, CC = CMP R4,R1.  Preserves R0.
 AI_CHECK_RANGE:
-	MOV	R0,-(SP)
-	CALL	TARG_POS		; struct target leaves R1 = &CMB_STRUCT[type]
-	MOV	(SP)+,R0
-	CALL	CB_DIST_U		; R2=dx, R3=dy, R4=tile_distance (preserves R0,R1)
+	CALL	TARG_DIST_U		; R2=dx, R3=dy, R4=dist (preserves R0,R1)
 	MOV	R1,R5			; save &CMB_STRUCT[type] for struct layout check
 	MOV	CB_CMB,R1
 	MOVB	1(R1),R1		; fireDistance (0..50 < 128)
@@ -376,17 +364,25 @@ AI_CHECK_RANGE:
 	TST	R1
 	BNE	3$			; touching -> detonate immediately!
 	MOV	#256.,R1		; 1 sq -> AG_LEASH gets 512 (R4 > 256 when not touching)
-	RETURN
+	BR	1$
 3$:	MOV	R4,R1			; R4 <= R1 -> detonate immediately!
-	RETURN
+	BR	1$
 2$:	CMPB	8.(R5),#3.		; 2x2 / 2x3 / 3x2 / 3x3 structure (matches MD ref_distance_to_edge!)
 	BLT	1$
 	ADD	#256.,R1		; +1 sq so adjacent range-2 units can hit!
-	RETURN
+	BR	1$
 0$:	CMPB	O_TYPE(R0),#6.		; B3-11 S4: Saboteur must reach contact vs units/walls
 	BNE	1$
 	MOV	#384.,R1		; unit/wall: 1-sq contact incl. diagonal (256+128)
-1$:	RETURN
+1$:	CMP	R4,R1
+	RETURN
+
+; SQ_DIST_U - R0 = unit, R1 = packed sq -> R4 = AI_PACK_DIST(unit, sq).  Preserves R0.
+SQ_DIST_U:
+	CALL	SQ_TO_POS
+	SUB	O_POSX(R0),R2
+	SUB	O_POSY(R0),R3
+	JMP	AI_PACK_DIST
 
 ; ---- S7 sight & house waking (unit_seen_by_house $023260) ---------------
 
@@ -461,7 +457,7 @@ AIF_ONE:
 	BEQ	AIF_NXJ
 	MOV	R1,AIF_HO
 	; 1) M6-5: AI structure repair below 50% HP (vs true type_hp, not S_HPMAX)
-	BIT	#SF_REPAIR,S_FLAGS2(R0)
+	BITB	#SF_REPAIR,S_FLAGS2(R0)
 	BNE	AIF_NRP
 	CALL	CMB_ST_OF		; R1 = &CMB_STRUCT[type] (preserves R0,R4)
 	MOV	O_HP(R0),R2
@@ -472,17 +468,17 @@ AIF_ONE:
 	BEQ	AIF_SRP
 	TST	H_CREDITS(R4)
 	BLE	AIF_NRP
-AIF_SRP: BIS	#SF_REPAIR,S_FLAGS2(R0)
+AIF_SRP: BISB	#SF_REPAIR,S_FLAGS2(R0)
 AIF_NRP:
 	MOVB	O_TYPE(R0),R2
 	; 2) M6-5: enemy Palace auto-fire when specialReady (S_STATE == 1)
 	CMP	R2,#PALACE_TYPE
 	BNE	AIF_NPL
-	CMP	S_STATE(R0),#1
+	CMPB	S_STATE(R0),#1
 	BNE	AIF_NXJ
 	JMP	AI_PALACE_FIRE		; Phase 3 resident (R0 = Palace)
 AIF_NPL:
-	TST	S_STATE(R0)
+	TSTB	S_STATE(R0)
 	BNE	AIF_NXJ			; already busy
 	; 3) M6-5: enemy ConYard rebuild from AI_REB_TAB
 	CMP	R2,#CONYARD_TYPE
@@ -736,11 +732,8 @@ WT_ACT:	MOV	O_POSX(R0),WT_SX
 	MOV	O_POSY(R0),WT_SY
 	CLR	WT_BEST
 	MOV	#32767.,WT_BD
-	MOV	POOL_BASE,R0
-	MOV	#U_CAP,R5
-WT_LP:	MOV	O_FLAGS(R0),R1
-	BIC	#177766,R1		; active (bit 0) and not hidden/docked/carried (bit 3)
-	DEC	R1
+	CALL	POOL_U32
+WT_LP:	CALL	U_LIVE_VIS		; active (bit 0) and not hidden/docked/carried (bit 3)
 	BNE	WT_NX
 	MOVB	O_TYPE(R0),R1
 	CMP	R1,#1			; skip flying Carryall (0) & Thopter (1)
@@ -766,10 +759,7 @@ WT_LP:	MOV	O_FLAGS(R0),R1
 	BNE	WT_OKC
 	MOV	R4,-(SP)
 	MOV	U_ORIGIN(R1),R1
-	CALL	SQ_TO_POS		; R2=orig_x, R3=orig_y (preserves R0)
-	SUB	O_POSX(R0),R2
-	SUB	O_POSY(R0),R3
-	CALL	AI_PACK_DIST		; R4 = dist(prey, origin) (preserves R0)
+	CALL	SQ_DIST_U		; R4 = dist(prey, origin) (preserves R0)
 	CMP	R4,#2560.
 	BLE	WT_AGOK
 	TST	(SP)+
@@ -779,8 +769,7 @@ WT_OKC:	MOV	R4,WT_BD
 	MOV	R0,WT_BEST
 WT_NXP:	MOV	(SP)+,R5
 WT_NX:	ADD	#U_STRIDE,R0
-	DEC	R5
-	BNE	WT_LP
+	SOB	R5,WT_LP
 WT_UD:	MOV	WT_BEST,R1
 	BNE	WT_HAS
 	MOV	CB_UNIT,R0
@@ -795,12 +784,9 @@ WT_HAS:	CMP	WT_BD,#128.		; MD S4: same square (fireDistance=0 -> <=128) -> SWALL
 	MOV	#1,R0			; 0-dmg swallow visual FX
 	CALL	FX_START
 	MOV	(SP),R0			; victim: MD emc_unit_die updates score/kill counters
-	MOVB	O_TYPE(R0),R1
-	CALL	CMB_OF
+	CALL	CMB_OF_U
 	MOV	6(R1),R1		; buildCredits
-	MOV	#KILLED_ALLIED,R3
-	MOV	#KILLED_ENEMY,R4
-	CALL	ADD_SCORE		; reads victim ptr at 2(SP)!
+	CALL	ADD_KILL_SCORE		; reads victim ptr at 2(SP)!
 	MOV	(SP)+,R0		; victim
 	CALL	UNIT_REMOVE_SILENT	; no death FX, no Soldier survivors, no Saboteur blast!
 	JSR	R5,SFX_I

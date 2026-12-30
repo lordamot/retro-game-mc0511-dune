@@ -45,12 +45,8 @@ FX_STRIDE = 12.
 ; CB_STEP_ALL - called every CB_DIV frames by BATTLE_SCHED.
 ; Inline O_FLAGS/O_TYPE/U_DELAY pre-filter avoids FOR_U32 push/pop on idle slots.
 CB_STEP_ALL:
-	MOV	POOL_BASE,R0
-	MOV	#U_CAP,R5
-1$:	MOV	O_FLAGS(R0),R1
-	BIT	#1,R1
-	BEQ	2$
-	BIT	#10,R1			; skip docked/carried units
+	CALL	POOL_U32
+1$:	CALL	U_LIVE_VIS		; active & not docked/carried
 	BNE	2$
 	MOVB	O_TYPE(R0),R1
 	CMP	R1,#1			; Carryall (0) & Thopter (1): no combat/follow
@@ -100,6 +96,9 @@ MOV_OF_U:
 	ADD	R1,R3
 	RETURN
 
+; CMB_OF_U - R0 = unit ptr -> R1 = CMB_UNIT record.  Preserves R0,R2-R5.
+CMB_OF_U:
+	MOVB	O_TYPE(R0),R1
 ; CMB_OF - R1 = unit type -> R1 = CMB_UNIT record.  Preserves R0,R2-R5.
 CMB_OF:	MUL	#CMB_UNIT_SZ,R1		; odd dest: low product in R1
 	ADD	#CMB_UNIT,R1
@@ -124,8 +123,7 @@ TARG_IS_THOP:
 	MOV	U_TARGATK(R0),R1
 	BLE	1$
 	MOV	R0,-(SP)
-	MOV	R1,R0
-	CALL	UNIT_AT1
+	CALL	UNIT_AT1_R1
 	CMPB	O_TYPE(R0),#1
 	BNE	2$
 	MOV	(SP)+,R0
@@ -177,8 +175,7 @@ TARG_POS:
 	MOV	U_TARGATK(R0),R1
 	BMI	1$
 	MOV	R0,-(SP)
-	MOV	R1,R0
-	CALL	UNIT_AT1
+	CALL	UNIT_AT1_R1
 	MOV	O_POSX(R0),R1
 	MOV	R1,CB_TX
 	MOV	O_POSY(R0),R1
@@ -303,9 +300,7 @@ FT_RSET:
 	CLR	FT_BESTU
 	MOV	POOL_BASE,R0
 	MOV	#U_CAP,R2
-1$:	MOV	O_FLAGS(R0),R1
-	BIC	#177766,R1		; active & not docked/carried
-	DEC	R1
+1$:	CALL	U_LIVE_VIS		; active & not docked/carried
 	BNE	2$
 	MOVB	O_TYPE(R0),R1
 	BEQ	2$			; Carryall flies overhead: skip
@@ -475,8 +470,7 @@ FT_RSET:
 	ADD	#128.,R4
 	ASH	#-8.,R4			; rounded d squares (MD tile_distance_squares)
 	MOV	R4,FT_D
-	MOVB	O_TYPE(R0),R1
-	CALL	CMB_OF
+	CALL	CMB_OF_U
 	MOV	8.(R1),R3		; pre-summed priorityBuild + priorityTarget
 	TST	FT_D
 	BEQ	18$
@@ -582,8 +576,7 @@ UNIT_FIRE:
 	CLR	R3			; shift=0 (128 along dir)
 	CALL	MUZZLE_OFF		; sets O_POSX/O_POSY on R4
 204$:	MOV	UF_BUL,R0
-	MOVB	O_TYPE(R0),R1		; flight budget = bullet range
-	CALL	CMB_OF			; preserves R0!
+	CALL	CMB_OF_U		; flight budget = bullet range (preserves R0!)
 	MOVB	1(R1),R2
 	CMPB	O_TYPE(R0),#24.		; M4: SonicBlast needs +2 ticks (11*0.75+0.5=8.75 sq >= 8)
 	BNE	2020$
@@ -751,8 +744,7 @@ BULLET_TICK:
 	MOV	U_TARGATK(R0),R1
 	BLE	25$
 	MOV	R2,-(SP)
-	MOV	R1,R0
-	CALL	UNIT_AT1		; R0 = target unit
+	CALL	UNIT_AT1_R1		; R0 = target unit
 	BIT	#1,O_FLAGS(R0)
 	BEQ	24$
 	CMPB	O_TYPE(R0),#1		; flying Thopter?
@@ -776,11 +768,7 @@ BULLET_TICK:
 	MOV	(SP),R0
 25$:	; live distance from bullet to destination (never stale $7FFF)
 	MOV	R2,-(SP)
-	MOV	U_DESTX(R0),R2
-	SUB	O_POSX(R0),R2
-	MOV	U_DESTY(R0),R3
-	SUB	O_POSY(R0),R3
-	CALL	AI_PACK_DIST		; R4 = live_d (preserves R0)
+	CALL	DEST_DIST		; R4 = live_d (preserves R0)
 	MOV	(SP)+,R2
 	CMP	R2,R4			; unsigned: step > live_d ?
 	BLOS	3$
@@ -999,7 +987,6 @@ MAKE_EXPLOSION:
 	MOVB	MX_X+1,R4; burst tx
 	MOVB	MX_Y+1,R5; burst ty
 	CALL	STRUCT_AT_SQ		; R0 = struct or 0 (preserves R4, R5)
-	TST	R0
 	BEQ	75$
 	MOV	MX_DMG,R1
 	CALL	STRUCT_DAMAGE
@@ -1099,9 +1086,7 @@ UNIT_DAMAGE:
 	MOV	UD_CAUSE,R0
 	BLE	UD_HALF
 	CALL	UNIT_AT1
-	MOV	O_FLAGS(R0),R1		; validate cause still alive, visible & normal unit
-	BIC	#177766,R1
-	DEC	R1
+	CALL	U_LIVE_VIS		; validate cause still alive, visible & normal unit
 	BNE	UD_HALF
 	TSTB	O_TYPE(R0)		; never retaliate against immune Carryall
 	BEQ	UD_HALF
@@ -1120,8 +1105,7 @@ UNIT_DAMAGE:
 	BEQ	UD_HALF			; player/allied units do not auto-react
 	CMP	R3,R1
 	BEQ	UD_HALF
-	MOVB	O_TYPE(R0),R1
-	CALL	CMB_OF
+	CALL	CMB_OF_U
 	CMPB	4(R1),#377		; bulletType none (Harvester)
 	BEQ	UD_HALF
 	MOV	U_TARGATK(R0),R2
@@ -1131,10 +1115,7 @@ UNIT_DAMAGE:
 	CMPB	U_ACTION(R0),#ACT_HUNT
 	BNE	UD_HALF
 	MOV	R1,-(SP)		; save CMB_UNIT ptr
-	MOV	R0,-(SP)
-	CALL	TARG_POS		; CB_TX/CB_TY = current target pos
-	MOV	(SP)+,R0
-	CALL	CB_DIST_U		; R4 = packed distance
+	CALL	TARG_DIST_U		; R4 = packed distance (preserves R0)
 	MOV	(SP)+,R1		; CMB_UNIT ptr
 	MOVB	1(R1),R1		; fireDistance (0..50 < 128)
 	SWAB	R1
@@ -1228,8 +1209,7 @@ UD_DIE_NOBL:
 	MOV	R3,R0
 	CALL	FX_START
 	MOV	(SP)+,R0
-1$:	MOVB	O_TYPE(R0),R1		; score +/- max(cost/100, 1) (skip flyers per S4!)
-	CALL	CMB_OF
+1$:	CALL	CMB_OF_U		; score +/- max(cost/100, 1) (skip flyers per S4!)
 	CLR	R2
 	BISB	5(R1),R2		; save spawnChance (+5) before ADD_SCORE
 	MOV	R2,-(SP)		; 2(SP)=spawnChance
@@ -1237,9 +1217,7 @@ UD_DIE_NOBL:
 	CMPB	O_TYPE(R0),#1		; MD S4: movementType == 4 (Carryall/Thopter) no score
 	BLE	15$
 	MOV	6(R1),R1
-	MOV	#KILLED_ALLIED,R3
-	MOV	#KILLED_ENEMY,R4
-	CALL	ADD_SCORE
+	CALL	ADD_KILL_SCORE
 15$:	MOV	(SP)+,R0		; dying unit ptr
 	MOV	(SP)+,R3		; spawnChance (preserved by OBJ_CELL!)
 	; Save survivor params BEFORE freeing slot (avoids same-pass FOR_UNITS hit!)
@@ -1304,7 +1282,25 @@ UD_CASCR:
 71$:	JMP	CA_TO_ID
 8$:	RETURN
 
-; ADD_SCORE - (SP+2)=entity ptr, R1=cost, R3=&allied_cnt, R4=&enemy_cnt.
+; TARG_DIST_U - R0 = unit -> CB_TX/TY, R2=dx, R3=dy, R4=packed dist.  Preserves R0.
+TARG_DIST_U:
+	MOV	R0,-(SP)
+	CALL	TARG_POS		; struct target leaves R1 = &CMB_STRUCT[type]
+	MOV	(SP)+,R0
+	JMP	CB_DIST_U
+
+; DEST_DIST - R0 = unit ptr -> R4 = packed distance to (U_DESTX, U_DESTY).
+DEST_DIST:
+	MOV	U_DESTX(R0),R2
+	SUB	O_POSX(R0),R2
+	MOV	U_DESTY(R0),R3
+	SUB	O_POSY(R0),R3
+	JMP	AI_PACK_DIST
+
+; ADD_KILL_SCORE / ADD_SCORE - (SP+2)=entity ptr, R1=cost, R3=&allied_cnt, R4=&enemy_cnt.
+ADD_KILL_SCORE:
+	MOV	#KILLED_ALLIED,R3
+	MOV	#KILLED_ENEMY,R4
 ADD_SCORE:
 	CLR	R0
 	DIV	#100.,R0
@@ -1447,14 +1443,13 @@ SD_C2R:	CMPB	O_TYPE(R0),#REF_TYPE
 	BEQ	SD_C2D
 	CMPB	O_TYPE(R0),#REPAIR_TYPE
 	BNE	SD_C3
-SD_C2D:	CMP	S_STATE(R0),#2		; 2=docked, 3=awaiting Carryall pickup
+SD_C2D:	CMPB	S_STATE(R0),#2		; 2=docked, 3=awaiting Carryall pickup
 	BLT	SD_C3
 	MOVB	S_LINKED(R0),R1
 	BEQ	SD_C3
-	CLR	S_STATE(R0)
+	CLRB	S_STATE(R0)
 	CLRB	S_LINKED(R0)
-	MOV	R1,R0
-	CALL	UNIT_AT1
+	CALL	UNIT_AT1_R1
 	BIT	#1,O_FLAGS(R0)
 	BEQ	SD_C3
 	CLR	U_REFINE(R0)
@@ -1637,12 +1632,7 @@ FX_DRAW:
 	BEQ	3$
 	MOV	2(SP),R0
 	CALL	FX_ORG			; R1=px, R2=py, R3=desc
-	CALL	VIS_CHECK		; preserves R3
-	TST	R0
-	BEQ	3$
-	MOV	R0,R1
-	CALL	SPR_BLIT
-	TST	R0			; only consume redraw bit if blitted!
+	CALL	VIS_BLIT		; only consume redraw bit if blitted!
 	BEQ	3$
 	MOV	2(SP),R0
 	BIC	#2,10.(R0)
@@ -1891,11 +1881,8 @@ TT_SCN:	MOVB	O_HOUSE(R0),R1
 	BIS	#200,TT_SY
 	CLR	TT_BEST
 	MOV	#32767.,TT_BD
-	MOV	POOL_BASE,R0
-	MOV	#U_CAP,R5
-TT_UL:	MOV	O_FLAGS(R0),R1
-	BIC	#177766,R1		; active & not docked/carried
-	DEC	R1
+	CALL	POOL_U32
+TT_UL:	CALL	U_LIVE_VIS		; active & not docked/carried
 	BNE	TT_UN
 	MOVB	O_TYPE(R0),R1
 	BEQ	TT_UN			; skip Carryall
@@ -2099,7 +2086,6 @@ BT_SONIC:
 	MOV	SN_TX,R4
 	MOV	SN_TY,R5
 	CALL	STRUCT_AT_SQ
-	TST	R0
 	BEQ	5$
 	MOV	R0,-(SP)
 	MOV	SN_DMG,R1
@@ -2308,7 +2294,7 @@ PAL_INIT_ST:
 	MOVB	O_HOUSE(R0),R1
 	ASL	R1
 	MOV	PAL_CD(R1),S_COUNTDN(R0)
-	CLR	S_STATE(R0)
+	CLRB	S_STATE(R0)
 	RETURN
 
 PAL_SPAWN_U:
@@ -2318,7 +2304,6 @@ PAL_SPAWN_U:
 	CLR	EH_H
 	MOV	BS_ST,R0
 	CALL	FIND_PARK
-	TST	R0
 	BMI	PSU_NO
 	MOV	R0,HE_SQ
 	CALL	OBJ_ALLOC

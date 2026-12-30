@@ -20,8 +20,7 @@
 ;   Pass 3: cursor on top of everything.
 ; Inline pre-filter skips unflagged slots without FOR_UNITS 5-reg push/pop!
 SPRITES_DRAW:
-	MOV	POOL_BASE,R0
-	MOV	#U_CAP,R5		; slots 32..35 are projectiles (Pass 2 only)
+	CALL	POOL_U32		; slots 32..35 are projectiles (Pass 2 only)
 1$:	BIT	#1,O_FLAGS(R0)
 	BEQ	11$
 	BIT	#24,O_FLAGS(R0)		; bit 2 (full) or bit 4 (dust-only)?
@@ -49,7 +48,6 @@ SPRITES_DRAW:
 	BIT	#4,CUR_FLAG
 	BEQ	3$
 	CALL	DRAW_CURSOR_SPR
-	TST	R0
 	BEQ	3$
 	BIC	#4,CUR_FLAG
 3$:	RETURN
@@ -161,19 +159,14 @@ KN_VF:	CLR	K_H			; K_H counts blitted parts (0 = off-screen)
 	MOV	K_PX,R1
 	MOV	K_PY,R2
 	MOV	K_DESC,R3
-	CALL	VIS_CHECK		; R0 = video address or 0 (preserves R3)
-	TST	R0
-	BEQ	KN_RDY
-	MOV	R0,R1			; SPR_BLIT takes the address in R1
-	CALL	SPR_BLIT
-	TST	R0
+	CALL	VIS_BLIT
 	BEQ	KN_RDY
 	INC	K_H
 KN_RDY:	MOV	(SP),R4			; peek structure record (keep on stack across SPR_BLIT!)
 	; Player ConYard with READY building (S_STATE == 2): stamp READY badge
 	CMPB	O_TYPE(R4),#CONYARD_TYPE
 	BNE	KN_FIN
-	CMP	S_STATE(R4),#2
+	CMPB	S_STATE(R4),#2
 	BNE	KN_FIN
 	MOV	R4,R0
 	CALL	OBJ_OWN_PL
@@ -185,12 +178,7 @@ KN_RDY:	MOV	(SP),R4			; peek structure record (keep on stack across SPR_BLIT!)
 	ASH	#-3,R2
 	ADD	#6.,R2
 	MOV	#READY_DESC,R3
-	CALL	VIS_CHECK
-	TST	R0
-	BEQ	KN_FIN
-	MOV	R0,R1
-	CALL	SPR_BLIT
-	TST	R0
+	CALL	VIS_BLIT
 	BEQ	KN_FIN
 	INC	K_H
 	BIS	#4,CUR_FLAG		; keep cursor cleanly above READY badge
@@ -355,13 +343,8 @@ DRAW_UNIT_SPR:
 	ASH	#-3,R2
 	MOVB	9.(R3),R4
 	ADD	R4,R2			; draw y = py + DY
-	CALL	VIS_CHECK		; preserves R3
-	TST	R0
-	BEQ	8$			; off-screen: KEEP the flag for re-entry
-	MOV	R0,R1
-	CALL	SPR_BLIT
-	TST	R0
-	BEQ	8$			; right-edge skip: KEEP flags for retry
+	CALL	VIS_BLIT
+	BEQ	8$			; off-screen / right-edge skip: KEEP flags for retry
 	MOV	(SP)+,R0		; Harvester harvesting dust overlay (layer $09)
 	CMPB	O_TYPE(R0),#HARV_TYPE
 	BNE	5$
@@ -395,12 +378,7 @@ HARV_DUST_DRAW:
 	BGT	2$
 	CMP	R2,R0
 	BGT	2$
-	CALL	VIS_CHECK		; R0 = video addr or 0 (preserves R3)
-	TST	R0
-	BEQ	1$
-	MOV	R0,R1
-	CALL	SPR_BLIT
-	TST	R0
+	CALL	VIS_BLIT
 	BEQ	1$
 	BIS	#4,CUR_FLAG		; keep cursor cleanly above dust overlay
 2$:	MOV	(SP),R0
@@ -442,7 +420,11 @@ HD_DY:	.BYTE	8.,4.,-8.,-20.,-24.,-20.,-8.,4.
 ; DRAW_CURSOR_SPR - placement area cursor when GHOST_ON != 0, else square
 ; cursor (or crosshair when a unit is selected or Death Hand target-pick active).
 DRAW_CURSOR_SPR:
-	TST	GHOST_ON
+	CALL	MOU_ON_HUD		; cursor on HUD/radar -> keep playfield cursor hidden
+	BCC	DCS_GO
+	MOV	#1,R0			; consume CUR_FLAG bit 2 cleanly
+	RETURN
+DCS_GO:	TST	GHOST_ON
 	BNE	DRAW_PLACE_CUR
 	MOV	#CUR_DESC,R3
 	TST	PAL_TGT
@@ -457,7 +439,6 @@ DRAW_CURSOR_SPR:
 	MOVB	9.(R3),R4
 	ADD	R4,R2
 	CALL	VIS_CHECK		; preserves R3
-	TST	R0
 	BEQ	9$
 	MOV	R3,-(SP)
 	MOV	R0,R1
@@ -479,12 +460,12 @@ DRAW_CURSOR_SPR:
 ; (yellow/olive frame), PLACE_DESC[1] = invalid cell (red frame + X).
 ; Records CUR_KIND=2, PL_DX/Y/W/H/DMASK for change-only CURSOR_SYNC repair.
 DRAW_PLACE_CUR:
-	MOV	PL_CX,PL_DX		; use PL_CX/Y/W/H/MASK prepared by CURSOR_SYNC
-	MOV	PL_CY,PL_DY
+	MOV	#PL_W,R0		; copy 5-word PL_W..PL_MASK -> PL_DW..PL_DMASK
+	MOV	#PL_DW,R1
+	MOV	#5,R2
+1$:	MOV	(R0)+,(R1)+
+	SOB	R2,1$
 	MOV	#2,CUR_KIND
-	MOV	PL_W,PL_DW
-	MOV	PL_H,PL_DH
-	MOV	PL_MASK,PL_DMASK
 	MOV	#1,DPC_BIT
 	CLR	DPC_OY
 DPC_YL:	CMP	DPC_OY,PL_H
@@ -506,11 +487,7 @@ DPC_XL:	CMP	DPC_OX,PL_W
 	BIT	DPC_BIT,PL_MASK
 	BNE	DPC_VC
 	ADD	#10.,R3			; invalid frame (entry 1)
-DPC_VC:	CALL	VIS_CHECK		; R0 = video address or 0 (preserves R3)
-	TST	R0
-	BEQ	DPC_NX
-DPC_DR:	MOV	R0,R1
-	CALL	SPR_BLIT
+DPC_VC:	CALL	VIS_BLIT
 DPC_NX:	ASL	DPC_BIT
 	INC	DPC_OX
 	BR	DPC_XL
@@ -935,7 +912,7 @@ FO_S:	BIT	#4,O_FLAGS(R0)		; already flagged? skip!
 	MOV	R2,DY1
 	CMPB	O_TYPE(R0),#CONYARD_TYPE
 	BNE	3$
-	CMP	S_STATE(R0),#2		; READY badge covers full 2x2 ConYard!
+	CMPB	S_STATE(R0),#2		; READY badge covers full 2x2 ConYard!
 	BNE	3$
 	INC	DX1
 	BR	4$
@@ -952,6 +929,15 @@ FLAG_STRUCTS:
 	RETURN
 FS_ONE:	BIS	#4,O_FLAGS(R0)
 	RETURN
+
+; VIS_BLIT - R1=px, R2=py, R3=desc: check visibility and blit sprite ->
+; R0=1 blitted (Z=0), R0=0 off-screen/skipped (Z=1).  Clobbers R0-R5.
+VIS_BLIT:
+	CALL	VIS_CHECK
+	BEQ	VB_NO
+	MOV	R0,R1
+	JMP	SPR_BLIT
+VB_NO:	RETURN
 
 ; VIS_CHECK - R1 = pixel x, R2 = pixel y, R3 = descriptor.  If sprite
 ; intersects viewport and fits inside the painted canvas -> R0 = video

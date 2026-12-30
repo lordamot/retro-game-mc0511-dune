@@ -23,7 +23,7 @@
 - **Полная кампания из 27 миссий**: Дома Атрейдесов, Ордосов и Харконненов, миссии 1–9 (32×32 для M1–M2 и честные 64×64 для M3–M9), подгружаемые по требованию из `DK:DUNE.DAT` на стандартном томе RT-11 (`DUNE.SAV` + `DUNE.DAT`).
 - **Вступительная заставка, меню и обучение**:
   - Загрузочная заставка (`ov_intro.bin`): приветственный экран со снегопадом и 8-цветная заставка Virgin Interactive & Westwood Studios.
-  - Фронтенд (`frontend.bin`): заглавный экран (`START GAME`, `PASSWORD`, `OPTIONS`, `TUTORIAL`, логотип с картриджа, планета Арракис и версия из `VERSION`), выбор Дома с описанием и подтверждением, 8-цветные брифинги и советы ментатов для всех 27 миссий, 8-цветная карта кампании Арракиса (10 секторов), настройки (переключатели музыки и эффектов, переключение палитры **COLOR: GRB / RGB** на лету, переназначение всех 8 клавиш управления **Redefine Keys** с синхронизацией в ПП, детектор платы Aberrant `3XAY / 1XAY / NONE`) и ввод 10-буквенных паролей с поддержкой всех 29 оригинальных паролей картриджа (включая `SPLURGEOLA`).
+  - Фронтенд (`frontend.bin`): заглавный экран (`START GAME`, `PASSWORD`, `OPTIONS`, `TUTORIAL`, логотип с картриджа, планета Арракис и версия из `VERSION`), выбор Дома с описанием и подтверждением, 8-цветные брифинги и советы ментатов для всех 27 миссий, 8-цветная карта кампании Арракиса (10 секторов), настройки (переключатели музыки и эффектов, переключение палитры **COLOR: GRB / RGB** на лету, опциональная поддержка мыши **Kakave+ (`MOUSE: OFF / ON`)** со свободным курсором, прокруткой у краёв экрана и навигацией кликом по радару, переназначение всех 8 клавиш управления **Redefine Keys** с синхронизацией в ПП, детектор платы Aberrant `3XAY / 1XAY / NONE`) и ввод 10-буквенных паролей с поддержкой всех 29 оригинальных паролей картриджа (включая `SPLURGEOLA`).
   - Интерактивное обучение (`ov_tut.bin` + `tut_data.bin`): все 6 оригинальных обучающих сцен Mega Drive, собранных на нативной игровой графике УКНЦ с индикаторами реального управления.
 - **8-цветный сопроцессорный рендерер ЦП + ПП**: прокручиваемое поле боя 320×224 (`PF_STRIDE = 44.`, аппаратный кольцевой скроллинг по таблице строк, двойная буферизация горизонтальных переходов без мерцания) + фиксированная 64-строчная нижняя панель статуса и 7-цветный тактический радар 64×64 в правом нижнем углу. Все 194 универсальных тайла загружаются один раз при старте в видеопамять gap2 (`16 КБ` плоскости 0 в `RAM0` ПП, `23,2 КБ` / `23 706 Б` tiny-LZ потоков плоскостей 1+2); спрайты активной миссии хранятся в gap2 и в банке ПП объёмом `13,0 КБ` с 5-направленной симметрией и дедупликацией отражений. Вся боевая логика и игровые меню строительства/заводов/CHOAM работают **без единого обращения к диску во время боя** (`ov_menu.bin` предзагружается в `RAM0` ПП один раз при старте).
 - **Точное соответствие правилам картриджа (S1–S10)**:
@@ -44,8 +44,8 @@ make build       # ассемблировать и собрать build/dune.dsk
 make lint        # прогнать 41-правильный peephole-линтер MACRO-11 по листингам
 make run         # запустить игру в окне SDL2 (F1 переключает меню и отладчик)
 make debug-gui   # запустить GUI-эмулятор с виртуальной клавиатурой и отладчиком ЦП/ПП
-make test        # все статические проверки 27 миссий + тесты эмулятора + live-проверки (176 проверок)
-make verify      # прогнать полный headless-набор проверки игры (151 live-проверка)
+make test        # все статические проверки 27 миссий + тесты эмулятора + live-проверки (182 проверки)
+make verify      # прогнать полный headless-набор проверки игры (156 live-проверок)
 make shot        # загрузить игру в headless-режиме до заглавного экрана -> tmp/run-title.png
 ```
 
@@ -101,7 +101,7 @@ Everything — all **27 campaign missions** (Atreides, Ordos, and Harkonnen × M
 - **Full 27-Mission Campaign**: House Atreides, House Ordos, and House Harkonnen across Missions 1–9 (32×32 for M1–M2, true 64×64 for M3–M9), streamed on demand from `DK:DUNE.DAT` on a standard RT-11 volume (`DUNE.SAV` + `DUNE.DAT`).
 - **Boot Intro, Front End & Tutorial**:
   - Boot Intro overlay (`ov_intro.bin`): greetings & snowfall splash followed by the 8-colour Virgin Interactive & Westwood Studios opening screen.
-  - Front End overlay (`frontend.bin`): Title screen (`START GAME`, `PASSWORD`, `OPTIONS`, `TUTORIAL`, cartridge logo, Arrakis planet, and version string baked from `VERSION`), House Select with house introductions and confirmation, 8-colour Mentat Briefings + Advice for all 27 missions, 8-colour 10-territory Arrakis Campaign Map, Options (Music/Sounds toggles, live **COLOR: GRB / RGB** palette switch, **Redefine Keys** for all 8 controls synced live to the PPU, and live Aberrant `3XAY / 1XAY / NONE` hardware readout), and 10-letter Password Entry supporting all 29 cartridge passwords (including `SPLURGEOLA`).
+  - Front End overlay (`frontend.bin`): Title screen (`START GAME`, `PASSWORD`, `OPTIONS`, `TUTORIAL`, cartridge logo, Arrakis planet, and version string baked from `VERSION`), House Select with house introductions and confirmation, 8-colour Mentat Briefings + Advice for all 27 missions, 8-colour 10-territory Arrakis Campaign Map, Options (Music/Sounds toggles, live **COLOR: GRB / RGB** palette switch, optional **Kakave+ mouse (`MOUSE: OFF / ON`)** with free cursor, screen-edge scrolling, and radar click-to-jump, **Redefine Keys** for all 8 controls synced live to the PPU, and live Aberrant `3XAY / 1XAY / NONE` hardware readout), and 10-letter Password Entry supporting all 29 cartridge passwords (including `SPLURGEOLA`).
   - Interactive **Tutorial** demo (`ov_tut.bin` + `tut_data.bin`): all 6 original Mega Drive tutorial scripts rendered with native in-game UKNC graphics and live control indicators.
 - **CPU+PPU 8-Colour Co-Renderer**: 320×224 scrolling battlefield (`PF_STRIDE = 44.`, 256-line hardware line-table ring scrolling, off-screen double-buffered `TRY_HSHIFT` with zero flicker) + 64-line fixed bottom HUD with status bar and bottom-right 64×64 solid 7-colour tactical radar. All 194 universal tiles load once at boot into hardware video gap2 (`16 KB` tile plane-0 in PPU `RAM0`, `23.2 KB` / `23,706 B` tiny-LZ plane-1+2 streams in Planes 1+2); active mission sprites live in gap2 + a `13.0 KB` PPU bank with 5-dir symmetry and joint CPU+PPU H/V-flip deduplication. All active battle logic and mid-battle Build/Factory/CHOAM modals run with **zero disk I/O** (`ov_menu.bin` is preloaded once at boot into PPU `RAM0`).
 - **Faithful Cartridge Rules (S1–S10)**:
@@ -122,8 +122,8 @@ make build       # assemble & pack build/dune.dsk (800 KB RT-11 floppy)
 make lint        # run the 41-rule MACRO-11 listing peephole linter
 make run         # boot and play in SDL2 window (F1 toggles menus & debugger)
 make debug-gui   # desktop GUI + virtual UKNC keyboard + CPU/PPU debugger
-make test        # static 27-mission invariants + emulator tests + live checks (176 total)
-make verify      # run the full headless emulator verification suite (151 live checks)
+make test        # static 27-mission invariants + emulator tests + live checks (182 total)
+make verify      # run the full headless emulator verification suite (156 live checks)
 make shot        # boot headless to the Title screen -> tmp/run-title.png
 ```
 

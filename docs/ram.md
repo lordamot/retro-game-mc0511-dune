@@ -50,10 +50,10 @@ opposite sides (see `graphics.md`).
 ## CPU RAM (56 KB, 000000–0157777)
 
 Flat, no paging.  RT-11 SJ loads `DUNE.SAV` (**80 blocks**, truncated at
-`RT_BOOT_END = 117612₈`, `HI = 117611₈` — well below `130320₈..131704₈` on
+`RT_BOOT_END = 117734₈`, `HI = 117733₈` — well below `130320₈..131704₈` on
 HDD systems that boot with `SET USR NOSWAP` + `SET SL ON` / `SET AC ON`) at
 `001000₈` (`RT_ENTRY`).  `RT_ENTRY` clears `CONFG2` `EXNSWP`, requests
-`.SETTO #PROG_TOP` (`136000₈`, leaving `98 B` free above `PP_START = 135636₈`
+`.SETTO #PROG_TOP` (`136000₈`, leaving `16 B` free above `PP_START = 135760₈`
 plus `366 B` extra RT-11 user-RAM margin on `RT11BASE.DSK`), and if the first
 `.SETTO` falls short (resident `USR`), automatically clears `CONFIG`
 `USRNOSWP`, unlocks `USR` (`.UNLOC`), and retries `.SETTO #PROG_TOP` so
@@ -72,62 +72,64 @@ plus `366 B` extra RT-11 user-RAM margin on `RT11BASE.DSK`), and if the first
                 @#4 and @#100 + synchronous AY mute & RT_IOBUSY=1 for
                 floppy/HDD/CF/SD driver passthrough), RT_EXIT clean return.
 
-001450-014353   core platform & co-renderer (5,572 B)
-                main.mac (boot, overlay loaders, BATTLE_LOOP, BS_TAB),
-                input.mac, sound.mac (CPU mailbox/streamer), rnd.mac,
-                sync.mac (INTERR_MAIN, TRAP4_ERROR, VSYNC), ppucomm.mac
-                (K2/K1/SEND_PP_R0, PP_BUSY), render.mac (co-renderer,
-                LZ_UNPACK_WIN, TRY_HSHIFT, deferred HS_YPART, TILE_SCRATCH,
-                TCACHE, SPR_MSCRATCH).
+001450-014667   core platform & co-renderer (5,776 B)
+                main.mac (boot, overlay loaders, BATTLE_LOOP, BS_TAB, mouse
+                camera/cursor/radar click-to-jump), input.mac, sound.mac (CPU
+                mailbox/streamer), rnd.mac, sync.mac (INTERR_MAIN, TRAP4_ERROR,
+                VSYNC), ppucomm.mac (K2/K1/SEND_PP_R0, PP_BUSY), render.mac
+                (co-renderer, LZ_UNPACK_WIN, TRY_HSHIFT, deferred HS_YPART,
+                DIRTY_MAX=5, TILE_SCRATCH, TCACHE, SPR_MSCRATCH).
 
-014354-024651   P0_STAGE = object pool (4,286 B) - DUAL USE
+014670-025203   P0_STAGE = object pool (4,300 B) - DUAL USE
                 Boot / Front End: streams assets from DUNE.DAT (8-block
                 4,096 B chunks at boot/mission load) and holds the 512 B
                 active Mentat briefing text (FE_BRIEF_BUF) and BANK_STREAM's
                 1,536 B staging chunk at +0, plus the 2,560 B fe_data.bin
-                (logo/planet/intro/stars/key-table/password tables) at +1,536 = 017354..024353
-                (190 B free under the 2,750 B cap through 024651).
+                (logo/planet/intro/stars/key-table/password tables) at +1,536 = 017670..024667
+                (204 B free under the 2,764 B cap through 025203).
                 Battle (cleared by ov_mis.bin on mission start):
-                  UNITS     014354   36 x 66 B = 2,376 B
-                  STRUCTS   021064   44 x 28 B = 1,232 B
-                  HOUSES    023404    6 x 18 B =   108 B
+                  UNITS     014670   36 x 56 B = 2,016 B  (nibble-packed U_ROUTE, byte U_GOALX/Y)
+                  STRUCTS   020630   73 x 22 B = 1,606 B  (full cartridge 73-struct cap; byte S_UPG/STATE/FLAGS2/OBJTYPE/BCREM)
+                  HOUSES    023736    6 x 18 B =   108 B
                   FX_POOL + SCORE/KILLED counters =  58 B
-                  MAP_FOG   023652   64x64 bits  =   512 B
-                  Total = 4,286 B exact (intra-tick CB_VARS alias TILE_SCRATCH+28..83;
+                  MAP_FOG   024204   64x64 bits  =   512 B
+                  Total = 4,300 B exact (intra-tick CB_VARS alias TILE_SCRATCH+28..83;
                   phase-disjoint PROGBUF aliases TILE_SCRATCH+80..99).
 
-024652-024655   POOL_BASE (024652) + FE_DATA_DST (024654) - runtime words
+025204-025207   POOL_BASE (025204) + FE_DATA_DST (025206) - runtime words
                 for modules emitted before the forward EQU chain.
 
-024656-115107   resident battle engine + gamevars (~28.2 KB / 28,826 B)
+025210-115251   resident battle engine + gamevars (~28.0 KB / 28,706 B)
                 objects, fog, mission, sprites, move, path, economy,
-                carryall, combat, ai, production, hud, menu (resident
+                carryall, combat, ai, production, hud (incl. XOR Plane-1 HUD/
+                radar mouse crosshair HCUR_DRAW/HCUR_ERASE), menu (resident
                 modal helpers; UI, FACT_ITEM_OK, MENU_BASE_CNT & MENU_ITEM_CNT
                 live in paused 3-blk RAM0-cached overlay ov_menu.bin), minimap,
                 gamevars (COLORWORD1-4, TILESET/CLR/OVU blocks,
-                TQ_N/TQUEUE, PP_KEYS_EDGE/PP_KEYS_DATA/PP_KEYCODE/PP_VSYNC_READY, sound
+                TQ_N/TQUEUE [TQ_MAX=6], PP_KEYS_EDGE/PP_KEYS_DATA/PP_KEYCODE/
+                PP_VSYNC_READY, PP_MOU_X/Y, MOU_X/Y, HCUR_X/Y, FE_OPT_MOU, sound
                 mailbox PP_MUS_CMD/PP_SFX_Q, pathfinder/minimap mailboxes,
                 MIS_CPU_BLK/W/MIS_OVL_BLK, LAST_SPR_PACK, RESTARTS/TRAP_PC/FRAME_CNT).
 
-115110-117043   static font, strings, text & arena constants (988 B)
-                  115110  SFX_CH_CPU (12 B, sound_gen channel table)
-                  115124  FONT8 (472 B, ASCII 32..90)
-                  116054  strings.mac (318 B)
-                  116552  text.mac (170 B, TEXT_OUT at 116602)
-                  117024  arena.mac constants (16 B: SONG_BLKS/SONG_WS)
+115252-117165   static font, strings, text & arena constants (972 B)
+                  115252  SFX_CH_CPU (12 B, sound_gen channel table)
+                  115266  FONT8 (472 B, ASCII 32..90)
+                  116224  strings.mac (298 B, 41 strings)
+                  116672  text.mac (172 B, TEXT_OUT at 116724)
+                  117146  arena.mac constants (16 B: SONG_BLKS/SONG_WS)
 
-117044-117611   rt11boot.mac (358 B, one-shot startup, over SPR_POOL)
+117166-117733   rt11boot.mac (358 B, one-shot startup, over SPR_POOL)
                 RT_BOOT: automatic USR/EXIT swap + .SETTO #PROG_TOP,
                 DK:DUNE.DAT open with SY:DUNE.DAT fallback, safe .DSTAT /
                 .FETCH at PROG_TOP when handler fits <= USRLOC (RMON+266),
                 and initial PPU bank allocation; gone once MAIN_START loads
                 the first overlay.
-                --- End of DUNE.SAV on disk (80 blocks, HI = 117611₈) ---
+                --- End of DUNE.SAV on disk (80 blocks, HI = 117733₈) ---
 
-117044-132551   BATTLE_ARENA (5,958 B, uninitialized BSS) - DUAL USE
+117166-132673   BATTLE_ARENA (5,958 B, uninitialized BSS) - DUAL USE
                 Battle layout (OVL_SLOT shared per sprite pack; mission tail
                 MIS_SPN_BLK..MAP_ICON loaded per mission):
-                  117044-122043  SPR_POOL..READY_DESC (exact 1,536 B / 3 blk
+                  117166-122165  SPR_POOL..READY_DESC (exact 1,536 B / 3 blk
                                  after 5-dir + V-flip sprite symmetry:
                                  SPR_POOL 826 B, worst pack 81 x 10 = 810 B;
                                  + TILE_P0_IDX 194 B + CUR/KNOB/PLACE/HARV/
@@ -135,28 +137,28 @@ plus `366 B` extra RT-11 user-RAM margin on `RT11BASE.DSK`), and if the first
                                  PAL_CD, PAL_WPN, DH_OFFS, REV4, REV4_HI,
                                  150 B; shared slot for paused/init overlays
                                  ov_mis, ov_end [2 blk], ov_menu [RAM0])
-                  122044-122551  MIS_SPN_BLK..MIS_BSTAMP (326 B mission meta)
-                  122552-132551  MAP_ICON (4,096 B, fixed 64-stride grid)
+                  122166-122673  MIS_SPN_BLK..MIS_BSTAMP (326 B mission meta)
+                  122674-132673  MAP_ICON (4,096 B, fixed 64-stride grid)
                 Boot / Front End / Tutorial:
-                  Boot stages ppu.bin (7,404 B), ov_boot.bin (490 B), and
+                  Boot stages ppu.bin (7,540 B), ov_boot.bin (490 B), and
                   ov_intro.bin (2,336 B) here.
                   Front End overlays BATTLE_ARENA + TILES_UNI + move + cmb
-                  (7,546 B span) with frontend.bin (6,564 / 6,656 B, 13 blocks,
-                  92 B free); fe_data.bin (2,560 B) streams separately into
+                  (7,546 B span) with frontend.bin (6,602 / 6,656 B, 13 blocks,
+                  54 B free); fe_data.bin (2,560 B) streams separately into
                   P0_STAGE+1536.
                   Tutorial loads ov_tut.bin (1,500 / 1,536 B, 3 blocks) at +0..1535 and
                   the active segment LZ stream (<= 4,557 / 5,120 B) at +1536..FE_OVL_END.
 
-132552-135635   CPU tables + runtime scratch (1,588 B streamed from DUNE.DAT)
+132674-135757   CPU tables + runtime scratch (1,588 B streamed from DUNE.DAT)
                   TILES_UNI (608 B: RES_OFF 388 B, tile constants 26 B
                   MIS_NTILES..MIS_CY_IC, LAND_OF 194 B), MOV_UNIT (27x8 = 216 B) + MOV_LAND (15x8 =
                   120 B), CMB_UNIT (27x12 = 324 B, incl. buildTime at +11) + CMB_STRUCT (19x14 =
                   266 B) + FX/layout tables (total cmb.bin = 644 B).
                 (Restored from DUNE.DAT by ov_boot.bin on mission launch.)
 
-135636          FE_OVL_END / PP_START — end of runtime working RAM (48,030 B,
-                98 B free under PROG_TOP = 136000₈).
-                ppu.mac (7,404 B) is extracted into DUNE.DAT blocks 0..14;
+135760          FE_OVL_END / PP_START — end of runtime working RAM (48,112 B,
+                16 B free under PROG_TOP = 136000₈).
+                ppu.mac (7,540 B) is extracted into DUNE.DAT blocks 0..14;
                 DUNE.SAV itself is truncated earlier at RT_BOOT_END (80 blk).
 
 136000-157777   RT-11 monitor + scratch (~9 KB) — UNUSABLE.
@@ -208,7 +210,7 @@ on Planes 1+2 and **18,400 B** of clean gap2 on Plane 0 (`RAM0`, `133040..176777
                    128 unique universal tile Plane-0 halves (128 x 128 B),
                    uploaded once at boot via @#177010/@#177012 and fetched
                    on demand into the 16-entry low-RAM PPU tile cache.
-    173040-176037  P0_OVU_BASE (1,536 B cap / 1,478 B used; 480 B below 177000)
+    173040-176037  P0_OVU_BASE (1,536 B cap / 1,494 B used; 480 B below 177000)
                    Boot-cached ov_menu.bin (unified Structure / Build /
                    Factory / CHOAM modal + FACT_ITEM_OK + MENU_BASE/ITEM_CNT),
                    swapped in-place with BATTLE_ARENA[0..1535] via PPU
@@ -252,15 +254,16 @@ PPU bank        OV_BANK_W = 6,638 words (13,276 B = 13.0 KB):
   words 6608..6637  (   30 w)  PP_VOI_BASE: 60 B runtime 6-voice music state
                                (PP_VOICES, 6 x 10 B; moved out of ppu.bin).
 
-PPU program     ppu.bin: 7,404 / 7,546 B (142 B free, 15 blocks in DUNE.DAT).
+PPU program     ppu.bin: 7,540 / 7,546 B (6 B free, 15 blocks in DUNE.DAT).
                 Contains single-write double-BTO-safe AY_DETECT, 3xAY 50 Hz
                 sequencer (PP_SND_TICK) + synchronous pre-load PP_IO_MUTE,
-                dynamic keymap (PP_KMAP) + raw-key sync (PK_RAW) + lossless
-                press-edge latch (PK_LATCH -> PP_KEYS_EDGE), periodic 64-word
-                IRQ yields in COMMAND_7, ring-wrapping COMMAND_12,
-                P0_BAND_CPY, COMMAND_13 (cached tiles + SPRPASS/SPRPASS_FL),
-                COMMAND_14 (S3 obstacle pathfinder with preloaded PFB_ML
-                terrain-first check, Brent cycle detection, 32-step side /
+                dynamic keymap (PP_KMAP/PP_KSYNC) + raw-key sync (PK_RAW) +
+                lossless press-edge latch (PK_LATCH -> PP_KEYS_EDGE), 50 Hz
+                Trap-4-guarded Kakave+ mouse poller (PP_MOU_POLL @#177400),
+                periodic 64-word IRQ yields in COMMAND_7, ring-wrapping
+                COMMAND_12, P0_BAND_CPY, COMMAND_13 (cached tiles + SPRPASS/
+                SPRPASS_FL), COMMAND_14 (S3 obstacle pathfinder with preloaded
+                PFB_ML terrain-first check, Brent cycle detection, 32-step side /
                 64-step total budget, CW branch-and-bound prune + 64-word
                 PFB_OCC cap), COMMAND_15 (fixed-HUD dirty-row + bulk-read
                 MAP_ICON row + byte-span 3-plane tactical radar), COMMAND_16
@@ -269,9 +272,9 @@ PPU program     ppu.bin: 7,404 / 7,546 B (142 B free, 15 blocks in DUNE.DAT).
                 top-strip 175700..177777 clear on COMMAND_1 exit, and
                 transparent K1/V100 .READW driver passthrough.
 
-Free PPU RAM    ~1.9 KB free in the K2 allocator on floppy (~1.4 KB with
-                WDR.SAV on HDD; total game allocation 13,276 + 7,404 =
-                20,680 B = 20.2 KB).
+Free PPU RAM    ~1.8 KB free in the K2 allocator on floppy (~1.3 KB with
+                WDR.SAV on HDD; total game allocation 13,276 + 7,540 =
+                20,816 B = 20.3 KB).
 ```
 
 ## Disk image (`build/dune.dsk`, 800 KB RT-11 floppy)
@@ -279,25 +282,25 @@ Free PPU RAM    ~1.9 KB free in the K2 allocator on floppy (~1.4 KB with
 | File | Blocks | Bytes | Contents |
 |---|---:|---:|---|
 | RT-11 system | 262 | 134,144 | `RT11SJ.SYS`, `SWAP.SYS`, `STARTS.COM` (`USR SWAP` / `EXIT SWAP` / `R DUNE`) |
-| `DUNE.SAV` | 80 | 40,960 | Resident engine (`001000..117611₈`, truncated at `RT_BOOT_END` for HDD `SET USR NOSWAP` + `SET SL ON` compatibility; runtime BSS extends to `PP_START = 135636₈`, `98 B` free under `136000₈`) |
+| `DUNE.SAV` | 80 | 40,960 | Resident engine (`001000..117733₈`, truncated at `RT_BOOT_END` for HDD `SET USR NOSWAP` + `SET SL ON` compatibility; runtime BSS extends to `PP_START = 135760₈`, `16 B` free under `136000₈`) |
 | `DUNE.DAT` | 892 | 456,704 | Phase-clustered Boot+Intro -> Front End -> Battle -> Tutorial payload: `ppu.bin` (15), `ov_boot.bin` (1), universal tile atlas (79 + 4 CPU tabs), sound static + 4 songs (11), boot-cached `ov_menu.bin` (3), `ov_intro.bin` (5), `frontend.bin` (13), `fe_data.bin` (5), 27 briefings (27), 8-colour Virgin/Mentat/Campaign art (48), `mis_dir.bin` (1), 6 merged sprite packs (each incl. deduplicated 3-blk `OVL_SLOT`), 27 mission `(cpu_tail + spawn_bin)` payloads, battle-centered `ov_mis.bin` (3) / `ov_end.bin` (2), and Tutorial Demo `ov_tut.bin` (3) + `tut_data.bin` (99) (`366` blocks free on floppy) |
 
 ## Headroom summary
 
 | Region | Used / Cap | Free | Guarded by |
 |---|---:|---:|---|
-| `DUNE.SAV` file (`RT_BOOT_END`) | `40,960 / 45,056 B` (`80 / 88 blk`, `117612 / 130000₈`) | **4,096 B** under HDD ceiling | `build_dune.py`, `test_all.py` |
-| CPU runtime RAM (`PP_START`) | `48,030 / 48,128 B` (`135636 / 136000₈`) | **98 B** | `build_dune.py`, `test_all.py` |
-| PPU program (`ppu.bin`) | `7,404 / 7,546 B` | **142 B** | `build_dune.py`, `test_all.py` |
-| PPU bank (`OV_BANK_W`) | `6,638 w` (`13.0 KB`) | ~1.9 KB K2 free (~1.4 KB w/ WDR) | `build_dune.py`, `test_all.py` |
+| `DUNE.SAV` file (`RT_BOOT_END`) | `40,960 / 45,056 B` (`80 / 88 blk`, `117734 / 130000₈`) | **4,096 B** under HDD ceiling | `build_dune.py`, `test_all.py` |
+| CPU runtime RAM (`PP_START`) | `48,112 / 48,128 B` (`135760 / 136000₈`) | **16 B** | `build_dune.py`, `test_all.py` |
+| PPU program (`ppu.bin`) | `7,540 / 7,546 B` | **6 B** | `build_dune.py`, `test_all.py` |
+| PPU bank (`OV_BANK_W`) | `6,638 w` (`13.0 KB`) | ~1.8 KB K2 free (~1.3 KB w/ WDR) | `build_dune.py`, `test_all.py` |
 | `ov_intro.bin` | `2,336 / 2,560 B` | **224 B** | `build_dune.py`, `test_all.py` |
-| `frontend.bin` | `6,564 / 6,656 B` | **92 B** (13 blk) | `build_dune.py`, `test_all.py` |
-| `fe_data.bin` (`P0_STAGE+1536`) | `2,560 / 2,750 B` | **190 B** | `build_dune.py` |
+| `frontend.bin` | `6,602 / 6,656 B` | **54 B** (13 blk) | `build_dune.py`, `test_all.py` |
+| `fe_data.bin` (`P0_STAGE+1536`) | `2,560 / 2,764 B` | **204 B** | `build_dune.py` |
 | `ov_tut.bin` | `1,500 / 1,536 B` | **36 B** (3 blk) | `build_dune.py`, `test_all.py` |
 | `ov_boot.bin` | `490 / 512 B` | **22 B** | `build_dune.py`, `test_all.py` |
-| `ov_mis.bin` | `1,186 / 1,536 B` | **350 B** | `build_dune.py`, `test_all.py` |
+| `ov_mis.bin` | `1,212 / 1,536 B` | **324 B** | `build_dune.py`, `test_all.py` |
 | `ov_end.bin` | `1,008 / 1,024 B` | **16 B** (2 blk) | `build_dune.py`, `test_all.py` |
-| `ov_menu.bin` (`RAM0` cached) | `1,478 / 1,536 B` | **58 B** | `build_dune.py`, `test_all.py` |
+| `ov_menu.bin` (`RAM0` cached) | `1,494 / 1,536 B` | **42 B** | `build_dune.py`, `test_all.py` |
 | `SPR_POOL` (worst packs `(0,3)`/`(1,3)`/`(2,1)`) | `810 / 826 B` | **16 B** | `sprite_gen.py`, `build_dune.py`, `test_all.py` |
 | Gap2 `WIN_TILE_BASE` | `23,706 / 24,000 B` | **294 B** | `art_bake.py`, `test_all.py` |
 | Gap2 `WIN_SPR_BASE` | `<= 12,650 / 12,800 B` | **>= 150 B** | `sprite_gen.py`, `test_all.py` |

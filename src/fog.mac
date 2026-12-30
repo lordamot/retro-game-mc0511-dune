@@ -138,8 +138,7 @@ FG_RET:	RETURN
 UNFOG_UNIT:
 	CALL	OBJ_IS_PL		; Fremen (3) allied with Atreides (1)
 	BNE	9$
-	MOVB	O_TYPE(R0),R1
-	CALL	CMB_OF
+	CALL	CMB_OF_U
 	MOVB	10.(R1),R3		; sight radius (0..7)
 	BEQ	9$
 	CALL	OBJ_XY			; R1=cx, R2=cy
